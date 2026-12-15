@@ -311,7 +311,7 @@ internal sealed class GpuCompositePlan
             var fx = clip.Effects;
             bool shutter = GpuOpticalFlowTiming.HasShutter(clip);
             bool flow = clip.TimeRemap.Enabled || shutter;
-            if (flow && (!GpuOpticalFlowTiming.Enabled || (nativeHdr && !deliveryCanvas) || preparedByFfmpeg || adjustment || clip.IsStillImage || clockEffects ||
+            if (flow && (!GpuOpticalFlowTiming.Enabled || (nativeHdr && !deliveryCanvas) || preparedByFfmpeg || adjustment || clip.IsStillImage ||
                 (clip.TimeRemap.Enabled && (shutter || clip.TimeRemap.FrameInterpolation != TimeRemapInterpolation.OpticalFlow)) ||
                 !ClipTimeRemap.IsValid(clip.TimeRemap) || ++flowStages > MaximumVideoSources))
                 throw new NotSupportedException("Native optical flow requires original supported video stages.");
@@ -320,7 +320,7 @@ internal sealed class GpuCompositePlan
             // exception: its frames have already been selected by FFmpeg.
             if (!preparedByFfmpeg && clip.StableVideoClock && !clockEffects && !flow)
                 throw new NotSupportedException("Source frame clock requires phase-preserving FFmpeg preparation.");
-            if (clockEffects && (!NativeGpuExportService.IsFrameAligned(clip.Start, sequence.FrameRate) ||
+            if (clockEffects && !flow && (!NativeGpuExportService.IsFrameAligned(clip.Start, sequence.FrameRate) ||
                 !NativeGpuExportService.IsFrameAligned(clip.Duration, sequence.FrameRate) ||
                 (!clip.IsStillImage && !adjustment &&
                  !NativeGpuExportService.IsFrameAligned(clip.SourceIn, sequence.FrameRate))))
@@ -396,7 +396,7 @@ internal sealed class GpuCompositePlan
             if(stack.Any(e=>(e.Kind is StackEffectKind.FilmGrain or StackEffectKind.AnimatedFilmGrain) && e.GrainHashVersion!=1))
                 throw new NotSupportedException("Legacy sine grain retains its original software appearance.");
             int temporalCount = stack.Count(e => StackEffectRules.IsTemporal(e.Kind));
-            if (temporalCount != 0 && (!clockEffects || adjustment || clip.IsStillImage ||
+            if (temporalCount != 0 && (flow || !clockEffects || adjustment || clip.IsStillImage ||
                 temporalCount != 1 || !StackEffectRules.IsTemporal(stack[0].Kind) || ++temporalStages > 1))
                 throw new NotSupportedException("Native temporal effects require one first-pass video effect in the timeline.");
             // Advanced grading is experimental delivery-only until live
@@ -442,7 +442,12 @@ internal sealed class GpuCompositePlan
             if (flow && (sourceAsset is null || !sourceAsset.HasVideo || sourceAsset.RotationDegrees!=0 ||
                 (nativeHdr ? !SupportsHdrSource(sourceAsset.ColourInfo) :
                     sourceAsset.ColourInfo is not { Profile: VideoColourSpace.Rec709, BitDepth: 8, FullRange: false, Rgb: false }) ||
-                !GpuOpticalFlowTiming.IsSupportedSourceRange(clip, sequence.FrameRate, sourceAsset.DurationSeconds)))
+                !GpuOpticalFlowTiming.IsSupportedSourceRange(clip, sequence.FrameRate, sourceAsset.DurationSeconds) ||
+                // Software reverse cannot preserve a VFR sequence's reversed PTS gaps.
+                // Do not advertise native/FFmpeg parity for fractional or VFR reverse anchors.
+                (clip.TimeRemap.Enabled && clip.TimeRemap.Reverse && !clip.TimeRemap.Freeze &&
+                    (!NativeGpuExportService.HasExactVideoCadence(sourceAsset,sequence.FrameRate) ||
+                     !NativeGpuExportService.IsFrameAligned(clip.SourceIn,sequence.FrameRate)))))
                 throw new NotSupportedException("Native optical flow requires a known source duration and valid source range.");
             GpuDeliveryGeometry? geometry = null;
             if (deliveryCanvas && !adjustment)
@@ -607,7 +612,7 @@ internal sealed class GpuCompositePlan
                         TimelineRenderService.RequiresStableSourceClock(asset, sequence.FrameRate,
                             false, false, false, false))
                         throw new NotSupportedException("Native preview requires matching source/sequence cadence.");
-                    if (clockEffects && (asset is null || asset.VariableFrameCadence == true ||
+                    if (!flow && clockEffects && (asset is null || asset.VariableFrameCadence == true ||
                         !asset.HasVideo || !double.IsFinite(asset.FramesPerSecond) ||
                         Math.Abs(asset.FramesPerSecond - sequence.FramesPerSecond) > .001))
                         throw new NotSupportedException("Native clock effects require matching source cadence; exact PTS is verified by the decoder.");
@@ -625,7 +630,7 @@ internal sealed class GpuCompositePlan
             list.Add(new GpuCompositeLayer(clip, track?.Opacity ?? 1,
                 masks, grade,
                 fx.EffectPreset == ClipEffectPreset.Grayscale, adjustment,
-                masks.Select(m=>m.TessellationPlan(Math.Max(sequence.Settings.Width,sequence.Settings.Height))).ToArray(),pin,orderedEffects,clockEffects,geometry,
+                masks.Select(m=>m.TessellationPlan(Math.Max(sequence.Settings.Width,sequence.Settings.Height))).ToArray(),pin,orderedEffects,clockEffects && !flow,geometry,
                 sourceAsset?.Width??0,sourceAsset?.Height??0,gradeLuts));
         }
 
