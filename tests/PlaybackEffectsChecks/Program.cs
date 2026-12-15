@@ -108,13 +108,29 @@ if (args.Length > 0 && args[0] == "--media-search-scene-smoke")
     return;
 }
 
+if (args.Length > 0 && args[0] == "--native-export-p1")
+{
+    try
+    {
+        await CrypticVideo.Tests.NativeExportP1Checks.RunAsync(args.Skip(1).ToArray());
+        Console.WriteLine("PASS native GPU export P1 acceptance");
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine("FAIL native GPU export P1 acceptance: " + ex);
+        Environment.ExitCode = 1;
+    }
+    return;
+}
+
 if (args.Length > 0 && args[0] == "--native-export-smoke")
 {
     try
     {
-        if (args.Length != 2)
-            throw new ArgumentException("Usage: --native-export-smoke <1080p30-SDR-with-audio.mp4>");
-        await CrypticVideo.Tests.NativeExportSmoke.RunAsync(args[1]);
+        if (args.Length < 2 || args.Skip(2).Any(a => a is not ("--av1" or "--benchmark")))
+            throw new ArgumentException("Usage: --native-export-smoke <tagged-video-with-audio.mp4> [--av1] [--benchmark]");
+        await CrypticVideo.Tests.NativeExportSmoke.RunAsync(args[1],
+            av1: args.Contains("--av1"), benchmark: args.Contains("--benchmark"));
         Console.WriteLine("PASS native GPU export hardware acceptance");
     }
     catch (Exception ex)
@@ -1483,12 +1499,93 @@ Check("native GPU export admission preserves software, HDR, professional and fra
         NativeGpuExportService.SupportsSettings(sequence, candidate, background: false);
     Expect(Eligible(settings), "compatible SDR export rejected");
     Expect(Eligible(settings with { Codec = ExportVideoCodec.Hevc }), "HEVC rejected");
+    Expect(Eligible(settings with { Codec = ExportVideoCodec.Av1 }), "AV1 rejected");
+    var availableAv1 = new[] { "h264_nvenc", "hevc_qsv", "libx264", "av1_nvenc",
+        "av1_qsv", "av1_amf", "libsvtav1", "libaom-av1" }
+        .Select(name => new ExportEncoder(name, name)).ToArray();
+    var av1Settings = settings with { Codec = ExportVideoCodec.Av1 };
+    Expect(ExportProfiles.Candidates(av1Settings, availableAv1).Select(x => x.Name)
+        .SequenceEqual(new[] { "av1_nvenc", "av1_qsv", "av1_amf", "libsvtav1", "libaom-av1" }),
+        "Automatic AV1 changed codecs or candidate order");
+    Expect(ExportProfiles.Candidates(av1Settings with { Mode = ExportEncoderMode.HardwareOnly }, availableAv1)
+        .All(x => ExportProfiles.IsGpu(x.Name)), "AV1 hardware-only selected CPU");
+    Expect(ExportProfiles.Candidates(av1Settings with { Mode = ExportEncoderMode.SoftwareOnly }, availableAv1)
+        .Select(x => x.Name).SequenceEqual(new[] { "libsvtav1", "libaom-av1" }), "AV1 software-only selected GPU");
+    foreach (var (width, height) in new[] { (1080,1920), (1080,1080) })
+        Expect(NativeGpuExportService.SupportsSettings(sequence with {
+            Settings = sequence.Settings with { Width = width, Height = height }
+        }, settings with { Width = width, Height = height }, false), "Canvas-matched delivery rejected");
+    Expect(Eligible(settings with { AudioLayout = AudioDeliveryLayout.Surround51 }), "5.1 delivery rejected");
+    foreach (var (vendor, name) in new[] { (0x10deu, "nvenc"), (0x8086u, "qsv"), (0x1002u, "amf") })
+    {
+        var backend = NativeExportWorker.EncoderForVendor(vendor);
+        Expect(NativeExportWorker.EncoderName(backend, false) == "h264_" + name, "H.264 backend misreported");
+        Expect(NativeExportWorker.EncoderName(backend, true) == "hevc_" + name, "HEVC backend misreported");
+        Expect(NativeExportWorker.EncoderName(backend, ExportVideoCodec.Av1) == "av1_" + name, "AV1 backend misreported");
+    }
+    try
+    {
+        NativeExportWorker.EncoderForVendor(0x1414);
+        throw new InvalidOperationException("Unknown adapter was accepted.");
+    }
+    catch (NotSupportedException) { }
     Expect(!Eligible(settings with { Mode = ExportEncoderMode.SoftwareOnly }), "software overridden");
     Expect(!Eligible(settings with { Mode = ExportEncoderMode.Manual }), "manual encoder overridden");
     Expect(!Eligible(settings with { TwoPass = true }), "two-pass overridden");
     Expect(!Eligible(settings with { OutputColour = VideoColourSpace.Rec2020Pq }), "HDR quantized");
     Expect(!Eligible(settings with { Format = ProfessionalExportFormat.MovProRes }), "master overridden");
-    Expect(!Eligible(settings with { Width = 1080, Height = 1920 }), "portrait distorted");
+    Expect(Eligible(settings with { Width = 1080, Height = 1920 }), "letterboxed portrait rejected");
+    var fit = GpuDeliveryGeometry.Create(SequenceSettings.Default, 1920, 1080, 1080, 1920, CanvasFit.Fit);
+    Expect(Math.Abs(fit.Layer.Z - 608f/1920) < .001 && fit.Layer.W == 1 &&
+        fit.RasterWidth == 608 && fit.RasterHeight == 1080, "portrait Fit must preserve visible source rect");
+    var fill = GpuDeliveryGeometry.Create(SequenceSettings.Default, 1920, 1080, 1080, 1920, CanvasFit.Fill);
+    Expect(fill.Layer.Z == 1 && fill.Layer.W > 3 && fill.Layer.Y < 0 &&
+        fill.RasterWidth == 1920 && fill.RasterHeight == 3414, "Fill must crop, not stretch or include decoder padding");
+    var stretch = GpuDeliveryGeometry.Create(SequenceSettings.Default, 1920, 1080, 1080, 1920, CanvasFit.Stretch);
+    Expect(stretch.Layer == new System.Numerics.Vector4(0,0,1,1) && stretch.RasterWidth == 1920 && stretch.RasterHeight == 1080,
+        "Stretch must map only visible source to canvas");
+    var letterbox = GpuDeliveryGeometry.Create(SequenceSettings.Default, 1080, 1920, 1920, 1080, CanvasFit.Fit);
+    Expect(letterbox.Canvas.Z == 1 && letterbox.Canvas.W < .32 &&
+        letterbox.Canvas.Y > .34 && letterbox.Layer == new System.Numerics.Vector4(0,0,1,1),
+        "Output letterbox must preserve sequence aspect");
+    var uhd = GpuDeliveryGeometry.Create(SequenceSettings.Default, 3840, 2160, 1080, 1920, CanvasFit.Fill);
+    Expect(uhd.RasterWidth == 3840 && uhd.RasterHeight == 6826, "4K portrait Fill was incorrectly rejected");
+    var near = GpuDeliveryGeometry.Create(SequenceSettings.Default, 1920, 1080, 1919, 1080, CanvasFit.Fill);
+    Expect(near.RasterWidth == 1920 && near.RasterHeight == 1080, "Fill divisibility rounding must match FFmpeg");
+    var odd = GpuDeliveryGeometry.Create(SequenceSettings.Default, 1920, 1080, 1000, 1002, CanvasFit.Fit);
+    Expect(odd.RasterHeight == 1080 && odd.RasterWidth == 1078,
+        "Fit raster must follow integral FFmpeg scaling");
+    var geometryFile = Path.GetTempFileName();
+    try
+    {
+        var mixed = sequence with { Clips = new[] { clip with { SourcePath = geometryFile } } };
+        var asset = new MediaAsset { FilePath = geometryFile, Width = 1080, Height = 1920,
+            HasVideo = true, DurationSeconds = 5, FramesPerSecond = rate.Value };
+        var plan = GpuCompositePlan.Build(mixed, new[] { asset }, deliveryCanvas: true,
+            deliveryWidth: 1920, deliveryHeight: 1080);
+        Expect(plan.Layers.Single().DeliveryGeometry == fit, "Delivery plan omitted mixed source raster");
+        var layer = plan.EvaluateExport(0, rate).Layers.Single();
+        Expect(layer.Operation.Y == -2 && layer.Polygon5 == fit.Canvas && layer.Polygon6 == fit.Layer,
+            "Worker uniforms omitted delivery rectangle");
+        var header = NativeExportWorker.Header(plan.SourcePaths, 1920, 1080, "test.mp4", false,
+            rate.Numerator, rate.Denominator, 8000, 120,
+            geometry: plan.Layers.Select(l => l.DeliveryGeometry).ToArray());
+        Expect(BitConverter.ToInt32(header, header.Length - 8) == 608 &&
+            BitConverter.ToInt32(header, header.Length - 4) == 1080,
+            "Export protocol omitted dedicated decoder dimensions");
+        bool previewRejected = false;
+        try { GpuCompositePlan.Build(mixed, new[] { asset }); }
+        catch (NotSupportedException) { previewRejected = true; }
+        var rotated = GpuCompositePlan.Build(mixed with { Clips = new[] { mixed.Clips[0] with {
+            Effects = new ClipEffects(RotationDegrees: 15,
+                EffectStack: new[] { StackEffectRules.Create(StackEffectKind.Grayscale) }) } } },
+            new[] { asset }, deliveryCanvas: true, deliveryWidth: 1920, deliveryHeight: 1080);
+        var uniform = rotated.EvaluateExport(0, rate).Layers.Single();
+        Expect(previewRejected && uniform.Operation.Y == -2 && uniform.Polygon1.X == 1 &&
+            uniform.AdvancedColour.W == 1 && uniform.OrderedStack[0].Value.X == 1,
+            "Dedicated delivery raster must apply ordered effects before pixel-space rotation");
+    }
+    finally { File.Delete(geometryFile); }
     Expect(!NativeGpuExportService.SupportsSettings(sequence, settings, background: true),
         "background export unexpectedly opted in");
     Expect(!NativeGpuExportService.SupportsSettings(sequence with {
@@ -1508,6 +1605,49 @@ Check("native GPU export admission preserves software, HDR, professional and fra
         Effects=clip.Effects with { EffectStack=new[]{pulse} } }} });
     Expect(new long[]{42,43,44,45,46,47}.All(effectSamples.Contains),
         "native delivery proof omitted secondary effect keys");
+    var maskPulse = new ClipMask("pulse", Application: MaskApplication.Effects, Track: new[] {
+        new MaskTrackPoint(SequenceTimecode.SecondsAt(43,rate), .3, .5),
+        new MaskTrackPoint(SequenceTimecode.SecondsAt(46,rate), .7, .5) });
+    var maskSamples = NativeGpuExportService.ParityFrames(sequence with { Clips = new[] { clip with {
+        Effects = new ClipEffects(Masks: new[] { maskPulse }) } } });
+    Expect(new long[]{42,43,44,45,46,47}.All(maskSamples.Contains),
+        "native delivery proof omitted visibility/effects mask tracking keys");
+    // Hundreds of smooth tracking points no longer exhaust the proof
+    // budget, but one brief non-linear excursion must remain sampled.
+    var dense = maskPulse with { Track = Enumerable.Range(0,120)
+        .Select(i=>new MaskTrackPoint(SequenceTimecode.SecondsAt(i,rate),
+            .2+.005*i+(i==47?.12:0),.5)).ToArray() };
+    var denseScene=sequence with { Clips = new[]{clip with {
+        Effects=new ClipEffects(Masks:new[]{dense}) } } };
+    var denseSamples=NativeGpuExportService.ParityFrames(denseScene,3840,2160);
+    Expect(denseSamples.Length<=NativeGpuExportService.MaximumParitySamples &&
+        new long[]{46,47,48}.All(denseSamples.Contains),
+        "Dense tracking proof lost a brief excursion or exceeded its budget");
+    Expect(denseSamples.SequenceEqual(NativeGpuExportService.ParityFrames(denseScene,3840,2160)),
+        "Adaptive mask parity is nondeterministic");
+    var jagged=dense with { Track=Enumerable.Range(0,120)
+        .Select(i=>new MaskTrackPoint(SequenceTimecode.SecondsAt(i,rate), i%2==0?.2:.8,.5)).ToArray() };
+    bool denseRejected=false;
+    try { NativeGpuExportService.ParityFrames(denseScene with { Clips=new[]{clip with {
+        Effects=new ClipEffects(Masks:new[]{jagged}) } } }); }
+    catch(NotSupportedException){denseRejected=true;}
+    Expect(denseRejected,"Unrepresentable dense tracking silently dropped proof boundaries");
+    var quad = new[]{new MaskVertex(.2,.2),new MaskVertex(.6,.2),
+        new MaskVertex(.6,.6),new MaskVertex(.2,.6)};
+    var contour = new ClipMask("generated-contour", ClipMaskShape.Polygon,
+        PolygonVertices: quad, PolygonKeys: Enumerable.Range(0,120)
+            .Select(i=>new MaskPolygonKey(SequenceTimecode.SecondsAt(i,rate),
+                quad.Select((v,k)=>v with { X = v.X+.001*i,
+                    OutY = i==47 && k==0 ? .15 : 0 }).ToArray(),Generated:true)).ToArray());
+    var contourSamples=NativeGpuExportService.ParityFrames(sequence with { Clips=new[]{clip with {
+        Effects=new ClipEffects(Masks:new[]{contour}) } } },3840,2160);
+    Expect(contourSamples.Length<=32 && new long[]{46,47,48}.All(contourSamples.Contains),
+        "Generated contour handle excursion was lost");
+    var trimmedDense=clip with { MaskLocalStart=SequenceTimecode.SecondsAt(30,rate),
+        Duration=SequenceTimecode.SecondsAt(80,rate), Effects=new ClipEffects(Masks:new[]{dense}) };
+    var trimmedSamples=NativeGpuExportService.ParityFrames(sequence with {
+        Clips=new[]{trimmedDense},DurationSeconds=trimmedDense.Duration },3840,2160);
+    Expect(new long[]{16,17,18}.All(trimmedSamples.Contains),"Dense mask proof ignored clip-local trim offset");
     Expect(NativeGpuExportService.ParityFrames(sequence with {
         DurationSeconds = SequenceTimecode.SecondsAt(1, rate),
         Clips = new[] { clip with { Duration = SequenceTimecode.SecondsAt(1, rate) } }
@@ -1563,6 +1703,17 @@ Check("native delivery validator fails closed on wrong timing, colour, streams o
         "color_primaries":"bt709"},{"codec_type":"audio","codec_name":"aac","sample_rate":"48000","channels":2,"start_time":"0.000000","duration":"10.010000"}]}
         """;
     NativeGpuExportService.ValidateMetadata(valid, settings, rate, 300, true);
+    NativeGpuExportService.ValidateMetadata(valid.Replace("h264", "av1"),
+        settings with { Codec = ExportVideoCodec.Av1 }, rate, 300, true);
+    var surroundSettings = settings with { AudioLayout = AudioDeliveryLayout.Surround51 };
+    NativeGpuExportService.ValidateMetadata(valid.Replace("\"channels\":2", "\"channels\":6,\"channel_layout\":\"5.1\""),
+        surroundSettings, rate, 300, true);
+    try
+    {
+        NativeGpuExportService.ValidateMetadata(valid, surroundSettings, rate, 300, true);
+        throw new Exception("Stereo accepted as 5.1");
+    }
+    catch (InvalidOperationException) { }
     void Reject(string bad, bool audio = true)
     {
         try { NativeGpuExportService.ValidateMetadata(bad, settings, rate, 300, audio); }
@@ -1578,6 +1729,14 @@ Check("native delivery validator fails closed on wrong timing, colour, streams o
     Reject(valid.Replace("\"48000\"", "\"44100\""));
     Reject(valid.Replace("\"channels\":2,\"start_time\":\"0.000000\"", "\"channels\":2,\"start_time\":\"0.200000\""));
     Reject(valid.Replace("\"channels\":2,\"start_time\":\"0.000000\",\"duration\":\"10.010000\"", "\"channels\":2,\"start_time\":\"0.000000\",\"duration\":\"11.010000\""));
+    var shortAudio = valid.Replace("\"channels\":2,\"start_time\":\"0.000000\",\"duration\":\"10.010000\"",
+        "\"channels\":2,\"start_time\":\"0.000000\",\"duration\":\"5.000000\"");
+    Reject(shortAudio);
+    NativeGpuExportService.ValidateMetadata(shortAudio, settings, rate, 300, true, expectedAudioSamples: 240000);
+    bool truncatedRejected = false;
+    try { NativeGpuExportService.ValidateMetadata(shortAudio, settings, rate, 300, true, expectedAudioSamples: 384000); }
+    catch (InvalidOperationException) { truncatedRejected = true; }
+    Expect(truncatedRejected, "Truncated short audio programme passed validation");
     Reject(valid, audio: false);
     var hdrSettings=settings with { Codec=ExportVideoCodec.Hevc, OutputColour=VideoColourSpace.Rec2020Pq };
     var hdr=valid.Replace("h264","hevc").Replace("yuv420p","yuv420p10le")

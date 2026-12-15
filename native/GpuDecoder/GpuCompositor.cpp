@@ -51,6 +51,7 @@ using Microsoft::WRL::ComPtr;
 extern "C" {
 int __cdecl cv_gpu_open_compositor(const wchar_t*, int, int, void**) noexcept;
 int __cdecl cv_gpu_open_hdr_compositor(const wchar_t*,int,int,int,void**) noexcept;
+int __cdecl cv_gpu_open_export_compositor(const wchar_t*,int,int,int,void**) noexcept;
 int __cdecl cv_gpu_decode(void*, double, int, double*, int*) noexcept;
 int __cdecl cv_gpu_decode_export(void*, double, int, double*, int*) noexcept;
 int __cdecl cv_gpu_decode_scrub(void*,double,int,double*,int*,int,int64_t*) noexcept;
@@ -381,9 +382,10 @@ float4 SampleEffectSource(float2 uv,bool adjustment) {
     return adjustment?BaseImage.Sample(LinearSampler,uv):
         LayerImage.Sample(LinearSampler,uv);
 }
-float4 ExpandedSpatialSample(float2 uv,float2 texel,bool adjustment,float4 effect) {
-    // Amounts are reference-canvas pixels, independent of output resolution.
-    float2 referenceTexel=float2(1.0/960.0,1.0/540.0);
+float4 ExpandedSpatialSample(float2 uv,float2 texel,bool adjustment,float4 effect,float sourceScale) {
+    // The scale is explicit: viewer Additional.x is a monitoring mode,
+    // not a source pixel scale.
+    float2 referenceTexel=sourceScale>0?sourceScale*texel:float2(1.0/960.0,1.0/540.0);
     float4 original=SampleEffectSource(uv,adjustment);
     int kind=(int)effect.x;
     float amount=effect.y;
@@ -444,7 +446,8 @@ float4 DiffusionSample(float2 uv,float2 axis,float sigma) {
 float4 PSStack(VSOut i):SV_TARGET {
     float2 uv=i.uv;
     float2 texel=1.0/MaskControl.zw;
-    float2 referenceTexel=float2(1.0/960.0,1.0/540.0);
+    float scale=Additional.x>0?Additional.x:MaskControl.z/960.0;
+    float2 referenceTexel=Additional.x>0?scale*texel:float2(1.0/960.0,1.0/540.0);
     float4 effect=Effects[0];
     int kind=(int)effect.x;
     float amount=effect.y;
@@ -461,7 +464,7 @@ float4 PSStack(VSOut i):SV_TARGET {
     }
     if(kind==8 || kind==17 || kind==18 || kind==25) {
         float sigma=kind==25?10.0:(kind==8?max(.001,amount):clamp(effect.z,1.0,32.0));
-        if(kind!=8)sigma*=MaskControl.z/960.0;
+        if(kind!=8)sigma*=scale;
         float2 kernelTexel=texel;
         if(Operation.w<1.5) {
             float4 horizontal=DiffusionSample(uv,float2(kernelTexel.x,0),sigma);
@@ -482,7 +485,7 @@ float4 PSStack(VSOut i):SV_TARGET {
     }
     if(abs(amount)<.000001 && kind!=5)return original;
     if(kind>=12 && kind<=15)
-        return ExpandedSpatialSample(uv,texel,false,effect);
+        return ExpandedSpatialSample(uv,texel,false,effect,Additional.x);
     float2 d=uv-.5*texel-effect.zw;
     if(kind==10)original.rgb*=1-amount*min(1,2*dot(d,d));
     if(kind==11) {
@@ -514,7 +517,7 @@ float4 PSStack(VSOut i):SV_TARGET {
     }
     if(kind==19 || kind==20) {
         // Shared version-1 hash, exact integer arithmetic on both backends.
-        uint cell=max(1u,(uint)floor(effect.z*MaskControl.z/960.0+.5));
+        uint cell=max(1u,(uint)floor(effect.z*scale+.5));
         uint2 xy=(uint2)i.position.xy/cell;
         uint phase=(uint)max(0,effect.w)%65521u;
         uint h=(xy.x*257u+xy.y*911u+phase*3571u)%65521u;
@@ -532,7 +535,7 @@ float4 PSStack(VSOut i):SV_TARGET {
         return LayerImage.Sample(LinearSampler,pos);
     }
     if(kind==23) {
-        int block=max(1,(int)floor(amount*MaskControl.z/960.0+.5));
+        int block=max(1,(int)floor(amount*scale+.5));
         if(block<=1)return original;
         int2 p=int2(i.position.xy);
         int2 size=int2(MaskControl.zw);
@@ -561,7 +564,7 @@ float4 PSStack(VSOut i):SV_TARGET {
             BaseImage.Load(int3(p,0)).a);
     }
     if(kind==22 || kind==24 || kind==26 || kind==9) {
-        float radius=kind==22?max(1.0,floor(amount*MaskControl.z/960.0+.5)):1;
+        float radius=kind==22?max(1.0,floor(amount*scale+.5)):1;
         float2 step=texel*radius;
         float3 a=LayerImage.Sample(LinearSampler,uv+float2(-step.x,-step.y)).rgb;
         float3 b=LayerImage.Sample(LinearSampler,uv+float2(0,-step.y)).rgb;
@@ -712,6 +715,80 @@ float3 LinearPq(float3 linearLight) {
     float3 p=pow(saturate(linearLight),2610.0/16384.0);
     return pow((3424.0/4096.0+2413.0/128.0*p)/(1+2392.0/128.0*p),2523.0/32.0);
 }
+// Export-only source-space coverage. Apply effects and visibility masks
+// before affine resampling; retain straight alpha from the original when
+// the effect mix is masked. This raster is never used as a canvas target.
+float4 PSDeliveryMask(VSOut i):SV_TARGET {
+    float2 uv=(i.position.xy-.5)/MaskControl.zw;
+    float4 filtered=LayerImage.Sample(LinearSampler,i.uv);
+    float4 original=OriginalImage.Sample(LinearSampler,i.uv);
+    float4 result=filtered;
+    result.rgb=lerp(original.rgb,filtered.rgb,MaskGroup(uv,1));
+    if(MaskControl.y>.5)result.a=original.a;
+    result.a*=MaskGroup(uv,0);
+    return result;
+}
+float DeliveryReveal(float axis,float progress) {
+    if(progress<=0)return 0;
+    if(progress>=1)return 1;
+    float span=max(.0001,Transition.w);
+    return saturate((progress-axis+.5*span)/span);
+}
+float DeliveryAxis(int kind,float2 uv) {
+    if(kind==3)return 1-uv.x;
+    if(kind==4)return uv.y;
+    if(kind==5)return 1-uv.y;
+    if(kind==6)return (uv.x+uv.y)*.5;
+    if(kind==7)return 1-(uv.x+uv.y)*.5;
+    if(kind==8 || kind==9) {
+        float radius=length(uv-.5)*1.41421356;
+        return kind==8?radius:1-radius;
+    }
+    if(kind==10)return frac((atan2(uv.y-.5,uv.x-.5)+6.2831853)/6.2831853);
+    return uv.x;
+}
+float2 VisibleUV(float2 pixel,float2 size,float2 canvas,float2 pan) {
+    float2 left=(canvas-size)*.5+pan*canvas;
+    float2 first=max(0,-left),last=min(size,canvas-left);
+    return (pixel-first)/max(1,last-first);
+}
+// Source rasters are already fitted. Work in real pixel coordinates so
+// rotation, non-square scaling and clipping do not distort aspect ratio.
+bool DeliveryUV(float2 uv,out float2 sampleUV,out float alpha) {
+    float4 canvas=Polygon[5], layer=Polygon[6];
+    float2 canvasSize=round(canvas.zw*MaskControl.zw);
+    float2 local=(uv-canvas.xy)*MaskControl.zw;
+    sampleUV=0; alpha=0;
+    if(any(local<0)||any(local>=canvasSize))return false;
+    float2 sourceSize=round(layer.zw*canvasSize);
+    float2 rotated=sourceSize;
+    if(Polygon[1].x>.5)rotated=ceil(length(sourceSize)*.5)*2;
+    float2 transformed=rotated;
+    if(Polygon[1].y>.5)transformed=max(1,trunc(transformed*max(.0001,Transform.z)));
+    int kind=(int)Transition.x;
+    float motionZoom=1;
+    if(kind==15)motionZoom=(.82+.18*Transition.y)*(1+.18*(1-Transition.z));
+    if(kind==16)motionZoom=(1.22-.22*Transition.y)*(1-.20*(1-Transition.z));
+    if((kind==15 || kind==16) && Polygon[1].w>.5)
+        transformed=max(2,trunc(transformed*motionZoom*.5)*2);
+    float2 origin=trunc((canvasSize-transformed)*.5+
+        (Transform.xy+ShiftForMotion(kind,Transition.y,Transition.z))*canvasSize);
+    float2 pixel=local-origin;
+    if(any(pixel<0)||any(pixel>=transformed))return false;
+    float2 offset=(pixel/transformed-.5)*rotated;
+    float s=sin(Transform.w),c=cos(Transform.w);
+    float2 source=float2(c*offset.x+s*offset.y,-s*offset.x+c*offset.y)/sourceSize+.5;
+    if(any(source<0)||any(source>=1))return false;
+    float2 inset=.5/sourceSize;
+    sampleUV=clamp(source,inset,1-inset);
+    alpha=kind==1?Transition.y*Transition.z:1;
+    if(kind>=2 && kind<=10) {
+        float2 p=pixel-.5;
+        alpha=DeliveryReveal(DeliveryAxis(kind,VisibleUV(p,transformed,canvasSize,Polygon[0].xy)),Transition.y)*
+            DeliveryReveal(DeliveryAxis(kind,VisibleUV(p,transformed,canvasSize,Polygon[0].zw)),Transition.z);
+    }
+    return true;
+}
 float4 PSHdr(VSOut i):SV_TARGET {
     float2 uv=i.uv;
     float3 base=BaseImage.Sample(LinearSampler,uv).rgb;
@@ -719,7 +796,10 @@ float4 PSHdr(VSOut i):SV_TARGET {
     float s=sin(Transform.w),c=cos(Transform.w);
     float2 sourceUV=float2(c*offset.x+s*offset.y,-s*offset.x+c*offset.y)/max(.0001,Transform.z)+.5;
     float3 result=base;
-    if(all(sourceUV>=0)&&all(sourceUV<=1)) {
+    bool inside=all(sourceUV>=0)&&all(sourceUV<=1);
+    float transitionAlpha=TransitionCoverage(uv);
+    if(Operation.y<-1.5)inside=DeliveryUV(uv,sourceUV,transitionAlpha);
+    if(inside) {
         // Decode each of four neighbours before interpolating; never
         // interpolate PQ code values as if they were linear light.
         uint w,h; LayerImage.GetDimensions(w,h);
@@ -731,10 +811,23 @@ float4 PSHdr(VSOut i):SV_TARGET {
         float3 c0=PqLinear(LayerImage.Load(int3(clamp(origin+int2(0,1),0,edge),0)).rgb);
         float3 d=PqLinear(LayerImage.Load(int3(clamp(origin+1,0,edge),0)).rgb);
         float3 top=lerp(lerp(a,b,fraction.x),lerp(c0,d,fraction.x),fraction.y);
-        float weight=saturate(Grade.x)*TransitionCoverage(uv);
+        float weight=saturate(Grade.x)*transitionAlpha;
         result=lerp(base,top,weight);
     }
     return float4(Additional.z>.5?LinearPq(result):result,1);
+}
+// Delivery uses the existing software contract: composite in the original
+// transfer-encoded Rec.2020 signal (PQ or HLG). The NCL RGB<->YUV
+// matrix is affine, so source-over in this space matches YUV source-over
+// apart from bounded 10-bit rounding/chroma reconstruction. No EOTF or
+// OETF is applied here; FP16 preserves intermediate code precision.
+float4 PSHdrDelivery(VSOut i):SV_TARGET {
+    float3 base=BaseImage.Sample(LinearSampler,i.uv).rgb;
+    float2 sourceUV;
+    float alpha;
+    if(!DeliveryUV(i.uv,sourceUV,alpha))return float4(base,1);
+    float3 top=LayerImage.Sample(LinearSampler,sourceUV).rgb;
+    return float4(lerp(base,top,saturate(Grade.x)*alpha),1);
 }
 // Viewer-only shoulder on absolute linear Rec.2020 light. Preserve RGB
 // ratios; scope and export textures remain untouched. Use the reported
@@ -768,7 +861,18 @@ float4 PSMain(VSOut i) : SV_TARGET {
     float s=sin(Transform.w),c=cos(Transform.w);
     float2 sourceUV=float2(c*offset.x+s*offset.y,
         -s*offset.x+c*offset.y)/zoom+.5;
-    if(!adjust && Operation.y<-.5) {
+    if(!adjust && Operation.y<-1.5) {
+        float alpha=0;
+        if(!DeliveryUV(uv,sourceUV,alpha))
+            return float4(MonitorSignal(base.rgb,i.position.xy),base.a);
+        // Colour/effects/masks are already resolved on the source raster.
+        float4 image=LayerImage.Sample(LinearSampler,sourceUV);
+        float weight=saturate(Grade.x)*alpha*image.a;
+        float3 mixed=Blend(base.rgb,image.rgb,(int)Grade2.y);
+        float resultAlpha=weight+base.a*(1-weight);
+        return float4(saturate((mixed*weight+base.rgb*base.a*(1-weight))/max(.000001,resultAlpha)),
+            saturate(resultAlpha));
+    } else if(!adjust && Operation.y<-.5) {
         // The admitted native pin has no other masks/effects/affine
         // operations. Evaluate the same pixel-centre normalized inverse
         // homography as FFmpeg geq, with edge-clamped bilinear sampling.
@@ -803,7 +907,7 @@ float4 PSMain(VSOut i) : SV_TARGET {
     float2 texel=1.0/float2(max(1,canvasWidth),max(1,canvasHeight));
     float2 effectUV=(adjust?uv:sourceUV)-.5*texel;
     if(!ordered && (int)Effects[0].x>=12 && (int)Effects[0].x<=15) {
-        image=ExpandedSpatialSample(adjust?uv:sourceUV,texel,adjust,Effects[0]);
+        image=ExpandedSpatialSample(adjust?uv:sourceUV,texel,adjust,Effects[0],0);
         rgb=image.rgb;
     }
     if(!ordered)rgb=SimpleColour(rgb,effectUV);
@@ -1117,6 +1221,7 @@ struct Source {
     int64_t scrubPts=std::numeric_limits<int64_t>::min();
     bool adjustment{};
     bool still{};
+    int exportWidth{},exportHeight{};
     ComPtr<ID3D11Texture2D> texture;
     ComPtr<ID3D11ShaderResourceView> view;
     ComPtr<IDXGIKeyedMutex> mutex;
@@ -1260,8 +1365,9 @@ class Compositor {
     ComPtr<ID3D11Device> _device;
     ComPtr<ID3D11DeviceContext> _context;
     ComPtr<ID3D11VertexShader> _vs;
-    ComPtr<ID3D11PixelShader> _ps, _maskPs, _stackPs;
+    ComPtr<ID3D11PixelShader> _ps, _maskPs, _stackPs, _deliveryMaskPs;
     int _hdrProfile{};
+    bool _deliveryMode{};
     const bool _transparent;
     ComPtr<IDXGISwapChain4> _hdrSwap;
     HWND _hdrWindow{};
@@ -1308,6 +1414,13 @@ class Compositor {
     static constexpr uint64_t kEffectCacheBytes=64ull*1024*1024;
     static constexpr int kEffectCacheLimit=2;
     std::array<RenderTexture, 4> _effectScratch;
+    struct DeliveryScratch {
+        std::array<RenderTexture,4> effects;
+        RenderTexture mask;
+        int width{},height{};
+    };
+    std::array<DeliveryScratch,kMaxStages> _deliveryScratch;
+    static constexpr uint64_t kDeliveryScratchBytes=128ull*1024*1024;
     std::array<RenderTexture, 2> _historyScratch;
     struct HistoryFrame {
         RenderTexture raster;
@@ -1377,7 +1490,9 @@ class Compositor {
         ComPtr<IWICBitmapScaler> scaler;
         Check(factory->CreateBitmapScaler(&scaler),
             "Cannot allocate bounded graphics image scaler");
-        Check(scaler->Initialize(image.Get(),_width,_height,
+        const int rasterWidth=source.exportWidth?source.exportWidth:_width;
+        const int rasterHeight=source.exportHeight?source.exportHeight:_height;
+        Check(scaler->Initialize(image.Get(),rasterWidth,rasterHeight,
             WICBitmapInterpolationModeFant),
             "Cannot size title PNG to GPU canvas");
         ComPtr<IWICFormatConverter> converter;
@@ -1388,14 +1503,14 @@ class Compositor {
             WICBitmapDitherTypeNone,nullptr,0,
             WICBitmapPaletteTypeCustom),
             "Cannot decode transparent title pixels");
-        const auto stride=static_cast<UINT>(_width*4);
-        std::vector<uint8_t> pixels(static_cast<size_t>(stride)*_height);
+        const auto stride=static_cast<UINT>(rasterWidth*4);
+        std::vector<uint8_t> pixels(static_cast<size_t>(stride)*rasterHeight);
         Check(converter->CopyPixels(nullptr,stride,
             static_cast<UINT>(pixels.size()),pixels.data()),
             "Cannot upload WIC title image");
         D3D11_TEXTURE2D_DESC td{};
-        td.Width=static_cast<UINT>(_width);
-        td.Height=static_cast<UINT>(_height);
+        td.Width=static_cast<UINT>(rasterWidth);
+        td.Height=static_cast<UINT>(rasterHeight);
         td.MipLevels=td.ArraySize=1;
         td.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
         td.SampleDesc.Count=1;
@@ -1433,7 +1548,8 @@ class Compositor {
             "Decoder and GPU compositor devices cannot share D3D11 textures");
         D3D11_TEXTURE2D_DESC desc{}; source.texture->GetDesc(&desc);
         if(desc.Format!=(_hdrProfile?DXGI_FORMAT_R10G10B10A2_UNORM:DXGI_FORMAT_B8G8R8A8_UNORM) ||
-           desc.Width!=static_cast<UINT>(_width) || desc.Height!=static_cast<UINT>(_height))
+           desc.Width!=static_cast<UINT>(source.exportWidth?source.exportWidth:_width) ||
+           desc.Height!=static_cast<UINT>(source.exportHeight?source.exportHeight:_height))
             throw std::runtime_error("Decoder output format or dimensions do not match compositor.");
         Check(source.texture.As(&source.mutex),"D3D11VA layer has no keyed mutex");
         Check(_device->CreateShaderResourceView(source.texture.Get(),
@@ -1464,6 +1580,16 @@ class Compositor {
 
     void OpenDecoder(Source& source) {
         VerifySource(source);
+        if(source.exportWidth) {
+            // Dedicated stretched output has a different semantic identity
+            // from the viewer's fitted decoder. It must never enter its pool.
+            if(cv_gpu_open_export_compositor(source.path.c_str(),source.exportWidth,
+                source.exportHeight,_hdrProfile,&source.decoder)!=0)
+                throw std::runtime_error("Cannot open dedicated GPU delivery raster.");
+            BindDecoder(source);
+            VerifySource(source);
+            return;
+        }
         const DecoderKey key{Identify(source.path),_adapterId,_width,_height};
         if(!_hdrProfile && _hasAdapterId && _poolHealthy && !MemoryPressured()) {
             source.decoder=gDecoderPool.Take(key,_poolEpoch);
@@ -2037,7 +2163,11 @@ class Compositor {
         }
         _historyIdle=0;
     }
+    void DropDeliveryScratch() noexcept {
+        for(auto& scratch:_deliveryScratch)scratch=DeliveryScratch{};
+    }
     void DropEffectScratch() noexcept {
+        DropDeliveryScratch();
         for(auto& surface:_effectScratch) {
             if(surface.texture) ++_textureEvictions;
             surface=RenderTexture{};
@@ -2098,10 +2228,10 @@ class Compositor {
     }
 
     void InitTarget(RenderTexture& target, bool shared,
-        DXGI_FORMAT format=DXGI_FORMAT_B8G8R8A8_UNORM) {
+        DXGI_FORMAT format=DXGI_FORMAT_B8G8R8A8_UNORM,int rasterWidth=0,int rasterHeight=0) {
         D3D11_TEXTURE2D_DESC td{};
-        td.Width = static_cast<UINT>(_width);
-        td.Height = static_cast<UINT>(_height);
+        td.Width = static_cast<UINT>(rasterWidth?rasterWidth:_width);
+        td.Height = static_cast<UINT>(rasterHeight?rasterHeight:_height);
         td.ArraySize = 1;
         td.MipLevels = 1;
         td.Format = format;
@@ -2265,9 +2395,11 @@ class Compositor {
 
     void DrawStackPass(ID3D11ShaderResourceView* input,ID3D11ShaderResourceView* original,
         const RenderTexture& output,const Float4& effect,float mode,
-        const Float4& look,const Float4& extra) {
+        const Float4& look,const Float4& extra,int rasterWidth=0,int rasterHeight=0,float pixelScale=0) {
         std::array<Float4,22> header{};
-        header[5].z=static_cast<float>(_width); header[5].w=static_cast<float>(_height);
+        header[5].z=static_cast<float>(rasterWidth?rasterWidth:_width);
+        header[5].w=static_cast<float>(rasterHeight?rasterHeight:_height);
+        header[8].x=pixelScale;
         header[9].w=mode; header[18]=effect;
         header[10]=look; header[11]=extra;
         _context->PSSetShader(_stackPs.Get(),nullptr,0);
@@ -2285,14 +2417,19 @@ class Compositor {
     }
 
     ID3D11ShaderResourceView* OrderedEffects(ID3D11ShaderResourceView* input,
-        const LayerConstants& params) {
-        if(_hdrProfile || !input || params.operation.y<0)
+        const LayerConstants& params,DeliveryScratch* deliveryScratch=nullptr,float pixelScale=0) {
+        const bool delivery=deliveryScratch!=nullptr;
+        const int effectWidth=delivery?deliveryScratch->width:_width;
+        const int effectHeight=delivery?deliveryScratch->height:_height;
+        const float scale=delivery?pixelScale:effectWidth/960.0f;
+        auto& scratch=delivery?deliveryScratch->effects:_effectScratch;
+        if(_hdrProfile || !input || (params.operation.y<0 && !delivery))
             throw std::runtime_error("Invalid ordered SDR effect stage.");
         EnsureStackShader();
         if(params.advancedColour.w!=1)throw std::runtime_error("Invalid ordered GPU flag.");
         int required=OrderedScratchRequired(params);
         uint64_t estimatedSamples=0;
-        const uint64_t pixels=uint64_t(_width)*_height;
+        const uint64_t pixels=uint64_t(effectWidth)*effectHeight;
         for(int mask=0;mask<std::clamp(static_cast<int>(params.operation.z),0,4);mask++)
             if(static_cast<int>(params.maskBank[mask].z)>1)
                 throw std::runtime_error("Ordered GPU corner pin unsupported.");
@@ -2313,11 +2450,11 @@ class Compositor {
                 throw std::runtime_error("Invalid ordered endpoint workload.");
             uint64_t taps=1;
             if(effect.x==22) {
-                const int r=std::max(1,static_cast<int>(std::floor(std::clamp(amount,0.f,4.f)*_width/960.0f+.5f)));
+                const int r=std::max(1,static_cast<int>(std::floor(std::clamp(amount,0.f,4.f)*scale+.5f)));
                 taps=uint64_t(2*r+1)*(2*r+1)*(r==1?1:8);
             } else if(effect.x==8 || effect.x==17 || effect.x==18 || effect.x==25) {
                 const float sigma=effect.x==8?std::clamp(amount,0.f,10.f):
-                    (effect.x==25?10.f:std::clamp(radiusParam,1.f,32.f))*_width/960.f;
+                    (effect.x==25?10.f:std::clamp(radiusParam,1.f,32.f))*scale;
                 taps=4+4*static_cast<uint64_t>(std::ceil(3*sigma)/2);
             } else if(effect.x==12 || effect.x==14 || effect.x==24 || effect.x==26 || effect.x==9)taps=9;
             else if(effect.x==23)taps=5; // compact reduction visits each input pixel only twice
@@ -2334,20 +2471,23 @@ class Compositor {
             if(estimatedSamples>500000000ull)
                 throw std::runtime_error("Ordered GPU stack exceeds bounded shader work; use software rendering.");
         }
-        const uint64_t bytes=uint64_t(_width)*_height*4*required;
+        const uint64_t bytes=uint64_t(effectWidth)*effectHeight*4*required;
         if(bytes>128ull*1024*1024)
             throw std::runtime_error("Ordered GPU effect scratch exceeds the available budget.");
         uint64_t additional=0;
         for(int k=0;k<required;k++)
-            if(!_effectScratch[k].texture)additional+=uint64_t(_width)*_height*4;
+            if(!scratch[k].texture)additional+=uint64_t(effectWidth)*effectHeight*4;
         CheckNewScratchBytes(additional);
         for(int k=0;k<required;k++)
-            if(!_effectScratch[k].texture) InitTarget(_effectScratch[k],false);
+            if(!scratch[k].texture) InitTarget(scratch[k],false,DXGI_FORMAT_B8G8R8A8_UNORM,effectWidth,effectHeight);
         _effectScratchUsed=true;
+        auto pass=[&](ID3D11ShaderResourceView* src,ID3D11ShaderResourceView* original,const RenderTexture& dst,const Float4& effect,float mode,const Float4& look,const Float4& extra) {
+            DrawStackPass(src,original,dst,effect,mode,look,extra,delivery?effectWidth:0,delivery?effectHeight:0,delivery?scale:0);
+        };
         auto freeSlot=[&](ID3D11ShaderResourceView* first,ID3D11ShaderResourceView* second,
             ID3D11ShaderResourceView* third=nullptr) {
             for(int k=0;k<required;k++) {
-                auto* view=_effectScratch[k].view.Get();
+                auto* view=scratch[k].view.Get();
                 if(view!=first && view!=second && view!=third) return k;
             }
             throw std::runtime_error("No free GPU effect scratch texture.");
@@ -2357,31 +2497,31 @@ class Compositor {
             if(effect.x==0 || (effect.x!=5 && std::abs(effect.y)<.000001f))return src;
             if(effect.x==22) {
                 if(effect.y<0 || effect.y>4)throw std::runtime_error("Invalid GPU median radius.");
-                const int radius=std::max(1,static_cast<int>(std::floor(effect.y*_width/960.0f+.5f)));
-                const uint64_t samples=uint64_t(_width)*_height*(2*radius+1)*(2*radius+1)*8;
+                const int radius=std::max(1,static_cast<int>(std::floor(effect.y*scale+.5f)));
+                const uint64_t samples=uint64_t(effectWidth)*effectHeight*(2*radius+1)*(2*radius+1)*8;
                 if(radius>1 && samples>350000000ull)
                     throw std::runtime_error("Exact GPU median exceeds bounded sampling workload; use software median.");
             }
-            if(effect.x==23 && std::floor(effect.y*_width/960.0f+.5f)<=1)return src;
+            if(effect.x==23 && std::floor(effect.y*scale+.5f)<=1)return src;
             int next=freeSlot(src,protectedView);
             if(effect.x==23) {
-                DrawStackPass(src,nullptr,_effectScratch[next],effect,1,look,extra);
-                auto* horizontal=_effectScratch[next].view.Get();
+                pass(src,nullptr,scratch[next],effect,1,look,extra);
+                auto* horizontal=scratch[next].view.Get();
                 next=freeSlot(src,horizontal,protectedView);
-                DrawStackPass(horizontal,nullptr,_effectScratch[next],effect,2,look,extra);
-                auto* compact=_effectScratch[next].view.Get();
+                pass(horizontal,nullptr,scratch[next],effect,2,look,extra);
+                auto* compact=scratch[next].view.Get();
                 next=freeSlot(src,compact,protectedView);
-                DrawStackPass(compact,src,_effectScratch[next],effect,3,look,extra);
+                pass(compact,src,scratch[next],effect,3,look,extra);
             } else if(effect.x==8 || effect.x==17 || effect.x==18 || effect.x==25) {
-                DrawStackPass(src,nullptr,_effectScratch[next],effect,1,look,extra);
-                auto* horizontal=_effectScratch[next].view.Get();
+                pass(src,nullptr,scratch[next],effect,1,look,extra);
+                auto* horizontal=scratch[next].view.Get();
                 next=freeSlot(src,horizontal,protectedView);
-                DrawStackPass(horizontal,src,_effectScratch[next],effect,2,look,extra);
+                pass(horizontal,src,scratch[next],effect,2,look,extra);
             } else if(effect.x==28 || effect.x==29) {
                 if(slot!=0 || !_historyView) throw std::runtime_error("Missing exact GPU temporal history.");
-                DrawStackPass(src,_historyView,_effectScratch[next],effect,0,look,extra);
-            } else DrawStackPass(src,nullptr,_effectScratch[next],effect,0,look,extra);
-            return _effectScratch[next].view.Get();
+                pass(src,_historyView,scratch[next],effect,0,look,extra);
+            } else pass(src,nullptr,scratch[next],effect,0,look,extra);
+            return scratch[next].view.Get();
         };
         auto runEffect=[&](const Float4& effect,const Float4& look,const Float4& extra,int slot) {
             input=renderEffect(input,effect,look,extra,slot,nullptr);
@@ -2440,9 +2580,9 @@ class Compositor {
                 if(!accumulated) accumulated=rendered;
                 else if(accumulated!=rendered) {
                     int target=freeSlot(original,accumulated,rendered);
-                    DrawStackPass(rendered,accumulated,_effectScratch[target],
+                    pass(rendered,accumulated,scratch[target],
                         Float4{31,weight/(total+weight),0,0},0,Float4{},Float4{});
-                    accumulated=_effectScratch[target].view.Get();
+                    accumulated=scratch[target].view.Get();
                 }
                 total+=weight;
             }
@@ -2452,9 +2592,96 @@ class Compositor {
         return input;
     }
 
+    ID3D11ShaderResourceView* PrepareDeliveryRaster(const Source& source,const LayerConstants& params,
+        std::array<Float4,22> header,int count) {
+        if(_hdrProfile) {
+            if(count || params.advancedColour.w!=0)throw std::runtime_error("HDR source effects unsupported.");
+            return source.view.Get();
+        }
+        const int width=source.exportWidth,height=source.exportHeight;
+        const bool ordered=params.advancedColour.w>.5f;
+        if(!ordered && !count)return source.view.Get();
+        // Stable size-keyed workspaces avoid reallocating on every layer of
+        // every frame. All sizes share one hard resident scratch budget.
+        DeliveryScratch* workspace=nullptr;
+        uint64_t resident=0;
+        for(auto& entry:_deliveryScratch) {
+            if(entry.width==width && entry.height==height)workspace=&entry;
+            const uint64_t bytes=uint64_t(entry.width)*entry.height*4;
+            for(const auto& texture:entry.effects)if(texture.texture)resident+=bytes;
+            if(entry.mask.texture)resident+=bytes;
+        }
+        if(!workspace)for(auto& entry:_deliveryScratch)if(!entry.width) {
+            workspace=&entry; entry.width=width; entry.height=height; break;
+        }
+        if(!workspace)throw std::runtime_error("Delivery scratch table exhausted.");
+        const uint64_t bytes=uint64_t(width)*height*4;
+        const int required=ordered?OrderedScratchRequired(params):0;
+        uint64_t missing=count && !workspace->mask.texture?bytes:0;
+        for(int k=0;k<required;k++)if(!workspace->effects[k].texture)missing+=bytes;
+        if(resident+missing>kDeliveryScratchBytes)
+            throw std::runtime_error("Delivery source effects exceed aggregate scratch memory.");
+        CheckNewScratchBytes(missing);
+        D3D11_VIEWPORT viewport{};
+        viewport.Width=static_cast<float>(width); viewport.Height=static_cast<float>(height);
+        viewport.MaxDepth=1;
+        _context->RSSetViewports(1,&viewport);
+        auto* filtered=source.view.Get();
+        if(ordered) filtered=OrderedEffects(filtered,params,workspace,params.polygon[1].z);
+        _effectScratchUsed=true;
+        if(!count)return filtered;
+        if(!workspace->mask.texture) {
+            CheckNewScratchBytes(bytes);
+            InitTarget(workspace->mask,false,DXGI_FORMAT_B8G8R8A8_UNORM,width,height);
+        }
+        if(!_deliveryMaskPs) {
+            static const auto bytecode=CompileShader("PSDeliveryMask","ps_4_0");
+            Check(_device->CreatePixelShader(bytecode->GetBufferPointer(),bytecode->GetBufferSize(),
+                nullptr,&_deliveryMaskPs),"Create source coverage shader");
+        }
+        UploadMaskGeometry(params,count);
+        header[5].z=static_cast<float>(width); header[5].w=static_cast<float>(height);
+        _context->PSSetShader(_deliveryMaskPs.Get(),nullptr,0);
+        _context->UpdateSubresource(_constants.Get(),0,nullptr,header.data(),0,0);
+        _context->PSSetConstantBuffers(0,1,_constants.GetAddressOf());
+        _context->PSSetSamplers(0,1,_sampler.GetAddressOf());
+        ID3D11ShaderResourceView* inputs[]={nullptr,filtered,nullptr,_maskGeometryView.Get(),source.view.Get()};
+        _context->PSSetShaderResources(0,5,inputs);
+        _context->OMSetRenderTargets(1,workspace->mask.target.GetAddressOf(),nullptr);
+        _context->Draw(3,0);
+        ID3D11ShaderResourceView* empty[]={nullptr,nullptr,nullptr,nullptr,nullptr};
+        _context->PSSetShaderResources(0,5,empty);
+        ID3D11RenderTargetView* target=nullptr;
+        _context->OMSetRenderTargets(1,&target,nullptr);
+        return workspace->mask.view.Get();
+    }
+
     bool Draw(const Source& source,const LayerConstants& params,
         const RenderTexture& below,const RenderTexture& output,
         EffectCheckpoint* checkpoint,bool reuseEffect) {
+        const bool delivery=params.operation.y==-2;
+        if(delivery) {
+            if(!_exportEncoder || source.adjustment || !source.exportWidth ||
+                params.operation.z<0 || params.operation.z>4 ||
+                !std::isfinite(params.polygon[1].z) || params.polygon[1].z<=0)
+                throw std::runtime_error("Invalid native delivery geometry stage.");
+            const auto& canvas=params.polygon[5];
+            const auto& layer=params.polygon[6];
+            const auto& texture=params.polygon[7];
+            const auto finite=[](const Float4& v) {
+                return std::isfinite(v.x) && std::isfinite(v.y) &&
+                    std::isfinite(v.z) && std::isfinite(v.w);
+            };
+            if(!finite(canvas) || !finite(layer) || !finite(texture) ||
+                canvas.x<0 || canvas.y<0 || canvas.z<=0 || canvas.w<=0 ||
+                canvas.x+canvas.z>1.00001f || canvas.y+canvas.w>1.00001f ||
+                layer.z<=0 || layer.w<=0 || texture.x!=0 || texture.y!=0 ||
+                texture.z!=1 || texture.w!=1 ||
+                std::abs(layer.z*canvas.z*_width-source.exportWidth)>.01f ||
+                std::abs(layer.w*canvas.w*_height-source.exportHeight)>.01f)
+                throw std::runtime_error("Invalid native export source rectangle.");
+        } else if(source.exportWidth)
+            throw std::runtime_error("Dedicated export raster requires geometry mode.");
         bool effectWritten=false;
         D3D11_VIEWPORT viewport{};
         viewport.Width=static_cast<float>(_width);
@@ -2474,7 +2701,10 @@ class Compositor {
         for(int mask=0;mask<count;++mask)
             if(static_cast<int>(params.maskBank[mask].z)==1)header[5].y=1;
         auto* layerView=source.view.Get();
-        if(params.advancedColour.w>.5f) {
+        if(delivery) {
+            layerView=PrepareDeliveryRaster(source,params,header,count);
+            _context->RSSetViewports(1,&viewport);
+        } else if(params.advancedColour.w>.5f) {
             if(reuseEffect && checkpoint)layerView=checkpoint->raster.view.Get();
             else {
                 layerView=OrderedEffects(source.adjustment?below.view.Get():layerView,params);
@@ -2490,7 +2720,7 @@ class Compositor {
                 }
             }
         }
-        auto* coverage=_hdrProfile?nullptr:PrepareMask(params,header,count);
+        auto* coverage=(_hdrProfile || delivery)?nullptr:PrepareMask(params,header,count);
         header[9].w=coverage?1.0f:0.0f;
         _context->OMSetRenderTargets(1,output.target.GetAddressOf(),nullptr);
         _context->PSSetShader(_ps.Get(),nullptr,0);
@@ -2500,8 +2730,8 @@ class Compositor {
         _context->PSSetSamplers(0,1,_sampler.GetAddressOf());
         ID3D11ShaderResourceView* resources[]={
             below.view.Get(),layerView,coverage,
-            count && !coverage?_maskGeometryView.Get():nullptr,
-            params.advancedColour.w>.5f && !source.adjustment?source.view.Get():nullptr};
+            count && !coverage && !delivery?_maskGeometryView.Get():nullptr,
+            params.advancedColour.w>.5f && !source.adjustment && !delivery?source.view.Get():nullptr};
         _context->PSSetShaderResources(0,5,resources);
         _context->Draw(3,0);
         ID3D11ShaderResourceView* nulls[]={nullptr,nullptr,nullptr,nullptr,nullptr};
@@ -2513,13 +2743,29 @@ class Compositor {
 
 public:
     explicit Compositor(const wchar_t* const* paths,int count,
-        int width,int height,int profile=0,bool transparent=false):_width(width),_height(height),_hdrProfile(profile),_transparent(transparent) {
+        int width,int height,int profile=0,bool transparent=false,const int* rasters=nullptr):_width(width),_height(height),_hdrProfile(profile),_deliveryMode(rasters!=nullptr),_transparent(transparent) {
         if(transparent && (profile || count!=1)) throw std::runtime_error("Transparent compositor requires one SDR source.");
         if(profile<0 || profile>2) throw std::runtime_error("Invalid HDR profile");
         if(!paths || count<1 || count>kMaxStages ||
             width<2 ||height<2 ||width>3840 ||height>2160 ||
             (width&1)||(height&1))
             throw std::runtime_error("GPU compositor supports 1-4 sources and even <=3840x2160 output.");
+        if(rasters) {
+            if(transparent)throw std::runtime_error("Delivery rasters cannot use transparent preview.");
+            uint64_t pixels=0;
+            for(int i=0;i<count;++i) {
+                int rw=rasters[i*2],rh=rasters[i*2+1];
+                if(rw==0 && rh==0) {
+                    if(profile)throw std::runtime_error("HDR delivery requires explicit source rasters.");
+                    continue;
+                }
+                if(!paths[i] || !*paths[i] || rw<2 || rh<2 || rw>8192 || rh>8192 ||
+                    uint64_t(rw)*rh>33554432ull)
+                    throw std::runtime_error("Invalid delivery raster dimensions.");
+                pixels+=uint64_t(rw)*rh;
+                if(pixels>67108864ull)throw std::runtime_error("Delivery raster budget exceeded.");
+            }
+        }
         D3D_FEATURE_LEVEL level{};
         D3D_FEATURE_LEVEL requested[]={
             D3D_FEATURE_LEVEL_11_0,D3D_FEATURE_LEVEL_10_1};
@@ -2542,6 +2788,10 @@ public:
                 throw std::runtime_error("GPU render plan contains null source path.");
             auto source=std::make_unique<Source>();
             std::wstring path(paths[i]);
+            if(rasters) {
+                source->exportWidth=rasters[i*2]; source->exportHeight=rasters[i*2+1];
+                if(source->exportWidth)CheckNewScratchBytes(uint64_t(source->exportWidth)*source->exportHeight*4);
+            }
             if(_hdrProfile && (path.empty() || (path.size()>=4 && _wcsicmp(path.c_str()+path.size()-4,L".png")==0)))
                 throw std::runtime_error("HDR compositor accepts tagged video only.");
             if(path.empty()) {
@@ -2565,6 +2815,10 @@ public:
                 source->identity=MakeIdentity(path,source->expectedFile);
                 OpenDecoder(*source);
             }
+            if(source->exportWidth) {
+                SampleMemory();
+                if(MemoryPressured())throw std::runtime_error("Delivery source exceeds GPU memory budget.");
+            }
             _sources.push_back(std::move(source));
         }
 
@@ -2572,7 +2826,7 @@ public:
         // variants once per process, but create device-local shader objects.
         static const auto vertexBytecode=CompileShader("VSMain","vs_4_0");
         static const auto pixelBytecode=CompileShader("PSMain","ps_4_0");
-        auto selectedBytecode=_hdrProfile?CompileShader("PSHdr","ps_4_0"):pixelBytecode;
+        auto selectedBytecode=_hdrProfile?CompileShader(_deliveryMode?"PSHdrDelivery":"PSHdr","ps_4_0"):pixelBytecode;
         Check(_device->CreateVertexShader(vertexBytecode->GetBufferPointer(),
             vertexBytecode->GetBufferSize(),nullptr,&_vs),
             "Cannot create HLSL vertex shader");
@@ -2650,7 +2904,7 @@ public:
             return; // Source destructors close the sessions.
         }
         for(auto& source:_sources) {
-            if(!source->decoder || source->acquired ||
+            if(!source->decoder || source->acquired || source->exportWidth ||
                 !source->decoderKey.file.Matches(Identify(source->path))) continue;
             // Drop all consumer references BEFORE handing the exclusive
             // decoder lease to another device. No pool-owned imported view.
@@ -2798,8 +3052,8 @@ public:
         return static_cast<int>(_pngEncoder->Packet(_context.Get(),bytes,size_t(capacity)));
     }
     void StartExport(const wchar_t* path,int hevc,int rateNum,int rateDen,int kbps,int cll=0,int fall=0) {
-        if(!_poolHealthy || _exportEncoder || _pngEncoder)
-            throw std::runtime_error("Invalid native export session.");
+        if(!_poolHealthy || _exportEncoder || _pngEncoder || (_hdrProfile && !_deliveryMode))
+            throw std::runtime_error("Invalid native export session (HDR requires delivery compositor).");
         if(!_hdrProfile) {
             for(size_t i=0;i<_pingpong.size();++i) DropScratch(i);
             _scratchFormat=DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -3375,7 +3629,7 @@ public:
             // cannot lose its scratch budget to a newly admitted cache.
             int orderedRequired=0;
             for(int i=reuse+1;i<Count();++i)if(active[i] &&
-                layers[i].advancedColour.w>.5f && !effectHits[i])
+                layers[i].advancedColour.w>.5f && layers[i].operation.y!=-2 && !effectHits[i])
                 orderedRequired=std::max(orderedRequired,OrderedScratchRequired(layers[i]));
             if(orderedRequired) {
                 const uint64_t bytes=uint64_t(_width)*_height*4;
@@ -3691,11 +3945,11 @@ __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
     // ABI 21 adds lightweight decoder-only reservations.
     return 21;
 }
-static int OpenComposite(const wchar_t* const* paths,int count,int width,int height,int profile,void** result,bool transparent=false) noexcept {
+static int OpenComposite(const wchar_t* const* paths,int count,int width,int height,int profile,void** result,bool transparent=false,const int* rasters=nullptr) noexcept {
     if(!result) return -1;
     *result=nullptr;
     try {
-        auto context=std::make_unique<Compositor>(paths,count,width,height,profile,transparent);
+        auto context=std::make_unique<Compositor>(paths,count,width,height,profile,transparent,rasters);
         *result=context.release();
         gOpenFailure.clear();
         return 0;
@@ -3923,7 +4177,12 @@ __declspec(dllexport) int __cdecl cv_composite_export_open_hdr(
     catch(const std::exception& ex) {compositor->SetError(ex);return -1;}
     catch(...) {return -1;}
 }
-__declspec(dllexport) unsigned int __cdecl cv_composite_export_abi() noexcept { return 2; }
+__declspec(dllexport) unsigned int __cdecl cv_composite_export_abi() noexcept { return 8; }
+__declspec(dllexport) int __cdecl cv_composite_open_delivery(
+    const wchar_t* const* paths,int count,int width,int height,int profile,const int* rasters,void** result) noexcept {
+    if(!rasters) { if(result)*result=nullptr; return -1; }
+    return OpenComposite(paths,count,width,height,profile,result,false,rasters);
+}
 __declspec(dllexport) int __cdecl cv_composite_export_open(
     void* handle,const wchar_t* path,int hevc,int rateNum,int rateDen,int kbps) noexcept {
     if(!handle) return -1;

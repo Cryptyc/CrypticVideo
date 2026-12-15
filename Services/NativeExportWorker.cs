@@ -10,13 +10,33 @@ namespace CrypticVideo.Services;
 internal static class NativeExportWorker
 {
     internal const string Argument = "--native-export-worker";
-    private const int Magic = 0x43564541; // CVEA: extended ordered-effect descriptors
+    private const int Magic = 0x43564544; // CVED: dedicated export source raster sizes
     private const int PrerenderMagic = 0x43565052; // CVPR: lossless SDR composite
-    private const int PlaybackMagic = 0x43565042; // CVPB: bounded opaque H264 cache
+    private const int PlaybackMagic = 0x43565043; // CVPC: bounded opaque H264 cache with encoder identity
     private const int AlphaMagic = 0x43564150; // CVAP: transparent clip intermediate
     internal const int MaximumClipFrames = 18000;
     private const byte Ack = 0xAC;
     private static readonly TimeSpan OperationLimit = TimeSpan.FromSeconds(45);
+
+    internal static byte EncoderForVendor(uint vendor) => vendor switch
+    {
+        0x10de => 1, // NVIDIA
+        0x8086 => 2, // Intel
+        0x1002 => 3, // AMD
+        _ => throw new NotSupportedException("No native encoder for compositor adapter.")
+    };
+
+    internal static string EncoderName(byte backend, bool hevc) =>
+        EncoderName(backend, hevc ? ExportVideoCodec.Hevc : ExportVideoCodec.H264);
+
+    internal static string EncoderName(byte backend, ExportVideoCodec codec) =>
+        ExportProfiles.CodecName(codec) + "_" + (backend switch
+        {
+            1 => "nvenc",
+            2 => "qsv",
+            3 => "amf",
+            _ => throw new InvalidDataException("Invalid native encoder identity.")
+        });
 
     internal static bool IsMode(string[] args) =>
         args.Length == 1 && args[0] == Argument;
@@ -43,8 +63,13 @@ internal static class NativeExportWorker
 
     internal static byte[] Header(IReadOnlyList<string> paths, int width, int height,
         string output, bool hevc, int numerator, int denominator, int bitrate, long count,
-        int hdrProfile=0,int cll=0,int fall=0, long? prerenderMaximumBytes=null, bool transparent=false, bool gpuPlayback=false)
+        int hdrProfile=0,int cll=0,int fall=0, long? prerenderMaximumBytes=null, bool transparent=false, bool gpuPlayback=false, bool av1=false,
+        IReadOnlyList<GpuDeliveryGeometry?>? geometry=null)
     {
+        if (geometry is not null && (prerenderMaximumBytes.HasValue || geometry.Count != paths.Count))
+            throw new ArgumentException("Source raster sizes require delivery mode and one entry per stage.");
+        if (av1 && (hevc || prerenderMaximumBytes.HasValue || hdrProfile != 0))
+            throw new ArgumentException("AV1 requires SDR delivery mode.");
         using var stream = new MemoryStream();
         using (var writer = new BinaryWriter(stream, System.Text.Encoding.UTF8, leaveOpen: true))
         {
@@ -53,12 +78,17 @@ internal static class NativeExportWorker
             writer.Write(gpuPlayback ? PlaybackMagic : transparent ? AlphaMagic : prerenderMaximumBytes.HasValue ? PrerenderMagic : Magic);
             writer.Write(paths.Count);
             writer.Write(width); writer.Write(height);
-            writer.Write(output); writer.Write(hevc);
+            writer.Write(output); writer.Write((byte)(av1 ? 2 : hevc ? 1 : 0));
             writer.Write(numerator); writer.Write(denominator);
             writer.Write(bitrate); writer.Write(count);
             writer.Write(hdrProfile); writer.Write(cll); writer.Write(fall);
             foreach (var path in paths) writer.Write(path);
             if (prerenderMaximumBytes is { } maximum) writer.Write(maximum);
+            else for (int i = 0; i < paths.Count; ++i)
+            {
+                writer.Write(geometry?[i]?.RasterWidth ?? 0);
+                writer.Write(geometry?[i]?.RasterHeight ?? 0);
+            }
         }
         return stream.ToArray();
     }
@@ -76,7 +106,7 @@ internal static class NativeExportWorker
         return result;
     }
 
-    internal static async Task EncodeAsync(GpuCompositePlan plan, RenderSequence sequence,
+    internal static async Task<string> EncodeAsync(GpuCompositePlan plan, RenderSequence sequence,
         ExportSettings settings, string path, long count,
         IProgress<RenderProgress>? progress, CancellationToken token,
         long? prerenderMaximumBytes = null, bool transparent = false, bool gpuPlayback = false)
@@ -85,7 +115,7 @@ internal static class NativeExportWorker
         // admission latch. Check before launching it here in the parent.
         GpuWorkloadAdmission.Shared.RequireNativeGpu();
         using var measure = RendererProfiler.Measure(prerenderMaximumBytes.HasValue ?
-            "Native D3D11/PNG lossless pre-render wall" : "Native D3D11/NVENC export wall");
+            "Native D3D11/PNG lossless pre-render wall" : "Native D3D11 hardware export wall");
         await using var child = await ChildProcess.StartScheduledAsync(CreateStartInfo(),
             prerenderMaximumBytes.HasValue ? "Isolated native GPU pre-render" : "Isolated native GPU export",
             token, GlobalResourceManager.Priority.Normal,
@@ -95,12 +125,17 @@ internal static class NativeExportWorker
         var output = process.StandardOutput.BaseStream;
         try
         {
-            await ExchangeAsync(Header(plan.SourcePaths, settings.Width, settings.Height, path,
+            bool encoderHandshake = !prerenderMaximumBytes.HasValue || gpuPlayback;
+            var backend = await ExchangeAsync(Header(plan.SourcePaths, settings.Width, settings.Height, path,
                 settings.Codec == ExportVideoCodec.Hevc, sequence.FrameRate.Numerator,
                 sequence.FrameRate.Denominator, settings.VideoBitrateKbps, count,
                 (int)plan.NativeHdrProfile, sequence.ColourSettings?.ExportMaxCll ?? 0,
-                sequence.ColourSettings?.ExportMaxFall ?? 0, prerenderMaximumBytes, transparent, gpuPlayback),
-                input, output, process, child.ExecutionToken).ConfigureAwait(false);
+                sequence.ColourSettings?.ExportMaxFall ?? 0, prerenderMaximumBytes, transparent, gpuPlayback,
+                av1: settings.Codec == ExportVideoCodec.Av1,
+                geometry: prerenderMaximumBytes.HasValue ? null :
+                    plan.Layers.Select(l => l.DeliveryGeometry).ToArray()),
+                input, output, process, child.ExecutionToken, encoderHandshake).ConfigureAwait(false);
+            var encoderName = encoderHandshake ? EncoderName(backend, settings.Codec) : "png";
             var report = Stopwatch.StartNew();
             for (long index = 0; index < count; index++)
             {
@@ -137,6 +172,7 @@ internal static class NativeExportWorker
             if (process.ExitCode != 0)
                 throw new InvalidOperationException(ChildProcess.Failure(
                     $"Native GPU worker exited with {process.ExitCode}", errors));
+            return encoderName;
         }
         catch (IOException ex)
         {
@@ -156,8 +192,8 @@ internal static class NativeExportWorker
         // coordinator deletes its temporary files or starts any fallback.
     }
 
-    private static async Task ExchangeAsync(byte[] request, Stream input,
-        Stream output, Process process, CancellationToken token)
+    private static async Task<byte> ExchangeAsync(byte[] request, Stream input,
+        Stream output, Process process, CancellationToken token, bool encoderHandshake = false)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(OperationLimit);
@@ -168,7 +204,7 @@ internal static class NativeExportWorker
         {
             await input.WriteAsync(request, deadline.Token).ConfigureAwait(false);
             await input.FlushAsync(deadline.Token).ConfigureAwait(false);
-            await ReadAckAsync(output, deadline.Token).ConfigureAwait(false);
+            return await ReadAckAsync(output, deadline.Token, encoderHandshake).ConfigureAwait(false);
         }
         catch (Exception ex) when ((ex is IOException or OperationCanceledException) &&
             deadline.IsCancellationRequested && !token.IsCancellationRequested)
@@ -177,11 +213,14 @@ internal static class NativeExportWorker
         }
     }
 
-    private static async Task ReadAckAsync(Stream output, CancellationToken token)
+    private static async Task<byte> ReadAckAsync(Stream output, CancellationToken token,
+        bool encoderHandshake = false)
     {
         var buffer = new byte[1];
         await output.ReadExactlyAsync(buffer, token).ConfigureAwait(false);
-        if (buffer[0] != Ack) throw new IOException("Invalid native worker acknowledgement.");
+        if (encoderHandshake ? buffer[0] is < 1 or > 3 : buffer[0] != Ack)
+            throw new IOException("Invalid native worker acknowledgement.");
+        return buffer[0];
     }
 
     // Worker is a headless entry point, before Avalonia/normal application
@@ -205,7 +244,7 @@ internal static class NativeExportWorker
             if (stages is < 1 or > GpuCompositePlan.MaximumStages)
                 throw new InvalidDataException("Invalid native worker stage count.");
             var path = reader.ReadString();
-            var hevc = reader.ReadBoolean();
+            var codec = (ExportVideoCodec)reader.ReadByte();
             var numerator = reader.ReadInt32();
             var denominator = reader.ReadInt32();
             var bitrate = reader.ReadInt32();
@@ -215,14 +254,14 @@ internal static class NativeExportWorker
             if (count is < 1 or > int.MaxValue ||
                 !new Models.SequenceFrameRate(numerator, denominator).IsValid ||
                 bitrate is < 500 or > 120000 || hdrProfile is < 0 or > 2 ||
-                (hdrProfile != 0 && !hevc) || cll is < 0 or > 10000 || fall < 0 || fall > cll)
+                !Enum.IsDefined(codec) || (hdrProfile != 0 && codec != ExportVideoCodec.Hevc) || cll is < 0 or > 10000 || fall < 0 || fall > cll)
                 throw new InvalidDataException("Invalid native worker export settings.");
             var paths = new string[stages];
             for (var i = 0; i < stages; i++) paths[i] = reader.ReadString();
             if (prerender)
             {
                 var maximum = reader.ReadInt64();
-                if (hdrProfile != 0 || count > (transparent ? MaximumClipFrames : BackgroundPreviewCache.SegmentFrames) ||
+                if (codec != ExportVideoCodec.H264 || hdrProfile != 0 || count > (transparent ? MaximumClipFrames : BackgroundPreviewCache.SegmentFrames) ||
                     (transparent && stages != 1) ||
                     width is not (960 or 1920 or 3840) || height != width * 9 / 16 ||
                     maximum < 1024 * 1024 || maximum > 16384L * 1024 * 1024)
@@ -235,7 +274,7 @@ internal static class NativeExportWorker
             if (gpuPlayback)
             {
                 playbackMaximum = reader.ReadInt64();
-                if (hevc || hdrProfile != 0 || width != 960 || height != 540 ||
+                if (codec != ExportVideoCodec.H264 || hdrProfile != 0 || width != 960 || height != 540 ||
                     count > BackgroundPreviewCache.SegmentFrames ||
                     playbackMaximum < 1024 * 1024 || playbackMaximum > 16384L * 1024 * 1024)
                     throw new InvalidDataException("Invalid GPU playback intermediate settings.");
@@ -245,12 +284,31 @@ internal static class NativeExportWorker
                 if (gpuPlayback && new FileInfo(path).Length > playbackMaximum)
                     throw new IOException("Native playback intermediate exceeded disk allowance.");
             }
-            var renderer = NativeGpuCompositor.OpenPaths(paths, width, height,hdrProfile);
+            var rasters = new (int Width, int Height)[stages];
+            if (!gpuPlayback)
+            {
+                long total = 0;
+                for (int i = 0; i < stages; ++i)
+                {
+                    int rw = reader.ReadInt32(), rh = reader.ReadInt32();
+                    if ((rw != 0 || rh != 0) && (rw is < 2 or > 8192 || rh is < 2 or > 8192 ||
+                        (long)rw * rh > 33_554_432 || string.IsNullOrEmpty(paths[i])))
+                        throw new InvalidDataException("Invalid native delivery source raster.");
+                    total += (long)rw * rh;
+                    if (total > 67_108_864) throw new InvalidDataException("Native delivery raster budget exceeded.");
+                    rasters[i] = (rw, rh);
+                }
+            }
+            var renderer = NativeGpuCompositor.OpenPaths(paths, width, height,hdrProfile,
+                deliveryRasters: gpuPlayback ? null : rasters.SelectMany(r => new[] { r.Width, r.Height }).ToArray());
             try
             {
-                renderer.BeginExport(path, hevc, numerator, denominator, bitrate,hdrProfile,cll,fall);
+                var adapter = renderer.ReadAdapterIdentity() ??
+                    throw new NotSupportedException("Native compositor adapter identity unavailable.");
+                var backend = EncoderForVendor(adapter.VendorId);
+                renderer.BeginExport(path, codec, numerator, denominator, bitrate,hdrProfile,cll,fall);
                 void Ready() { output.WriteByte(Ack); output.Flush(); }
-                Ready();
+                output.WriteByte(backend); output.Flush();
                 var times = new double[stages];
                 var layers = new GpuLayerConstants[stages];
                 for (long index = 0; index < count; index++)

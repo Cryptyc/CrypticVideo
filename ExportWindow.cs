@@ -119,7 +119,7 @@ internal sealed class ExportWindow : Window
 
         _codec = new ComboBox
         {
-            ItemsSource = new[] { "H.264 / AVC", "H.265 / HEVC" },
+            ItemsSource = new[] { "H.264 / AVC", "H.265 / HEVC", "AV1" },
             SelectedIndex = 0,
             HorizontalAlignment = HorizontalAlignment.Stretch
         };
@@ -271,6 +271,7 @@ internal sealed class ExportWindow : Window
             if (_applyingProfile) return;
             UpdateRecommendedBitrate();
             MarkCustom();
+            UpdateEncoderAvailability();
         };
         _quality.SelectionChanged += (_, _) =>
         {
@@ -410,7 +411,7 @@ internal sealed class ExportWindow : Window
         (ExportEncoderMode)Math.Clamp(_mode.SelectedIndex, 0, Modes.Length - 1);
 
     private ExportVideoCodec OutputCodec() =>
-        _codec.SelectedIndex == 1 ? ExportVideoCodec.Hevc : ExportVideoCodec.H264;
+        (ExportVideoCodec)Math.Clamp(_codec.SelectedIndex, 0, 2);
 
     private VideoColourSpace OutputColour() =>
         (VideoColourSpace)Math.Clamp(_outputColour.SelectedIndex, 0, 2);
@@ -436,16 +437,22 @@ internal sealed class ExportWindow : Window
         if (_busy || _finished) return;
         var mode = EncodingMode();
         var selected = _encoder.SelectedItem as ExportEncoder;
+        var resolution = Resolutions[Math.Clamp(_resolution.SelectedIndex, 0, Resolutions.Count - 1)];
         var test = new ExportSettings("check.mp4",
-            selected?.Name ?? "auto", 1920, 1080, 8000,
+            selected?.Name ?? "auto", resolution.Width, resolution.Height, 8000,
             Codec: OutputCodec(), Mode: mode,
             OutputColour: OutputColour());
         var candidates = ExportProfiles.Candidates(test, _availableEncoders);
-        _startButton.IsEnabled = candidates.Count > 0;
+        // The isolated native encoder has its own pinned shared runtime.
+        // CLI enumeration is not proof of native availability or absence.
+        var nativeCandidate = NativeGpuExportService.ShouldTry(_sequence, test, background: false);
+        _startButton.IsEnabled = candidates.Count > 0 || nativeCandidate;
         _encoder.IsEnabled = mode == ExportEncoderMode.Manual &&
             _availableEncoders.Count > 0;
         if (!showHint) return;
-        if (_availableEncoders.Count > 0 && candidates.Count == 0)
+        if (candidates.Count == 0 && nativeCandidate)
+            _progressText.Text = "Native GPU export will be attempted. No matching CLI fallback was detected.";
+        else if (_availableEncoders.Count > 0 && candidates.Count == 0)
             _progressText.Text = "No matching FFmpeg encoder found. Change codec or mode.";
         else if (_availableEncoders.Count > 0)
             _progressText.Text = mode switch
@@ -503,6 +510,7 @@ internal sealed class ExportWindow : Window
             {
                 _progressText.Text = "FFmpeg has no compatible MP4 video encoder. " +
                                      "Check the bundled FFmpeg build.";
+                UpdateEncoderAvailability();
                 return;
             }
 
@@ -516,6 +524,7 @@ internal sealed class ExportWindow : Window
         catch (Exception ex)
         {
             _progressText.Text = $"Unable to detect video encoders: {ex.Message}";
+            UpdateEncoderAvailability();
         }
     }
 
@@ -599,7 +608,7 @@ internal sealed class ExportWindow : Window
                 result.CompatibilityCodec ? "MPEG-4 compatibility encoding" :
                 "software/system encoding";
             detail += result.UsedNativeGpuCompositing
-                ? ", native D3D11/HLSL GPU compositing (NV12/NVENC)"
+                ? ", native D3D11/HLSL GPU compositing"
                 : result.UsedGpuCompositing
                     ? ", CUDA GPU layer compositing" : ", CPU layer compositing";
             _progressText.Text = $"Export complete: {destination} " +

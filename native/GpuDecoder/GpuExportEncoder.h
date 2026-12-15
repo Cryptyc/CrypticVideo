@@ -1,5 +1,5 @@
 #pragma once
-// Optional export-only D3D11 -> NV12 -> NVENC path. No CPU video frames.
+// Optional same-adapter D3D11 -> NV12/P010 hardware export. No CPU video frames.
 // This header is included by GpuCompositor.cpp; preview ABI remains 7.
 #include <d3d11_1.h>
 #include <filesystem>
@@ -65,6 +65,10 @@ struct Api {
     CV_EXPORT_BIND(util, av_hwframe_ctx_alloc);
     CV_EXPORT_BIND(util, av_hwframe_ctx_init);
     CV_EXPORT_BIND(util, av_hwframe_get_buffer);
+    CV_EXPORT_BIND(util, av_hwdevice_ctx_create_derived);
+    CV_EXPORT_BIND(util, av_hwframe_ctx_create_derived);
+    CV_EXPORT_BIND(util, av_hwframe_map);
+    CV_EXPORT_BIND(util, av_frame_copy_props);
     CV_EXPORT_BIND(util, av_buffer_ref);
     CV_EXPORT_BIND(util, av_buffer_unref);
     CV_EXPORT_BIND(util, av_frame_alloc);
@@ -115,6 +119,10 @@ class Encoder {
     Api api;
     AVBufferRef* hwDevice{};
     AVBufferRef* hwFrames{};
+    AVBufferRef* qsvDevice{};
+    AVBufferRef* qsvFrames{};
+    AVFrame* mapped{};
+    bool qsv{}, amf{};
     AVCodecContext* codec{};
     AVFormatContext* mux{};
     AVStream* stream{};
@@ -128,9 +136,12 @@ class Encoder {
     int64_t submitted{}, written{};
     bool finished{};
     void Release() noexcept {
+        if (mapped) api.av_frame_free(&mapped);
         if (frame) api.av_frame_free(&frame);
         if (packet) api.av_packet_free(&packet);
         if (codec) api.avcodec_free_context(&codec);
+        if (qsvFrames) api.av_buffer_unref(&qsvFrames);
+        if (qsvDevice) api.av_buffer_unref(&qsvDevice);
         if (hwFrames) api.av_buffer_unref(&hwFrames);
         if (hwDevice) api.av_buffer_unref(&hwDevice);
         if (mux) {
@@ -143,21 +154,21 @@ class Encoder {
         for (;;) {
             const int status = api.avcodec_receive_packet(codec, packet);
             if (status == AVERROR_EOF) {
-                if (!flushing) throw std::runtime_error("Unexpected NVENC EOF.");
+                if (!flushing) throw std::runtime_error("Unexpected native encoder EOF.");
                 return;
             }
             if (status == AVERROR(EAGAIN)) {
-                if (flushing) throw std::runtime_error("NVENC flush did not drain.");
+                if (flushing) throw std::runtime_error("Native encoder flush did not drain.");
                 return;
             }
-            Av(status, "Receive NVENC packet");
+            Av(status, "Receive hardware packet");
             // With B-frames disabled, every submitted frame must produce
             // exactly one packet at the requested integer PTS. Merely
             // counting packets cannot detect duplicate or missing timestamps.
             if (packet->pts != written || packet->dts != written ||
                 written >= submitted) {
                 api.av_packet_unref(packet);
-                throw std::runtime_error("Native NVENC packet timestamps are not contiguous.");
+                throw std::runtime_error("Native hardware packet timestamps are not contiguous.");
             }
             packet->duration = 1;
             api.av_packet_rescale_ts(packet, codec->time_base, stream->time_base);
@@ -170,13 +181,25 @@ class Encoder {
     }
 public:
     Encoder(ID3D11Device* device, ID3D11DeviceContext* immediate,
-        int w, int h, const wchar_t* path, int hevc, int rateNum, int rateDen, int kbps,
+        int w, int h, const wchar_t* path, int codecKind, int rateNum, int rateDen, int kbps,
         int hdrProfile=0,int cll=0,int fall=0)
         : width(w), height(h), profile(hdrProfile), maxCll(cll), maxFall(fall) {
         try {
-            if (rateNum <= 0 || rateDen <= 0 || kbps <= 0 || (hevc != 0 && hevc != 1) ||
-                profile<0 || profile>2 || (profile && !hevc) || cll<0 || cll>10000 || fall<0 || fall>cll)
+            if (rateNum <= 0 || rateDen <= 0 || kbps <= 0 || (codecKind < 0 || codecKind > 2) ||
+                profile<0 || profile>2 || (profile && codecKind != 1) || cll<0 || cll>10000 || fall<0 || fall>cll)
                 throw std::runtime_error("Invalid native export settings.");
+            // Match the actual compositor device, never the system default
+            // adapter or a CPU-uploaded frame. Unknown adapters fail closed.
+            ComPtr<IDXGIDevice> dxgi;
+            ComPtr<IDXGIAdapter> adapter;
+            DXGI_ADAPTER_DESC identity{};
+            Hr(device->QueryInterface(IID_PPV_ARGS(&dxgi)), "Query export DXGI device");
+            Hr(dxgi->GetAdapter(&adapter), "Get export adapter");
+            Hr(adapter->GetDesc(&identity), "Identify export adapter");
+            qsv = identity.VendorId == 0x8086;
+            amf = identity.VendorId == 0x1002;
+            if (!qsv && !amf && identity.VendorId != 0x10de)
+                throw std::runtime_error("No native encoder for this GPU adapter.");
             // The video processor explicitly converts full-range RGB Rec.709
             // to limited-range NV12 Rec.709. No staging texture or Map.
             Hr(device->QueryInterface(IID_PPV_ARGS(&video)), "D3D11 video device");
@@ -196,7 +219,11 @@ public:
             const auto rgbFormat=profile?DXGI_FORMAT_R10G10B10A2_UNORM:DXGI_FORMAT_B8G8R8A8_UNORM;
             const auto yuvFormat=profile?DXGI_FORMAT_P010:DXGI_FORMAT_NV12;
             const auto rgbSpace=profile?DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020:DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-            const auto yuvSpace=profile==2?DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020:
+            // The export compositor holds original transfer-encoded RGB.
+            // HLG uses a PQ-labelled matrix carrier with matching transfer
+            // on the decoder and encoder VPs, not a driver HLG/PQ transform.
+            // Codec and container metadata below remain genuine HLG.
+            const auto yuvSpace=profile==2?DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020:
                 profile==1?DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020:DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
             Hr(colour->CheckVideoProcessorFormatConversion(rgbFormat,rgbSpace,yuvFormat,yuvSpace,
                 &supported), "Check explicit export colour conversion");
@@ -214,7 +241,7 @@ public:
             context->VideoProcessorSetStreamDestRect(processor.Get(), 0, TRUE, &rect);
             context->VideoProcessorSetOutputTargetRect(processor.Get(), TRUE, &rect);
 
-            // FFmpeg and NVENC receive the compositor's actual device, not
+            // FFmpeg and the hardware encoder receive the compositor's actual device, not
             // a separately selected adapter or a CPU-uploaded AVFrame.
             hwDevice = api.av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
             if (!hwDevice) throw std::runtime_error("Cannot allocate D3D11 export device context.");
@@ -228,20 +255,32 @@ public:
             auto* frames = reinterpret_cast<AVHWFramesContext*>(hwFrames->data);
             frames->format = AV_PIX_FMT_D3D11;
             frames->sw_format = profile?AV_PIX_FMT_P010LE:AV_PIX_FMT_NV12;
-            frames->width = w;
-            frames->height = h;
-            // Independent NV12 surfaces: NVENC can retain references until
+            // QSV surface allocation requires aligned coded dimensions;
+            // the video processor target rect and codec crop remain w x h.
+            frames->width = qsv ? (w + 31) & ~31 : w;
+            frames->height = qsv ? (h + 31) & ~31 : h;
+            // Independent encoder surfaces: encoders can retain references until
             // packets drain without preventing the compositor slot recycling.
             frames->initial_pool_size = 0;
             auto* d3dFrames = static_cast<AVD3D11VAFramesContext*>(frames->hwctx);
             d3dFrames->BindFlags = D3D11_BIND_RENDER_TARGET;
             Av(api.av_hwframe_ctx_init(hwFrames), "Initialise NV12 encoder surfaces");
 
-            const auto* implementation = api.avcodec_find_encoder_by_name(
-                hevc ? "hevc_nvenc" : "h264_nvenc");
-            if (!implementation) throw std::runtime_error("Pinned FFmpeg has no NVENC encoder.");
+            if (qsv) {
+                // Derive Quick Sync from the compositor device and map the
+                // converted D3D11 texture directly; no staging/upload path.
+                Av(api.av_hwdevice_ctx_create_derived(&qsvDevice, AV_HWDEVICE_TYPE_QSV,
+                    hwDevice, 0), "Derive same-adapter Quick Sync device");
+                Av(api.av_hwframe_ctx_create_derived(&qsvFrames, AV_PIX_FMT_QSV,
+                    qsvDevice, hwFrames, AV_HWFRAME_MAP_READ | AV_HWFRAME_MAP_DIRECT),
+                    "Derive direct Quick Sync frame context");
+            }
+            const std::string name = std::string(codecKind == 2 ? "av1" : codecKind == 1 ? "hevc" : "h264") +
+                (qsv ? "_qsv" : amf ? "_amf" : "_nvenc");
+            const auto* implementation = api.avcodec_find_encoder_by_name(name.c_str());
+            if (!implementation) throw std::runtime_error("Pinned FFmpeg has no encoder: " + name);
             codec = api.avcodec_alloc_context3(implementation);
-            if (!codec) throw std::runtime_error("Cannot allocate NVENC context.");
+            if (!codec) throw std::runtime_error("Cannot allocate hardware encoder context.");
             const auto filename = Utf8(path);
             Av(api.avformat_alloc_output_context2(&mux, nullptr, "mp4", filename.c_str()),
                 "Allocate native MP4 muxer");
@@ -250,8 +289,8 @@ public:
             codec->time_base = {rateDen, rateNum};
             codec->framerate = {rateNum, rateDen};
             codec->sample_aspect_ratio = {1, 1};
-            codec->pix_fmt = AV_PIX_FMT_D3D11;
-            codec->hw_frames_ctx = api.av_buffer_ref(hwFrames);
+            codec->pix_fmt = qsv ? AV_PIX_FMT_QSV : AV_PIX_FMT_D3D11;
+            codec->hw_frames_ctx = api.av_buffer_ref(qsv ? qsvFrames : hwFrames);
             if (!codec->hw_frames_ctx) throw std::runtime_error("Cannot retain encoder frame context.");
             codec->bit_rate = static_cast<int64_t>(kbps) * 1000;
             codec->gop_size = (std::max)(1, static_cast<int>(std::lround(
@@ -264,20 +303,27 @@ public:
             codec->chroma_sample_location = profile==2?AVCHROMA_LOC_TOPLEFT:AVCHROMA_LOC_LEFT;
             if(profile) Av(api.av_opt_set(codec->priv_data,"profile","main10",0),"Select HEVC Main10");
             if (mux->oformat->flags & AVFMT_GLOBALHEADER) codec->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-            Av(api.av_opt_set(codec->priv_data, "surfaces", "8", 0), "Bound NVENC surfaces");
-            Av(api.av_opt_set(codec->priv_data, "rc-lookahead", "0", 0), "Disable NVENC lookahead");
-            Av(api.avcodec_open2(codec, implementation, nullptr), "Open D3D11 NVENC");
+            if (qsv) {
+                Av(api.av_opt_set(codec->priv_data, "async_depth", "1", 0), "Bound Quick Sync queue");
+            } else if (!amf) {
+                Av(api.av_opt_set(codec->priv_data, "surfaces", "8", 0), "Bound NVENC surfaces");
+                Av(api.av_opt_set(codec->priv_data, "rc-lookahead", "0", 0), "Disable NVENC lookahead");
+            }
+            Av(api.avcodec_open2(codec, implementation, nullptr), "Open same-adapter hardware encoder");
             stream = api.avformat_new_stream(mux, nullptr);
             if (!stream) throw std::runtime_error("Cannot create native MP4 stream.");
             stream->time_base = codec->time_base;
             stream->avg_frame_rate = codec->framerate;
-            Av(api.avcodec_parameters_from_context(stream->codecpar, codec), "Copy NVENC parameters");
-            if (hevc) stream->codecpar->codec_tag = MKTAG('h','v','c','1');
+            Av(api.avcodec_parameters_from_context(stream->codecpar, codec), "Copy hardware encoder parameters");
+            if (codecKind == 1) stream->codecpar->codec_tag = MKTAG('h','v','c','1');
+            if (codecKind == 2) stream->codecpar->codec_tag = MKTAG('a','v','0','1');
             Av(api.avio_open(&mux->pb, filename.c_str(), AVIO_FLAG_WRITE), "Open native MP4");
             Av(api.avformat_write_header(mux, nullptr), "Write native MP4 header");
             frame = api.av_frame_alloc();
             packet = api.av_packet_alloc();
-            if (!frame || !packet) throw std::runtime_error("Cannot allocate export frame or packet.");
+            if (qsv) mapped = api.av_frame_alloc();
+            if (!frame || !packet || (qsv && !mapped))
+                throw std::runtime_error("Cannot allocate export frame or packet.");
         } catch (...) { Release(); throw; }
     }
     ~Encoder() { Release(); }
@@ -287,6 +333,10 @@ public:
     // before releasing that key, then submits the independent NV12 frame.
     void Convert(ID3D11Texture2D* source) {
         if (finished) throw std::runtime_error("Native encoder already finished.");
+        // All backends must make progress within a bounded number of
+        // outstanding frames. Fail rather than grow an unbounded GPU pool.
+        if (submitted - written >= 16)
+            throw std::runtime_error("Native encoder exceeded its in-flight frame budget.");
         api.av_frame_unref(frame);
         Av(api.av_hwframe_get_buffer(hwFrames, frame, 0), "Allocate GPU encoder frame");
         auto* target = reinterpret_cast<ID3D11Texture2D*>(frame->data[0]);
@@ -311,6 +361,8 @@ public:
     void Submit(int64_t index) {
         if (finished || index != submitted)
             throw std::runtime_error("Non-contiguous native export frame index.");
+        frame->width = width;
+        frame->height = height;
         frame->pts = index;
         frame->duration = 1;
         frame->color_range = AVCOL_RANGE_MPEG;
@@ -324,7 +376,19 @@ public:
             light->MaxCLL=static_cast<unsigned>(maxCll);
             light->MaxFALL=static_cast<unsigned>(maxFall);
         }
-        Av(api.avcodec_send_frame(codec, frame), "Submit GPU frame to NVENC");
+        AVFrame* input = frame;
+        if (qsv) {
+            api.av_frame_unref(mapped);
+            mapped->format = AV_PIX_FMT_QSV;
+            mapped->hw_frames_ctx = api.av_buffer_ref(qsvFrames);
+            if (!mapped->hw_frames_ctx) throw std::runtime_error("Cannot retain Quick Sync frame context.");
+            Av(api.av_hwframe_map(mapped, frame, AV_HWFRAME_MAP_READ | AV_HWFRAME_MAP_DIRECT),
+                "Map D3D11 texture directly to Quick Sync");
+            Av(api.av_frame_copy_props(mapped, frame), "Copy mapped frame timing and colour");
+            input = mapped;
+        }
+        Av(api.avcodec_send_frame(codec, input), "Submit hardware video frame");
+        if (mapped) api.av_frame_unref(mapped);
         api.av_frame_unref(frame);
         ++submitted;
         Drain(false);
@@ -332,7 +396,7 @@ public:
     void Finish(int64_t expected) {
         if (finished || submitted != expected || expected <= 0)
             throw std::runtime_error("Native export submitted wrong number of frames.");
-        Av(api.avcodec_send_frame(codec, nullptr), "Flush NVENC");
+        Av(api.avcodec_send_frame(codec, nullptr), "Flush hardware encoder");
         Drain(true);
         if (written != expected)
             throw std::runtime_error("Native export encoded wrong number of frames.");

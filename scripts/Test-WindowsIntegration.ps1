@@ -12,6 +12,10 @@ param(
     [ValidateSet('short','standard','extended','overnight')][string]$Profile = 'standard',
     [switch]$Hardware,
     [switch]$RequireHardware,
+    [switch]$NativeExportMatrix,
+    [switch]$NativeExportAv1,
+    [ValidateRange(60,7200)][int]$NativeExportSyncSeconds = 600,
+    [ValidateSet('nvenc','qsv','amf')][string]$ExpectedNativeEncoder,
     [string]$SubjectModel = '',
     [string]$SubjectVideo = ''
 )
@@ -23,7 +27,7 @@ if (-not $IsWindows -or -not [Environment]::Is64BitProcess -or
     [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {
     throw 'Run with x64 PowerShell 7.2+ on Windows.'
 }
-if ($RequireHardware) { $Hardware = $true }
+if ($RequireHardware -or $NativeExportMatrix -or $NativeExportAv1) { $Hardware = $true }
 if ([bool]$SubjectModel -ne [bool]$SubjectVideo) { throw 'Supply both SubjectModel and SubjectVideo.' }
 if ($SubjectModel) {
     $SubjectModel = (Resolve-Path -LiteralPath $SubjectModel).Path
@@ -289,7 +293,77 @@ try {
                 Add-Step 'gpu-fidelity-evidence' 'Passed' 'All eight scenes contain five unique software/native parity frames using the pinned FFmpeg binary.'
             } catch { Add-Step 'gpu-fidelity-evidence' 'Failed' $_.Exception.Message }
         }
-        Run-Checks 'native-export' @('--native-export-smoke',$exportFixture) -Needs ($mediaNeeds+$gpuNeeds+@('native-export-fixture')) -PassPattern 'PASS native GPU export hardware acceptance' -TimeoutSeconds 1800
+        $previousNativeBackend = $env:CRYPTICVIDEO_NATIVE_EXPORT_EXPECT_BACKEND
+        try {
+            if ($ExpectedNativeEncoder) { $env:CRYPTICVIDEO_NATIVE_EXPORT_EXPECT_BACKEND = $ExpectedNativeEncoder }
+            Run-Checks 'native-export' @('--native-export-smoke',$exportFixture) -Needs ($mediaNeeds+$gpuNeeds+@('native-export-fixture')) -PassPattern 'PASS native GPU export hardware acceptance' -TimeoutSeconds 1800
+            if ($NativeExportAv1) {
+                Run-Checks 'native-export-av1' @('--native-export-smoke',$exportFixture,'--av1') -Needs ($mediaNeeds+$gpuNeeds+@('native-export-fixture')) -PassPattern 'PASS native GPU export hardware acceptance' -TimeoutSeconds 1800
+            }
+            if ($NativeExportMatrix) {
+                # Same-clock portrait source and a genuine mixed-aspect PNG.
+                # Use broad colour fields so geometry, not codec edge noise,
+                # dominates the independent delivery proof.
+                $mixed = Join-Path $media 'native-export-mixed-portrait.mp4'
+                $mixedPng = Join-Path $media 'native-export-mixed-square.png'
+                Invoke-Step 'native-export-mixed-fixture' $ffmpeg @('-hide_banner','-loglevel','error','-nostdin','-f','lavfi','-i',"color=c=red:size=1080x1920:rate=30,drawbox=x=0:y=0:w=iw:h=ih/2:color=blue:t=fill",'-t','4','-an','-c:v','libx264','-pix_fmt','yuv420p','-color_range','tv','-colorspace','bt709','-color_trc','bt709','-color_primaries','bt709',$mixed) -Needs @('ffmpeg-version')
+                Invoke-Step 'native-export-png-fixture' $ffmpeg @('-hide_banner','-loglevel','error','-nostdin','-f','lavfi','-i','color=c=green:size=512x512','-frames:v','1','-c:v','png','-threads:v','1',$mixedPng) -Needs @('ffmpeg-version')
+                Run-Checks 'native-export-mixed' @('--native-export-p1','geometry',$exportFixture,$mixed,$mixedPng) -Needs ($mediaNeeds+$gpuNeeds+@('native-export-fixture','native-export-mixed-fixture','native-export-png-fixture')) -PassPattern 'PASS native GPU export P1 acceptance' -TimeoutSeconds 3600
+                $cases = @(
+                    @{ name='portrait'; size='1080x1920'; rate='30000/1001'; seconds='4'; transfer='bt709'; encoder='libx264'; pix='yuv420p'; primaries='bt709'; matrix='bt709' },
+                    @{ name='square'; size='1080x1080'; rate='25'; seconds='4'; transfer='bt709'; encoder='libx264'; pix='yuv420p'; primaries='bt709'; matrix='bt709' },
+                    @{ name='4k60'; size='3840x2160'; rate='60000/1001'; seconds='16'; transfer='bt709'; encoder='libx264'; pix='yuv420p'; primaries='bt709'; matrix='bt709' },
+                    @{ name='pq'; size='1920x1080'; rate='30'; seconds='4'; transfer='smpte2084'; encoder='libx265'; pix='yuv420p10le'; primaries='bt2020'; matrix='bt2020nc' },
+                    @{ name='hlg'; size='1920x1080'; rate='30'; seconds='4'; transfer='arib-std-b67'; encoder='libx265'; pix='yuv420p10le'; primaries='bt2020'; matrix='bt2020nc' }
+                )
+                foreach ($case in $cases) {
+                    $path = Join-Path $media ("native-export-" + $case.name + ".mp4")
+                    $fixtureStep = "native-export-fixture-" + $case.name
+                    $filter = "setparams=range=limited:color_primaries=$($case.primaries):color_trc=$($case.transfer):colorspace=$($case.matrix)"
+                    $encoderArgs = @()
+                    if ($case.encoder -eq 'libx265') {
+                        # Convert a real Rec.709 source into the HDR working
+                        # signal; do not simply relabel SDR test bars. Chroma
+                        # siting is part of the strict native input contract.
+                        $location = if ($case.name -eq 'hlg') { 'topleft' } else { 'left' }
+                        $zLocation = $location
+                        $locationCode = if ($case.name -eq 'hlg') { '2' } else { '0' }
+                        $filter = "zscale=pin=bt709:tin=bt709:min=bt709:rin=limited:p=bt2020:t=$($case.transfer):m=bt2020nc:r=limited:npl=203:chromal=$zLocation,format=yuv420p10le,$filter"
+                        $encoderArgs = @('-x265-params',"pools=2:frame-threads=1:chromaloc=$locationCode",'-chroma_sample_location',$location)
+                    }
+                    $fixtureArgs = @('-hide_banner','-loglevel','error','-nostdin','-f','lavfi','-i',"testsrc2=size=$($case.size):rate=$($case.rate)",'-f','lavfi','-i','sine=frequency=997:sample_rate=48000','-t',$case.seconds,'-map','0:v:0','-map','1:a:0','-vf',$filter,'-c:v',$case.encoder,'-preset','veryfast','-pix_fmt',$case.pix,'-color_range','tv','-colorspace',$case.matrix,'-color_trc',$case.transfer,'-color_primaries',$case.primaries) + $encoderArgs + @('-c:a','aac','-movflags','+write_colr',$path)
+                    Invoke-Step $fixtureStep $ffmpeg $fixtureArgs -Needs @('ffmpeg-version') -TimeoutSeconds 1800
+                    Run-Checks ("native-export-" + $case.name) @('--native-export-smoke',$path) -Needs ($mediaNeeds+$gpuNeeds+@($fixtureStep)) -PassPattern 'PASS native GPU export hardware acceptance' -TimeoutSeconds 3600
+                    if ($case.name -eq '4k60') {
+                        Run-Checks 'native-export-benchmark' @('--native-export-smoke',$path,'--benchmark') -Needs ($mediaNeeds+$gpuNeeds+@($fixtureStep)) -PassPattern 'PASS native GPU export hardware acceptance' -TimeoutSeconds 3600
+                    }
+                }
+                # Calibrated digital PQ/HLG signal patches, not SDR bars
+                # relabelled as HDR. Lossless source keeps the expected codes.
+                foreach ($hdrCase in @('pq','hlg')) {
+                    $transfer = if ($hdrCase -eq 'pq') { 'smpte2084' } else { 'arib-std-b67' }
+                    $codes = if ($hdrCase -eq 'pq') { @(64,119,195,327,509,573,636,723) } else { @(64,152,239,327,502,633,765,940) }
+                    $expr = [string]$codes[7]
+                    for ($i=6; $i -ge 0; $i--) { $expr = "if(lt(X,W*$($i+1)/8),$($codes[$i]),$expr)" }
+                    $hdrInput = "nullsrc=size=640x360:rate=30,format=yuv420p10le,geq=lum='if(lt(Y,H/2),$expr,512)':cb='if(lt(Y,H/2),512,if(lt(X,W/2),448,576))':cr='if(lt(Y,H/2),512,if(lt(X,W/2),576,448))',setparams=range=limited:color_primaries=bt2020:color_trc=${transfer}:colorspace=bt2020nc"
+                    $hdrPath = Join-Path $media ("native-export-patches-" + $hdrCase + ".mp4")
+                    $hdrStep = "native-export-patches-fixture-" + $hdrCase
+                    $chroma = if ($hdrCase -eq 'pq') { 'left' } else { 'topleft' }
+                    $chromaCode = if ($hdrCase -eq 'pq') { '0' } else { '2' }
+                    $x265 = "lossless=1:pools=2:frame-threads=1:chromaloc=$chromaCode"
+                    Invoke-Step $hdrStep $ffmpeg @('-hide_banner','-loglevel','error','-nostdin','-f','lavfi','-i',$hdrInput,'-t','4','-an','-c:v','libx265','-preset','fast','-x265-params',$x265,'-pix_fmt','yuv420p10le','-color_range','tv','-colorspace','bt2020nc','-color_trc',$transfer,'-color_primaries','bt2020','-chroma_sample_location',$chroma,'-movflags','+write_colr',$hdrPath) -Needs @('ffmpeg-version') -TimeoutSeconds 1800
+                    Run-Checks ("native-export-patches-" + $hdrCase) @('--native-export-p1','hdr',$hdrPath) -Needs ($mediaNeeds+$gpuNeeds+@($hdrStep)) -PassPattern 'PASS native GPU export P1 acceptance' -TimeoutSeconds 3600
+                }
+                # Three-frame white flash and 100 ms tone at exactly every
+                # 300 NTSC frames (10.01 s). Low resolution makes a long
+                # real clock/encoder soak practical on each physical vendor.
+                $sync = Join-Path $media 'native-export-long-sync.mp4'
+                $syncVideo = "color=c=black:size=320x180:rate=30000/1001,drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill:enable='lt(mod(n,300),3)'"
+                $syncAudio = 'aevalsrc=if(lt(mod(t\,10.01)\,0.1)\,0.35*sin(2*PI*997*t)\,0):s=48000'
+                Invoke-Step 'native-export-sync-fixture' $ffmpeg @('-hide_banner','-loglevel','error','-nostdin','-f','lavfi','-i',$syncVideo,'-f','lavfi','-i',$syncAudio,'-t',"$NativeExportSyncSeconds",'-c:v','libx264','-preset','veryfast','-pix_fmt','yuv420p','-color_range','tv','-colorspace','bt709','-color_trc','bt709','-color_primaries','bt709','-c:a','aac','-b:a','192k',$sync) -Needs @('ffmpeg-version') -TimeoutSeconds 3600
+                Run-Checks 'native-export-long-sync' @('--native-export-p1','sync',$sync) -Needs ($mediaNeeds+$gpuNeeds+@('native-export-sync-fixture')) -PassPattern 'PASS native GPU export P1 acceptance' -TimeoutSeconds ([Math]::Max(3600,$NativeExportSyncSeconds*5))
+            }
+        } finally { $env:CRYPTICVIDEO_NATIVE_EXPORT_EXPECT_BACKEND = $previousNativeBackend }
         Run-Checks 'audio-device' @('--audio-device-smoke') -Needs $mediaNeeds -PassPattern 'PASS persistent audio integration'
     } else {
         foreach ($name in @('gpu-decode','gpu-composite','gpu-fidelity','native-export','audio-device')) {

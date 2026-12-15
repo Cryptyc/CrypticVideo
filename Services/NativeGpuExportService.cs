@@ -6,7 +6,7 @@ using CrypticVideo.Models;
 namespace CrypticVideo.Services;
 
 /// <summary>
-/// Experimental Windows D3D11/HLSL -> NV12 -> NVENC exporter. The native
+/// Experimental Windows D3D11/HLSL -> NV12/P010 hardware exporter. The native
 /// video loop never reads back pixels. FFmpeg remains the authoritative
 /// audio mixer, container muxer and production fallback. Only completed,
 /// independently checked output is published.
@@ -31,16 +31,15 @@ internal static class NativeGpuExportService
         var hdr = VideoColourManagement.Hdr(working);
         if (hdr && (!string.Equals(Environment.GetEnvironmentVariable(HdrOptInVariable), "1", StringComparison.Ordinal) ||
             settings.Codec != ExportVideoCodec.Hevc || settings.OutputColour != working)) return false;
-        if (background || settings.AudioLayout != AudioDeliveryLayout.Stereo || settings.Format != ProfessionalExportFormat.Mp4 ||
+        if (background || !Enum.IsDefined(settings.AudioLayout) || settings.Format != ProfessionalExportFormat.Mp4 ||
             settings.Mode is not (ExportEncoderMode.Automatic or ExportEncoderMode.HardwareOnly) ||
-            settings.Codec is not (ExportVideoCodec.H264 or ExportVideoCodec.Hevc) ||
+            settings.Codec is not (ExportVideoCodec.H264 or ExportVideoCodec.Hevc or ExportVideoCodec.Av1) ||
             settings.OutputColour != working || settings.SdrPreview ||
             settings.TwoPass || settings.SubtitleFile is not null || settings.SubtitleSrtText is not null ||
             settings.CaptionDelivery != SubtitleDeliveryMode.BurnIn ||
             settings.Width is < 128 or > 3840 || settings.Height is < 128 or > 2160 ||
             (settings.Width & 1) != 0 || (settings.Height & 1) != 0 ||
-            settings.Width * 9L != settings.Height * 16L ||
-            Math.Abs(sequence.Settings.AspectRatio - 16d / 9d) > .001 ||
+            !SequenceSettings.IsValid(sequence.Settings) ||
             !sequence.FrameRate.IsValid ||
             sequence.Clips.Any(c => c.NestedSequence is not null || c.PreviewVideoPath is not null ||
                 (!c.IsAudio && !c.IsAdjustmentLayer &&
@@ -85,12 +84,13 @@ internal static class NativeGpuExportService
     // Cover the entire timeline, both sides of each edit boundary and
     // animated effect/transition points. Never silently truncate coverage
     // when the bounded validation budget cannot represent the timeline.
-    internal static long[] ParityFrames(RenderSequence sequence)
+    internal static long[] ParityFrames(RenderSequence sequence, int outputWidth = 0, int outputHeight = 0)
     {
         var count = FrameCount(sequence);
         var rate = sequence.FrameRate;
         if (count <= 0 || !rate.IsValid) throw new ArgumentOutOfRangeException(nameof(sequence));
         var samples = new SortedSet<long>();
+        var optionalMaskSamples = new List<(long Frame, long Span)>();
         void Add(long frame)
         {
             if (frame >= 0 && frame < count)
@@ -147,25 +147,154 @@ internal static class NativeGpuExportService
                     }
                 }
             }
-            // A projective edit can occur far from ordinary affine keys.
-            // Check each authored correction and representative baked poses.
-            foreach(var pin in clip.Effects.Masks??Array.Empty<ClipMask>())
+            // Dense tracking is piecewise linear between its saved keys.
+            // Keep authored boundaries, then split at the largest residual
+            // against endpoint interpolation. The tolerance is expressed in
+            // delivery pixels, not a fixed percentage of the number of keys.
+            foreach (var mask in clip.Effects.Masks??Array.Empty<ClipMask>())
             {
-                if(!pin.Enabled || pin.Application!=MaskApplication.CornerPin ||
-                    pin.PolygonKeys is not {Count:>0} keys)continue;
-                var visible=keys.Where(k=>k.Time>=clip.MaskLocalStart &&
-                    k.Time<=clip.MaskLocalStart+clip.Duration).ToArray();
-                foreach(var key in visible.Where(k=>!k.Generated))
-                    Around(clip.Start+key.Time-clip.MaskLocalStart);
-                var baked=visible.Where(k=>k.Generated).ToArray();
-                if(baked.Length>0)
-                    foreach(var index in new[]{0,baked.Length/2,baked.Length-1}.Distinct())
-                        Around(clip.Start+baked[index].Time-clip.MaskLocalStart);
+                if (!mask.Enabled) continue;
+                double shutter = mask.HasMotionBlur ? mask.MotionBlurSeconds / 2 : 0;
+                double first = clip.MaskLocalStart - shutter;
+                double last = clip.MaskLocalStart + clip.Duration + shutter;
+                int rasterBound = clip.Fit == CanvasFit.Fill ? 8192 :
+                    Math.Max(Math.Max(sequence.Settings.Width, sequence.Settings.Height),
+                        Math.Max(outputWidth, outputHeight));
+                double tolerance = 2d / Math.Max(1,rasterBound);
+                void MaskAround(double time)
+                {
+                    if(time < first || time > last)return;
+                    var local = time - clip.MaskLocalStart;
+                    Around(clip.Start + Math.Clamp(local,0,clip.Duration));
+                    if(shutter>0)
+                    {
+                        Around(clip.Start + Math.Clamp(local-shutter,0,clip.Duration));
+                        Around(clip.Start + Math.Clamp(local+shutter,0,clip.Duration));
+                    }
+                    if(samples.Count>MaximumParitySamples)
+                        throw new NotSupportedException("Mask motion exceeds the bounded native parity budget.");
+                }
+                void Dense(double[] times, Func<double,double[]> pose, IEnumerable<double> required,
+                    Func<double[],double[],double[],double,double>? measure = null)
+                {
+                    if(times.Length==0)return;
+                    // Include clipped endpoints, so a trimmed dense track
+                    // with no authored point exactly at its boundary is
+                    // still compared against the actual interpolated pose.
+                    double start = Math.Max(first,times[0]), end = Math.Min(last,times[^1]);
+                    if(start>end)return;
+                    var candidates = times.Where(t=>t>=start && t<=end)
+                        .Append(start).Append(end).Distinct().OrderBy(t=>t).ToArray();
+                    var poses = candidates.Select(pose).ToArray();
+                    if(poses.Any(v=>v.Any(x=>!double.IsFinite(x)) || v.Length!=poses[0].Length))
+                        throw new NotSupportedException("Invalid mask motion for native parity.");
+                    var chosen = new SortedSet<int>{0,candidates.Length-1};
+                    foreach(var t in required)
+                    {
+                        int index=Array.BinarySearch(candidates,t);
+                        if(index>=0)chosen.Add(index);
+                    }
+                    foreach(int index in chosen)MaskAround(candidates[index]);
+                    var pending = new Stack<(int Left,int Right)>();
+                    var anchors=chosen.ToArray();
+                    for(int i=1;i<anchors.Length;i++)pending.Push((anchors[i-1],anchors[i]));
+                    while(pending.Count>0)
+                    {
+                        var (left,right)=pending.Pop();
+                        if(right-left<2)continue;
+                        double worst=tolerance;
+                        int split=-1;
+                        for(int i=left+1;i<right;i++)
+                        {
+                            double u=(candidates[i]-candidates[left])/(candidates[right]-candidates[left]);
+                            double error=0;
+                            if(measure is not null)error=measure(poses[left],poses[right],poses[i],u);
+                            else for(int k=0;k<poses[i].Length;k++)
+                                error=Math.Max(error,Math.Abs(poses[i][k]-
+                                    (poses[left][k]+(poses[right][k]-poses[left][k])*u)));
+                            if(!double.IsFinite(error))error=double.PositiveInfinity;
+                            if(error>worst){worst=error;split=i;}
+                        }
+                        if(split<0)continue;
+                        chosen.Add(split);
+                        MaskAround(candidates[split]);
+                        pending.Push((left,split)); pending.Push((split,right));
+                    }
+                    // A perfectly linear path is not evidence of pixel
+                    // parity. Add representative interior poses when
+                    // there is room, without displacing mandatory edits.
+                    anchors=chosen.ToArray();
+                    for(int i=1;i<anchors.Length;i++)
+                    {
+                        double begin=Math.Max(0,candidates[anchors[i-1]]-clip.MaskLocalStart);
+                        double finish=Math.Min(clip.Duration,candidates[anchors[i]]-clip.MaskLocalStart);
+                        long span=Frame(finish-begin);
+                        if(span>=6)
+                            optionalMaskSamples.Add((Frame(clip.Start+(begin+finish)*.5),span));
+                    }
+                }
+
+                var track=mask.Track??Array.Empty<MaskTrackPoint>();
+                if(track.Count<=4)
+                {
+                    foreach(var point in track)MaskAround(point.Time);
+                }
+                else
+                {
+                    Dense(track.Select(k=>k.Time).ToArray(),t=>{
+                        var centre=mask.CenterAt(t);return new[]{centre.X,centre.Y};
+                    },Array.Empty<double>());
+                }
+                var keys=mask.PolygonKeys??Array.Empty<MaskPolygonKey>();
+                var authored=keys.Where(k=>!k.Generated).Select(k=>k.Time).ToArray();
+                foreach(double time in authored)MaskAround(time);
+                if(keys.Any(k=>k.Generated))
+                {
+                    if(mask.Application==MaskApplication.CornerPin)
+                    {
+                        // Compare inverse projective maps rather than just
+                        // their display contours. Coefficients interpolate
+                        // linearly; the projected UV error does not.
+                        Dense(keys.Select(k=>k.Time).ToArray(),t=>{
+                            var h=CornerPinFilter.MapAt(mask,t);
+                            return new[]{h.A,h.B,h.C,h.D,h.E,h.F,h.G,h.H};
+                        },authored,ProjectiveResidual);
+                    }
+                    else Dense(keys.Select(k=>k.Time).ToArray(),t=>
+                        mask.UntrackedVerticesAt(t).SelectMany(v=>new[]{
+                            v.X,v.Y,v.X+v.InX,v.Y+v.InY,v.X+v.OutX,v.Y+v.OutY,v.EdgeFeather??mask.Feather
+                        }).ToArray(),authored);
+                }
             }
         }
         if (samples.Count > MaximumParitySamples)
             throw new NotSupportedException("Native export cannot cover all edit boundaries within its bounded parity budget.");
+        foreach(var candidate in optionalMaskSamples.OrderByDescending(s=>s.Span).ThenBy(s=>s.Frame))
+        {
+            if(samples.Count>=MaximumParitySamples)break;
+            Add(candidate.Frame);
+        }
         return samples.ToArray();
+    }
+
+    private static double ProjectiveResidual(double[] a,double[] b,double[] actual,double t)
+    {
+        double L(int k)=>a[k]+(b[k]-a[k])*t;
+        var predicted=new PlanarHomography(L(0),L(1),L(2),L(3),L(4),L(5),L(6),L(7));
+        var real=new PlanarHomography(actual[0],actual[1],actual[2],actual[3],
+            actual[4],actual[5],actual[6],actual[7]);
+        double worst=0;
+        // Measure displacement of nine points on the warped overlay,
+        // avoiding a singularity outside its visible quad.
+        for(int y=0;y<=2;y++)
+        for(int x=0;x<=2;x++)
+        {
+            if(!real.TryInversePoint(x*.5,y*.5,out var r) ||
+               !predicted.TryInversePoint(x*.5,y*.5,out var p))
+                return double.PositiveInfinity;
+            worst=Math.Max(worst,Math.Max(Math.Abs(r.X-p.X),Math.Abs(r.Y-p.Y)));
+        }
+        return worst;
     }
 
     // Hold read-only Windows sharing leases until publication so a source
@@ -206,7 +335,7 @@ internal static class NativeGpuExportService
         try
         {
             progress?.Report(new RenderProgress(0, "Checking native GPU export sources…"));
-            var samples = ParityFrames(sequence);
+            var samples = ParityFrames(sequence, settings.Width, settings.Height);
             var hdr = VideoColourManagement.Hdr(settings.OutputColour);
             using var sourceLease = new SourceReadLease(sequence, token);
             // Probe originals rather than using UI media/proxy metadata or
@@ -226,8 +355,8 @@ internal static class NativeGpuExportService
                     !double.IsFinite(asset.NominalFramesPerSecond) ||
                     Math.Abs(asset.FramesPerSecond - sequence.FramesPerSecond) > .001 ||
                     Math.Abs(asset.NominalFramesPerSecond - sequence.FramesPerSecond) > .001)
-                    throw new NotSupportedException("Native export requires 8-bit, unrotated, " +
-                        "sequence-rate SDR video. FFmpeg handles high precision and other cadences.");
+                    throw new NotSupportedException("Native export requires matching colour profile, bit depth, " +
+                        "unrotated original video and sequence cadence. Other sources use FFmpeg.");
                 media.Add(asset);
             }
             // WIC converts PNGs to BGRA8. Reject high-precision originals
@@ -245,10 +374,15 @@ internal static class NativeGpuExportService
                     !header.AsSpan(12, 4).SequenceEqual("IHDR"u8) ||
                     header[24] is not (1 or 2 or 4 or 8))
                     throw new NotSupportedException("Native export only supports PNG stills of up to 8-bit precision.");
+                var asset = await FfmpegMediaService.ProbeAsync(still, token).ConfigureAwait(false);
+                if (asset.Width <= 0 || asset.Height <= 0 || asset.RotationDegrees != 0)
+                    throw new NotSupportedException("Native delivery requires original PNG dimensions.");
+                media.Add(asset);
             }
-            if (media.Count == 0)
+            if (!sequence.Clips.Any(c => !c.IsAudio && !c.IsStillImage && !c.IsAdjustmentLayer))
                 throw new NotSupportedException("Native export requires at least one video source.");
-            var plan = GpuCompositePlan.Build(sequence, media,nativeHdr:hdr);
+            var plan = GpuCompositePlan.Build(sequence, media,nativeHdr:hdr, deliveryCanvas: true,
+                deliveryWidth: settings.Width, deliveryHeight: settings.Height);
             if (plan.PreparedByFfmpeg ||
                 !plan.Layers.Any(l => !l.IsAdjustment && !l.Clip.IsStillImage &&
                     l.Clip.Start <= 0 && l.Clip.Start + l.Clip.Duration > 0))
@@ -265,25 +399,30 @@ internal static class NativeGpuExportService
                 var count = FrameCount(sequence);
                 // The isolated worker owns its scheduled CPU/disk lease;
                 // never nest a managed resource lease around a child process.
-                await NativeExportWorker.EncodeAsync(plan, sequence, settings,
-                    video, count, progress, token).ConfigureAwait(false);
+                string encoderName;
+                using (RendererProfiler.Measure("Native export encode phase"))
+                    encoderName = await NativeExportWorker.EncodeAsync(plan, sequence, settings,
+                        video, count, progress, token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 progress?.Report(new RenderProgress(.88, "Mixing audio and muxing native video…"));
-                await MuxAsync(sequence, settings, video, output, script, token).ConfigureAwait(false);
+                using (RendererProfiler.Measure("Native export audio mux phase"))
+                    await MuxAsync(sequence, settings, video, output, script, token).ConfigureAwait(false);
                 progress?.Report(new RenderProgress(.94, "Checking native export frame count and colour…"));
-                await ValidateContainerAsync(sequence, settings, output, count, token).ConfigureAwait(false);
+                var expectedAudioSamples = await ExpectedAudioSamplesAsync(sequence, settings, script, token).ConfigureAwait(false);
+                await ValidateContainerAsync(sequence, settings, output, count, expectedAudioSamples, token).ConfigureAwait(false);
                 if (settings.OutputColour == VideoColourSpace.Rec2020Pq)
                     await ValidateHdrLightAsync(sequence,output,token).ConfigureAwait(false);
                 progress?.Report(new RenderProgress(.97, "Comparing decoded delivery against FFmpeg reference…"));
-                await ValidateParityAsync(sequence, settings, output, script,
-                    samples, token).ConfigureAwait(false);
+                using (RendererProfiler.Measure("Native export parity phase"))
+                    await ValidateParityAsync(sequence, settings, output, script,
+                        samples, token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 if (new FileInfo(output).Length <= 0)
                     throw new InvalidOperationException("Native GPU export produced an empty file.");
                 File.Move(output, destination, overwrite: true);
                 progress?.Report(new RenderProgress(1, "Native GPU export complete."));
                 return new ExportResult(
-                    settings.Codec == ExportVideoCodec.Hevc ? "hevc_nvenc" : "h264_nvenc",
+                    encoderName,
                     UsedGpu: true, FellBack: false, CompatibilityCodec: false,
                     UsedGpuCompositing: true) { UsedNativeGpuCompositing = true };
             }
@@ -332,10 +471,11 @@ internal static class NativeGpuExportService
         if (hasAudio)
             Add(info, "-/filter_complex", script, "-map", $"{videoInput}:v:0", "-map", "[aout]",
                 "-c:a", "aac", "-b:a", settings.AudioBitrateKbps.ToString(CultureInfo.InvariantCulture) + "k",
-                "-ar", "48000", "-ac", "2");
+                "-ar", "48000", "-ac", settings.AudioChannels.ToString(CultureInfo.InvariantCulture));
         else Add(info, "-map", "0:v:0", "-an");
         Add(info, "-c:v", "copy");
         if (settings.Codec == ExportVideoCodec.Hevc) Add(info, "-tag:v", "hvc1");
+        if (settings.Codec == ExportVideoCodec.Av1) Add(info, "-tag:v", "av01");
         Add(info, "-t", sequence.DurationSeconds.ToString("0.######", CultureInfo.InvariantCulture),
             "-movflags", "+faststart", "-y", output);
         await RunTextAsync(info, "Native export audio mux", token, executionLimit: null)
@@ -372,17 +512,66 @@ internal static class NativeGpuExportService
         }
     }
 
+    // Count the actual production audio graph's PCM samples independently of
+    // the AAC mux. This accounts for trims, EOF, routing, solo, linked clips,
+    // prepared plug-ins, silence and graph padding without guessing from edits.
+    private static async Task<long?> ExpectedAudioSamplesAsync(RenderSequence sequence,
+        ExportSettings settings, string script, CancellationToken token)
+    {
+        if (!TimelineRenderService.HasAudio(sequence)) return null;
+        await File.WriteAllTextAsync(script, TimelineRenderService.BuildFilterGraph(
+            sequence, settings, includeVideo: false, includeAudio: true), token).ConfigureAwait(false);
+        var info = Tool("ffmpeg");
+        Add(info, "-hide_banner", "-loglevel", "error", "-nostdin");
+        TimelineRenderService.AppendExportInputs(info, sequence);
+        Add(info, "-/filter_complex", script, "-map", "[aout]", "-vn", "-ar", "48000",
+            "-ac", settings.AudioChannels.ToString(CultureInfo.InvariantCulture),
+            "-t", sequence.DurationSeconds.ToString("0.######", CultureInfo.InvariantCulture),
+            "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1");
+        await using var child = await ChildProcess.StartScheduledAsync(info,
+            "Native export independent audio extent", token, GlobalResourceManager.Priority.Normal,
+            cpu: 2, disk: 2, executionLimit: TimeSpan.FromHours(24)).ConfigureAwait(false);
+        long bytes = 0;
+        var block = new byte[65536];
+        int stride = settings.AudioChannels * sizeof(short);
+        long limit = checked((long)Math.Ceiling(sequence.DurationSeconds * 48000 + 2048) * stride);
+        try
+        {
+            int n;
+            while ((n = await child.Process.StandardOutput.BaseStream.ReadAsync(block, child.ExecutionToken)
+                .ConfigureAwait(false)) != 0)
+            {
+                bytes = checked(bytes + n);
+                if (bytes > limit) throw new InvalidOperationException("Reference audio exceeds timeline bound.");
+            }
+            await child.Process.WaitForExitAsync(child.ExecutionToken).ConfigureAwait(false);
+            child.ThrowIfStopped();
+            if (child.Process.ExitCode != 0 || bytes <= 0 || bytes % stride != 0)
+                throw new InvalidOperationException("Cannot establish reference audio extent: " + await child.Errors);
+            return bytes / stride;
+        }
+        catch (Exception) when (token.IsCancellationRequested || child.JobCancelled)
+        {
+            token.ThrowIfCancellationRequested();
+            throw new OperationCanceledException("Reference audio resource job canceled.");
+        }
+        catch (OperationCanceledException)
+        {
+            throw new TimeoutException("Reference audio extent timed out.");
+        }
+    }
+
     private static async Task ValidateContainerAsync(RenderSequence sequence, ExportSettings settings,
-        string output, long count, CancellationToken token)
+        string output, long count, long? expectedAudioSamples, CancellationToken token)
     {
         var info = Tool("ffprobe");
         Add(info, "-v", "error", "-show_entries",
-            "stream=codec_name,codec_type,width,height,pix_fmt,profile,chroma_location,avg_frame_rate,nb_frames,start_time,duration,color_range,color_space,color_transfer,color_primaries,sample_rate,channels",
+            "stream=codec_name,codec_type,width,height,pix_fmt,profile,chroma_location,avg_frame_rate,nb_frames,start_time,duration,color_range,color_space,color_transfer,color_primaries,sample_rate,channels,channel_layout",
             "-of", "json", output);
         var json = await RunTextAsync(info, "Native delivery metadata validation", token,
             TimeSpan.FromSeconds(45)).ConfigureAwait(false);
         ValidateMetadata(json, settings, sequence.FrameRate, count,
-            TimelineRenderService.HasAudio(sequence));
+            TimelineRenderService.HasAudio(sequence), expectedAudioSamples);
     }
 
     private static async Task ValidateHdrLightAsync(RenderSequence sequence,string path,CancellationToken token)
@@ -404,7 +593,7 @@ internal static class NativeGpuExportService
     }
 
     internal static void ValidateMetadata(string json, ExportSettings settings,
-        SequenceFrameRate rate, long count, bool hasAudio)
+        SequenceFrameRate rate, long count, bool hasAudio, long? expectedAudioSamples = null)
     {
         using var document = JsonDocument.Parse(json);
         var streams = document.RootElement.GetProperty("streams").EnumerateArray().ToArray();
@@ -430,7 +619,7 @@ internal static class NativeGpuExportService
         var hdr=VideoColourManagement.Hdr(settings.OutputColour);
         var duration = Real(v, "duration");
         var start = Real(v, "start_time");
-        if (Value(v, "codec_name") != (settings.Codec == ExportVideoCodec.Hevc ? "hevc" : "h264") ||
+        if (Value(v, "codec_name") != ExportProfiles.CodecName(settings.Codec) ||
             Integer(v, "width") != settings.Width || Integer(v, "height") != settings.Height ||
             Value(v, "pix_fmt") != (hdr ? "yuv420p10le" : "yuv420p") ||
             (hdr && (Value(v,"profile")!="Main 10" || Value(v,"chroma_location") !=
@@ -441,13 +630,18 @@ internal static class NativeGpuExportService
             Value(v, "color_transfer") != VideoColourManagement.TransferTag(settings.OutputColour) ||
             Value(v, "color_primaries") != VideoColourManagement.PrimariesTag(settings.OutputColour))
             throw new InvalidOperationException("Native delivery failed frame/timebase/colour validation.");
-        if (hasAudio && (Value(audios[0], "codec_name") != "aac" ||
-            Integer(audios[0], "sample_rate") != 48000 || Integer(audios[0], "channels") != 2 ||
+        var expectedAudioDuration = expectedAudioSamples is { } samples ? samples / 48000d : duration;
+        if (hasAudio && (!double.IsFinite(expectedAudioDuration) || expectedAudioDuration <= 0 ||
+            expectedAudioDuration > duration + .001 || Value(audios[0], "codec_name") != "aac" ||
+            Integer(audios[0], "sample_rate") != 48000 ||
+            Integer(audios[0], "channels") != settings.AudioChannels ||
+            (settings.AudioLayout == AudioDeliveryLayout.Surround51 &&
+                Value(audios[0], "channel_layout") != "5.1") ||
             !double.IsFinite(Real(audios[0], "start_time")) ||
             Math.Abs(Real(audios[0], "start_time")) > .001 ||
             !double.IsFinite(Real(audios[0], "duration")) ||
             Real(audios[0], "duration") <= 0 ||
-            Real(audios[0], "duration") > duration + 1024d / 48000 + .001))
+            Math.Abs(Real(audios[0], "duration") - expectedAudioDuration) > 1024d / 48000 + .001))
             throw new InvalidOperationException("Native delivery failed audio stream validation.");
     }
 
@@ -480,12 +674,15 @@ internal static class NativeGpuExportService
                 "-fps_mode", "passthrough", "-c:v", "rawvideo", "-threads:v", "1",
                 "-pix_fmt", format, "-f", "rawvideo", "pipe:1");
         var bytes = checked(settings.Width * settings.Height * (hdr?3:4));
-        // Keep only two full-resolution frames in memory, even at 4K.
-        // Serialize reference samples on disk; don't hold competing global
-        // resource leases for two simultaneous FFmpeg processes.
-        using var expected = new FileStream(output + ".samples", FileMode.CreateNew,
-            FileAccess.ReadWrite, FileShare.None, 1024 * 1024,
-            FileOptions.DeleteOnClose | FileOptions.SequentialScan);
+        // Retain exact samples without disk I/O on small deliveries.
+        // Large deliveries retain the original bounded-memory scratch path;
+        // the full reference graph and sample coverage remain unchanged.
+        var sampleBytes = checked((long)bytes * frames.Count);
+        using Stream expected = sampleBytes <= 64L * 1024 * 1024
+            ? new MemoryStream((int)sampleBytes)
+            : new FileStream(output + ".samples", FileMode.CreateNew,
+                FileAccess.ReadWrite, FileShare.None, 1024 * 1024,
+                FileOptions.DeleteOnClose | FileOptions.SequentialScan);
         await ReadSamplesAsync(reference, "Native export reference", frames.Count, bytes,
             (_, pixels) => expected.Write(pixels), token).ConfigureAwait(false);
         expected.Position = 0;

@@ -24,7 +24,7 @@ internal static class ProfessionalRenderService
     internal static string Label(ProfessionalExportFormat format) =>
         format switch
         {
-            ProfessionalExportFormat.Mp4 => "MP4 • H.264 / HEVC",
+            ProfessionalExportFormat.Mp4 => "MP4 • H.264 / HEVC / AV1",
             ProfessionalExportFormat.MovProRes => "MOV • Apple ProRes",
             ProfessionalExportFormat.MovDnxHr => "MOV • Avid DNxHR",
             ProfessionalExportFormat.PngSequence => "PNG image sequence",
@@ -40,6 +40,7 @@ internal static class ProfessionalRenderService
             _ => settings.TwoPass ? "libx264" : settings.Codec switch
             {
                 ExportVideoCodec.Hevc => "libx265",
+                ExportVideoCodec.Av1 => "libaom-av1",
                 _ => "libx264"
             }
         };

@@ -239,6 +239,7 @@ struct Decoder {
     int width{}, height{};
     int hdrProfile{}; // 0=SDR, 1=PQ, 2=HLG; HDR outputs full-range Rec.2020 PQ RGB10
     int sourceWidth{}, sourceHeight{};
+    bool deliveryRaster{};
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<ID3D11VideoDevice> videoDevice;
@@ -292,14 +293,17 @@ struct Decoder {
     }
 
     void Open(const std::wstring& path, int targetWidth, int targetHeight,
-        unsigned int slots=kOutputs, int profile=0) {
+        unsigned int slots=kOutputs, int profile=0, bool exportRaster=false) {
         hdrProfile=profile;
+        deliveryRaster=exportRaster;
         if(profile<0 || profile>2 || (profile && slots!=1)) Fail("Invalid HDR decoder mode.");
         if(slots!=1 && slots!=kOutputs) Fail("Invalid decoder output count.");
         outputCount=slots;
         if (path.empty() || targetWidth < 2 || targetHeight < 2 ||
-            targetWidth > 3840 || targetHeight > 2160 ||
-            (targetWidth & 1) || (targetHeight & 1))
+            (exportRaster ? (slots!=1 || targetWidth>8192 || targetHeight>8192 ||
+                uint64_t(targetWidth)*targetHeight>33554432ull) :
+                (targetWidth > 3840 || targetHeight > 2160 ||
+                 (targetWidth & 1) || (targetHeight & 1))))
             Fail("Output dimensions must be even and no greater than 3840x2160.");
         width = targetWidth;
         height = targetHeight;
@@ -413,8 +417,15 @@ struct Decoder {
             ComPtr<ID3D11VideoProcessorEnumerator1> explicitEnumerator;
             CheckHr(videoContext.As(&explicitContext),"HDR requires video context 1");
             CheckHr(enumerator.As(&explicitEnumerator),"HDR requires video enumerator 1");
+            // Delivery preserves the transfer-encoded code values. For HLG
+            // use the same-transfer PQ-labelled matrix carrier on BOTH sides
+            // of the processor (including top-left chroma siting), so the
+            // driver performs only the Rec.2020 NCL matrix/range conversion,
+            // not HLG -> PQ tone/transfer mapping. Actual frame tags are
+            // still checked in ConvertFrame; the viewer retains HLG -> PQ.
             const auto inputSpace=hdrProfile==1?
                 DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020:
+                deliveryRaster?DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020:
                 DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020;
             const auto outputSpace=DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
             BOOL supported=FALSE;
@@ -558,6 +569,7 @@ struct Decoder {
                 (width - drawWidth) / 2, (height - drawHeight) / 2,
                 (width + drawWidth) / 2, (height + drawHeight) / 2
             };
+            if(deliveryRaster)destRect=outputRect;
             videoContext->VideoProcessorSetOutputTargetRect(
                 processor.Get(), TRUE, &outputRect);
             videoContext->VideoProcessorSetStreamDestRect(
@@ -781,6 +793,10 @@ struct Decoder {
                     api.av_frame_unref(frame);
                     continue;
                 }
+                if(strictExport && (frame->width!=sourceWidth || frame->height!=sourceHeight)) {
+                    api.av_frame_unref(frame);
+                    Fail("Native export source dimensions changed during delivery.");
+                }
                 if(strictExport && (!std::isfinite(pts) ||
                     std::abs(pts-seconds)>tolerance ||
                     (frame->sample_aspect_ratio.num>0 && frame->sample_aspect_ratio.den>0 &&
@@ -843,13 +859,13 @@ extern "C" {
 __declspec(dllexport) unsigned int __cdecl cv_gpu_abi() noexcept { return 3; }
 static int OpenDecoderWithSlots(
     const wchar_t* path, int width, int height, void** result,
-    unsigned int slots,int profile=0) noexcept {
+    unsigned int slots,int profile=0,bool exportRaster=false) noexcept {
     if (!result) return -1;
     *result = nullptr;
     try {
         if (!path) Error("No video source path provided.");
         auto instance = std::make_unique<Decoder>();
-        instance->Open(path, width, height, slots,profile);
+        instance->Open(path, width, height, slots,profile,exportRaster);
         *result = instance.release();
         lastError.clear();
         return 0;
@@ -871,6 +887,9 @@ int __cdecl cv_gpu_open_compositor(
 }
 int __cdecl cv_gpu_open_hdr_compositor(const wchar_t* path,int width,int height,int profile,void** result) noexcept {
     return OpenDecoderWithSlots(path,width,height,result,1,profile);
+}
+int __cdecl cv_gpu_open_export_compositor(const wchar_t* path,int width,int height,int profile,void** result) noexcept {
+    return OpenDecoderWithSlots(path,width,height,result,1,profile,true);
 }
 __declspec(dllexport) int __cdecl cv_gpu_decode(
     void* handle, double seconds, int slot, double* pts, int* depth) noexcept {
