@@ -145,7 +145,12 @@ public partial class MainWindow
     /// allowing old GPU audio to continue while the viewer is blank.</summary>
     private void InvalidateGpuPlanForEdit()
     {
-        if (_gpuCompositeSurface?.IsReady != true) return;
+        // A resize/startup owns a plan even while IsReady is false.
+        // Invalidate its lifecycle token before any obsolete restart.
+        if (_gpuCompositeSurface is null ||
+            (_gpuCompositePlan is null && _nativeCachePlayback is null &&
+             !_gpuCompositeSurface.IsReady && !_gpuCompositeChanging)) return;
+        _nativeCachePlaybackCancel?.Cancel();
         var gpuFirst = _activeGpuFirstPlayback;
         _activeGpuFirstPlayback = false;
         _gpuLiveSnapshot = null;
