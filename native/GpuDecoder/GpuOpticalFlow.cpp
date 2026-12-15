@@ -20,8 +20,10 @@ Texture2D<float4> second : register(t1);
 Texture2D<float4> forwardFlow : register(t2);
 Texture2D<float4> backwardFlow : register(t3);
 Texture2D<float4> cutInfo : register(t4);
-Texture2D<float4> halfFirst : register(t5), halfSecond : register(t6);
-Texture2D<float4> quarterFirst : register(t7), quarterSecond : register(t8);
+Texture2D<float4> halfFirst : register(t5);
+Texture2D<float4> halfSecond : register(t6);
+Texture2D<float4> quarterFirst : register(t7);
+Texture2D<float4> quarterSecond : register(t8);
 RWTexture2D<float4> result : register(u0);
 SamplerState linearClamp : register(s0);
 cbuffer Parameters : register(b0) {
@@ -103,13 +105,13 @@ void EstimateCS(uint3 id:SV_DispatchThreadID) {
     int2 origin4=coarse;
     [unroll] for(int y=-1;y<=1;y++) [unroll] for(int x=-1;x<=1;x++)
         PyramidCandidate(p/4,origin4+int2(x,y),true,coarse,coarseScore);
-    int2 half=coarse*2,origin2=half;
-    float halfScore=PyramidCost(p/2,half,false)+.00015*float(abs(half.x)+abs(half.y));
+    int2 halfBest=coarse*2,origin2=halfBest;
+    float halfScore=PyramidCost(p/2,halfBest,false)+.00015*float(abs(halfBest.x)+abs(halfBest.y));
     [loop] for(int y=-2;y<=2;y++) [loop] for(int x=-2;x<=2;x++)
-        PyramidCandidate(p/2,origin2+int2(x,y),false,half,halfScore);
+        PyramidCandidate(p/2,origin2+int2(x,y),false,halfBest,halfScore);
     [loop] for(int cy=-3;cy<=3;cy++)
         [loop] for(int cx=-3;cx<=3;cx++)
-            Candidate(p,half*2+int2(cx,cy),best,score);
+            Candidate(p,halfBest*2+int2(cx,cy),best,score);
     [unroll] for(int level=0;level<2;level++) {
         int step=2-level;
         int2 origin=best;
