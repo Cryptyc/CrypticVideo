@@ -2455,6 +2455,10 @@ class Compositor {
     void DrawSecondaryPass(ID3D11ShaderResourceView* input,const RenderTexture& output,
         const LayerConstants::OrderedEffect* entries,int count) {
         std::array<Float4,22> header{};
+        D3D11_TEXTURE2D_DESC dimensions{};
+        output.texture->GetDesc(&dimensions);
+        header[5].z=static_cast<float>(dimensions.Width);
+        header[5].w=static_cast<float>(dimensions.Height);
         header[9].z=static_cast<float>(count);
         header[9].w=32;
         for(int k=0;k<count;k++) {

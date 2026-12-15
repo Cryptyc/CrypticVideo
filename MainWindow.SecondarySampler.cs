@@ -78,9 +78,9 @@ public partial class MainWindow
             var scale = Math.Min(320.0 / raw.Width, 180.0 / raw.Height);
             int w = Math.Max(1, (int)Math.Round(raw.Width * scale)), h = Math.Max(1, (int)Math.Round(raw.Height * scale));
             using var sourceBitmap = new WriteableBitmap(new PixelSize(w,h), new Vector(96,96),
-                PixelFormat.Bgra8888, AlphaFormat.Opaque);
+                PixelFormats.Bgra8888, AlphaFormat.Opaque);
             using var matteBitmap = new WriteableBitmap(new PixelSize(w,h), new Vector(96,96),
-                PixelFormat.Bgra8888, AlphaFormat.Opaque);
+                PixelFormats.Bgra8888, AlphaFormat.Opaque);
             void Write(WriteableBitmap bitmap, byte[] pixels)
             {
                 using var fb = bitmap.Lock();
@@ -93,6 +93,7 @@ public partial class MainWindow
             var hint = new TextBlock { Text = "Click a chromatic source pixel.", TextWrapping = TextWrapping.Wrap };
             var apply = new Button { Content = "Apply sampled hue", IsEnabled = false };
             using var lifetime = new CancellationTokenSource();
+            var lifetimeToken = lifetime.Token;
             int requested = 0;
             bool refreshing = false;
             async Task Refresh()
@@ -102,24 +103,24 @@ public partial class MainWindow
                 refreshing = true;
                 try
                 {
-                    while (!lifetime.IsCancellationRequested)
+                    while (!lifetimeToken.IsCancellationRequested)
                     {
                         int version = requested;
                         var q = qualifier;
                         bool isolate = isolation.IsChecked == true;
-                        var pixels = await Task.Run(() => raw.Preview(w, h, q, isolate, lifetime.Token), lifetime.Token);
-                        if (lifetime.IsCancellationRequested) return;
+                        var pixels = await Task.Run(() => raw.Preview(w, h, q, isolate, lifetimeToken), lifetimeToken);
+                        if (lifetimeToken.IsCancellationRequested) return;
                         if (requested != version) continue;
                         Write(matteBitmap, pixels);
                         matteImage.InvalidateVisual();
                         return;
                     }
                 }
-                catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
-                catch (Exception ex) { if (!lifetime.IsCancellationRequested) hint.Text = ex.Message; }
+                catch (OperationCanceledException) when (lifetimeToken.IsCancellationRequested) { }
+                catch (Exception ex) { if (!lifetimeToken.IsCancellationRequested) hint.Text = ex.Message; }
                 finally { refreshing = false; }
             }
-            Write(sourceBitmap, await Task.Run(() => raw.Preview(w, h, null, false, lifetime.Token)));
+            Write(sourceBitmap, await Task.Run(() => raw.Preview(w, h, null, false, lifetimeToken)));
             isolation.IsCheckedChanged += async (_, _) => await Refresh();
             sourceImage.PointerPressed += async (_, e) =>
             {
@@ -149,8 +150,8 @@ public partial class MainWindow
             window.Content = body;
             await Refresh();
             if (!Current()) return;
-            await window.ShowDialog(this);
-            lifetime.Cancel();
+            try { await window.ShowDialog(this); }
+            finally { lifetime.Cancel(); }
             sourceImage.Source = null;
             matteImage.Source = null;
             if (accepted && Current())

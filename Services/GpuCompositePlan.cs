@@ -273,8 +273,11 @@ internal sealed class GpuCompositePlan
                 temporalCount != 1 || !StackEffectRules.IsTemporal(stack[0].Kind) || ++temporalStages > 1))
                 throw new NotSupportedException("Native temporal effects require one first-pass video effect in the timeline.");
             if (stack.Any(e => e.Kind == StackEffectKind.ColourLook &&
-                (e.Grade is null || !SimpleGrade(e.Grade) || !e.Grade.Enabled || SecondaryColourSlots.Active(e.Grade).Any())))
-                throw new NotSupportedException("Native Colour Look requires an enabled basic grade without LUTs, curves, wheels, secondary corrections, shadows or highlights.");
+                (e.Grade is null || !SimpleGrade(e.Grade) || !e.Grade.Enabled ||
+                    (SecondaryColourSlots.Active(e.Grade).Any() && UsesEndpointAnimation(e)))))
+                throw new NotSupportedException("Native Colour Look requires supported primaries; secondary looks with animated endpoint blending need software.");
+            int stackedSecondaries = stack.Where(e => e.Kind == StackEffectKind.ColourLook)
+                .Sum(e => SecondaryColourSlots.Active(e.Grade!).Count());
 
             var activeMasks = fx.Masks?.Where(m => m.Enabled).ToArray() ??
                 Array.Empty<ClipMask>();
@@ -346,9 +349,11 @@ internal sealed class GpuCompositePlan
             var secondaryCount = SecondaryColourSlots.Active(grade).Count();
             if (secondaryCount != 0 && (!ColorGrade.IsValid(grade) || nativeHdr || preparedByFfmpeg ||
                 !SimpleGrade(grade) ||
-                stack.Length + secondaryCount > 32))
+                stack.Length + secondaryCount + stackedSecondaries > 32))
                 throw new NotSupportedException("Native secondaries require original SDR, supported upstream primary grade and bounded stack.");
-            bool orderedEffects = secondaryCount != 0 || stack.Length > 4 || animatedEndpoints || stack.Any(e => NewRasterEffect(e.Kind)) ||
+            if (stack.Length + secondaryCount + stackedSecondaries > StackEffectRules.MaxPerClip)
+                throw new NotSupportedException("Expanded native colour-look descriptors exceed the ordered stack budget.");
+            bool orderedEffects = secondaryCount != 0 || stackedSecondaries != 0 || stack.Length > 4 || animatedEndpoints || stack.Any(e => NewRasterEffect(e.Kind)) ||
                 (expandedKind && (!grade.IsNeutral || fx.EffectPreset != ClipEffectPreset.None)) ||
                 legacySpatialConflict ||
                 (stack.Length > 1 && stack.Any(e => ExpandedSpatial(e.Kind))) ||
@@ -769,10 +774,10 @@ internal sealed class GpuCompositePlan
 
             var enabled = fx.EffectStack?.Where(e => e.Enabled).ToArray() ??
                 Array.Empty<StackEffect>();
-            int secondaryOffset = 0;
+            int orderedIndex = 0;
             if (l.OrderedEffects)
                 foreach (var secondary in SecondaryColourSlots.Active(grade))
-                    param.OrderedStack[secondaryOffset++] = NativeSecondaryDescriptor(secondary);
+                    param.OrderedStack[orderedIndex++] = NativeSecondaryDescriptor(secondary);
             for (var j = 0; j < enabled.Length; j++)
             {
                 var effect = enabled[j];
@@ -873,7 +878,18 @@ internal sealed class GpuCompositePlan
                     descriptor.Second=second;
                 }
                 descriptor.Value=effectValue;
-                if(l.OrderedEffects)param.OrderedStack[j+secondaryOffset]=descriptor;
+                if(l.OrderedEffects)
+                {
+                    param.OrderedStack[orderedIndex++]=descriptor;
+                    if (kind == 27 && !endpointAnimation && amount > 0)
+                        foreach (var correction in SecondaryColourSlots.Active(effect.Grade!))
+                        {
+                            var scaled = correction with { HueShift = correction.HueShift * amount,
+                                SaturationScale = 1 + (correction.SaturationScale - 1) * amount,
+                                LightnessShift = correction.LightnessShift * amount };
+                            if (!scaled.IsNeutral) param.OrderedStack[orderedIndex++] = NativeSecondaryDescriptor(scaled);
+                        }
+                }
                 switch (j)
                 {
                     case 0: param.Effect0 = effectValue; break;

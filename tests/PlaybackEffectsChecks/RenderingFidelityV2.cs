@@ -218,6 +218,8 @@ internal static class RenderingFidelityV2
             1, new SecondaryColourCorrection(Hue: 210, HueWidth: 40, HueFeather: 30, SaturationScale: .65));
         var secondarySdr = Project(fps, sdr, a);
         Add(secondarySdr, a, 2, 0, 90).Grade = qualifier;
+        var combinedSdr = Project(fps, sdr, a);
+        Add(combinedSdr, a, 2, 0, 90).Grade = qualifier with { Exposure = .1, Saturation = .92 };
         var secondaryPq = Project(SequenceFrameRate.Fps24, VideoColourSpace.Rec2020Pq, pq);
         Add(secondaryPq, pq, 2, 0, 72).Grade = qualifier;
         var secondaryHlg = Project(fps, VideoColourSpace.Rec2020Hlg, hlg);
@@ -225,6 +227,7 @@ internal static class RenderingFidelityV2
         return new[]
         {
             new Scene("secondary-sdr", secondarySdr, samples, sdr, true, true),
+            new Scene("secondary-sdr-primaries", combinedSdr, samples, sdr, true, true),
             new Scene("secondary-pq", secondaryPq, new long[] { 0, 1, 23, 24, 47, 48, 71 }, VideoColourSpace.Rec2020Pq, false, false),
             new Scene("secondary-hlg", secondaryHlg, samples, VideoColourSpace.Rec2020Hlg, false, false),
             new Scene("sdr-baseline-av", baseline, samples, sdr, true, true),

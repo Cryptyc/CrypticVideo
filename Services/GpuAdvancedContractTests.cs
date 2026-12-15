@@ -209,6 +209,16 @@ internal static class GpuAdvancedContractTests
             Grade = qualifierGrade with { Exposure = .3 } }}), Array.Empty<MediaAsset>()).Evaluate(2).Layers[0];
         Require(Math.Abs(mixed.Colour.Y-.3f)<1e-5 && mixed.OrderedStack[0].Value.X==32,
             "Supported primary correction must precede native secondaries.");
+        var secondaryLook = StackEffectRules.Create(StackEffectKind.ColourLook, qualifierGrade) with { Amount = .5 };
+        var lookSecondaryFrame = GpuCompositePlan.Build(Sequence(qualified with { Effects = qualified.Effects with {
+            EffectStack = new[] { secondaryLook, StackEffectRules.Create(StackEffectKind.Vignette) } }}),
+            Array.Empty<MediaAsset>()).Evaluate(2).Layers[0];
+        Require(lookSecondaryFrame.OrderedStack[2].Value.X == 27 &&
+            lookSecondaryFrame.OrderedStack[3].Value.X == 32 &&
+            lookSecondaryFrame.OrderedStack[3].Second.Z == 60 &&
+            lookSecondaryFrame.OrderedStack[4].Value.X == 32 &&
+            lookSecondaryFrame.OrderedStack[5].Value.X == 10,
+            "Static Colour Look secondary slots must follow its own primary pass and scale with look strength.");
         var effectMasked=ordered with { Effects=ordered.Effects with {
             Masks=new[]{new ClipMask("fx", Application:MaskApplication.Effects)} }};
         Require(GpuCompositePlan.Build(Sequence(effectMasked),Array.Empty<MediaAsset>()).Layers[0].OrderedEffects,

@@ -17,10 +17,11 @@ internal static class SecondaryColourFilterBuilder
         "st(0,(lum(X,Y)-64)/876);st(1,(cb(X,Y)-512)/896);st(2,(cr(X,Y)-512)/896);" +
         "st(3,ld(0)+1.4746*ld(2));st(4,ld(0)+1.8814*ld(1));" +
         "st(1,(ld(0)-0.2627*ld(3)-0.0593*ld(4))/0.678);st(0,ld(3));st(2,ld(4));";
-    private const string Hsl =
+    private const string HslBase =
         "st(3,max(ld(0),max(ld(1),ld(2))));st(4,min(ld(0),min(ld(1),ld(2))));" +
         "st(5,ld(3)-ld(4));st(6,(ld(3)+ld(4))/2);" +
-        "st(7,if(gt(ld(5),0),clip(ld(5)/max(0.000001,1-abs(2*ld(6)-1)),0,1),0));" +
+        "st(7,if(gt(ld(5),0),clip(ld(5)/max(0.000001,1-abs(2*ld(6)-1)),0,1),0));";
+    private const string Hue =
         "st(8,if(gt(ld(5),0),mod(60*if(eq(ld(3),ld(0)),(ld(1)-ld(2))/ld(5)," +
         "if(eq(ld(3),ld(1)),2+(ld(2)-ld(0))/ld(5),4+(ld(0)-ld(1))/ld(5))),360),0));";
     private const string InGamut = "between(ld(0),-0.000001,1.000001)*between(ld(1),-0.000001,1.000001)*between(ld(2),-0.000001,1.000001)";
@@ -37,12 +38,15 @@ internal static class SecondaryColourFilterBuilder
     private static string Weight(SecondaryColourCorrection value)
     {
         var centre = N(value.Hue % 360);
-        var distance = $"min(abs(ld(8)-{centre}),360-abs(ld(8)-{centre}))";
+        var distance = "min(ld(3),360-ld(3))";
         var hue = value.HueWidth == 180 ? "1" : value.HueFeather == 0
             ? $"lte({distance},{N(value.HueWidth)})"
             : $"clip(({N(value.HueWidth)}+{N(value.HueFeather)}-{distance})/{N(value.HueFeather)},0,1)";
-        return hue + "*" + Range("ld(7)", value.SaturationMin, value.SaturationMax, value.RangeFeather)
+        var range = Range("ld(7)", value.SaturationMin, value.SaturationMax, value.RangeFeather)
             + "*" + Range("ld(6)", value.LightnessMin, value.LightnessMax, value.RangeFeather);
+        // Range rejection is cheaper than circular hue qualification.
+        return HslBase + $"st(9,{range});if(gt(ld(9),0),{Hue}" +
+            $"st(3,abs(ld(8)-{centre}));st(9,ld(9)*({hue})),0);";
     }
 
     private static string Correction(SecondaryColourCorrection value) =>
@@ -54,7 +58,7 @@ internal static class SecondaryColourFilterBuilder
     {
         // Store the hue-sector coordinate once instead of evaluating mod twice.
         var k = $"mod({offset}+ld(8)/30,12)";
-        return $"ld(6)-ld(7)*min(ld(6),1-ld(6))*max(-1,min(1,min(({k})-3,9-({k}))))";
+        return $"st(5,{k});ld(6)-ld(7)*min(ld(6),1-ld(6))*max(-1,min(1,min(ld(5)-3,9-ld(5))))";
     }
 
     public static string Build(SecondaryColourCorrection? value, int bitDepth = 8)
@@ -64,7 +68,7 @@ internal static class SecondaryColourFilterBuilder
             throw new ArgumentOutOfRangeException(nameof(value));
         if (value.IsNeutral) return "";
 
-        var setup = Hsl + $"st(9,{Weight(value)});";
+        var setup = Weight(value);
         if (bitDepth == 10)
         {
             // RGB deltas are weighted before encoding them back to the
