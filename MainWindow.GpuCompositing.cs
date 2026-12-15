@@ -517,7 +517,8 @@ public partial class MainWindow
             return false;
         }
         var admission = hdr ? _embeddedHdr!.RequestTimeAsync(timelineTime,generation,deadline) :
-            Task.FromResult(_gpuCompositeSurface!.RequestTime(timelineTime));
+            Task.FromResult(System.Diagnostics.Stopwatch.GetTimestamp()<deadline &&
+                _gpuCompositeSurface!.RequestTime(timelineTime));
         _project.PlayheadSeconds = timelineTime;
         ObserveVoiceoverPlaybackFrame(timelineTime);
         Timeline.ShowPlayhead();
