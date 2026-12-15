@@ -25,6 +25,8 @@ internal sealed class TimelineClipIndex
     private readonly Dictionary<int, HashSet<TimelineClip>> _members = new();
     private readonly Dictionary<TimelineClip, int> _snapshotTrack = new();
     private bool _compactPending;
+    private bool _metadataDirty;
+    private readonly HashSet<int> _structuralLanes = new();
     internal long TrackBuildCount { get; private set; }
     private bool _built;
     private int _liveEditDepth;
@@ -66,7 +68,51 @@ internal sealed class TimelineClipIndex
         clips.CollectionChanged += CollectionChanged;
     }
 
-    private void CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e) => Reset();
+    private void CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        if (_built) _metadataDirty = true;
+    }
+
+    // A batch of observable collection mutations updates ordering and identity
+    // once on demand. Existing lane snapshots survive inserts, moves and removals.
+    private void ReconcileMetadata()
+    {
+        var remaining = _clips.ToHashSet();
+        foreach (var clip in _order.Keys.Where(clip => !remaining.Contains(clip)).ToArray())
+        {
+            clip.TimelineIndexChanged -= ClipChanged;
+            var lane = _snapshotTrack[clip];
+            _members[lane].Remove(clip);
+            _snapshotTrack.Remove(clip);
+            _changed.Remove(clip);
+            _structuralLanes.Add(lane);
+        }
+        _order.Clear();
+        _byId.Clear();
+        _links.Clear();
+        for (var i = 0; i < _clips.Count; i++)
+        {
+            var clip = _clips[i];
+            if (!_order.TryAdd(clip, i)) continue;
+            if (!_snapshotTrack.ContainsKey(clip))
+            {
+                clip.TimelineIndexChanged += ClipChanged;
+                AddMember(clip);
+                _structuralLanes.Add(clip.TrackIndex);
+            }
+            AddIdentity(clip);
+        }
+        _metadataDirty = false;
+    }
+
+    private void AddIdentity(TimelineClip clip)
+    {
+        _byId.TryAdd(clip.Id, clip);
+        if (string.IsNullOrEmpty(clip.LinkGroupId) || string.IsNullOrEmpty(clip.MediaId)) return;
+        var key = (clip.LinkGroupId, clip.MediaId);
+        if (!_links.TryGetValue(key, out var list)) _links[key] = list = new();
+        list.Add(clip);
+    }
     private void Reset()
     {
         foreach (var clip in _order.Keys) clip.TimelineIndexChanged -= ClipChanged;
@@ -79,13 +125,15 @@ internal sealed class TimelineClipIndex
         _members.Clear();
         _snapshotTrack.Clear();
         _compactPending = false;
+        _metadataDirty = false;
+        _structuralLanes.Clear();
         _changed.Clear();
         _built = false;
     }
 
     private void ClipChanged(TimelineClip clip, bool linkChanged)
     {
-        if (linkChanged) { Reset(); return; }
+        if (linkChanged) { _metadataDirty = true; return; }
         _changed.Add(clip);
     }
 
@@ -93,7 +141,9 @@ internal sealed class TimelineClipIndex
     {
         if (_built)
         {
-            if (_liveEditDepth == 0 && (_compactPending || _changed.Count > MaxOverlay))
+            if (_metadataDirty) ReconcileMetadata();
+            if (_structuralLanes.Count > 0 ||
+                (_liveEditDepth == 0 && (_compactPending || _changed.Count > MaxOverlay)))
                 Compact();
             return;
         }
@@ -103,13 +153,7 @@ internal sealed class TimelineClipIndex
             var clip = _clips[i];
             if (!_order.TryAdd(clip, i)) continue;
             clip.TimelineIndexChanged += ClipChanged;
-            _byId.TryAdd(clip.Id, clip);
-            if (!string.IsNullOrEmpty(clip.LinkGroupId) && !string.IsNullOrEmpty(clip.MediaId))
-            {
-                var key = (clip.LinkGroupId, clip.MediaId);
-                if (!_links.TryGetValue(key, out var list)) _links[key] = list = new();
-                list.Add(clip);
-            }
+            AddIdentity(clip);
             AddMember(clip);
         }
         foreach (var track in _members.Keys) BuildTrack(track);
@@ -150,8 +194,9 @@ internal sealed class TimelineClipIndex
     private void Compact()
     {
         _compactPending = false;
-        if (_changed.Count == 0) return;
-        var dirty = new HashSet<int>();
+        if (_changed.Count == 0 && _structuralLanes.Count == 0) return;
+        var dirty = new HashSet<int>(_structuralLanes);
+        _structuralLanes.Clear();
         foreach (var clip in _changed)
         {
             var oldTrack = _snapshotTrack[clip];

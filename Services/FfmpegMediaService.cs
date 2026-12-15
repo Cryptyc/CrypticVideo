@@ -682,11 +682,23 @@ internal static class FfmpegMediaService
         }
     }
 
+    private static readonly SourceTimestampIndex SourceTimestamps = new();
+
     // Probe real video samples, including files whose audio outlasts video.
     internal static async Task<double?> ProbeVideoFrameTimeAsync(MediaAsset media,
         double desired, CancellationToken cancellation)
     {
         if (media.IsStillImage) return 0;
+        cancellation.ThrowIfCancellationRequested();
+        var file = new FileInfo(media.FilePath);
+        var key = file.Exists ? FormattableString.Invariant(
+            $"{file.FullName.Length}:{file.FullName}:{file.Length}:{file.LastWriteTimeUtc.Ticks}:{media.SourceGeneration}") : null;
+        var gridRequest = TrimSourceFrameCache.CanStream(media, desired, out _);
+        if (!gridRequest && key is not null && SourceTimestamps.TryFloor(key, desired + 1e-6, out var cached))
+        {
+            RendererProfiler.CacheHit();
+            return cached;
+        }
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         deadline.CancelAfter(TimeSpan.FromSeconds(12));
         var token = deadline.Token;
@@ -728,6 +740,15 @@ internal static class FfmpegMediaService
                         NumberStyles.Float, CultureInfo.InvariantCulture, out var pts)
                         ? pts - origin : double.NaN)
                     .Where(t => double.IsFinite(t) && t >= -1e-6).OrderBy(t => t).ToArray();
+                // A bounded probe may begin at an earlier keyframe, but only
+                // intervals between actual decoded samples are reusable.
+                if (key is not null && back == 2d)
+                {
+                    file.Refresh();
+                    var current = file.Exists ? FormattableString.Invariant(
+                        $"{file.FullName.Length}:{file.FullName}:{file.Length}:{file.LastWriteTimeUtc.Ticks}:{media.SourceGeneration}") : null;
+                    if (current == key) SourceTimestamps.Add(key, times);
+                }
                 if (TrimSourceFrameCache.CanStream(media, desired, out var grid))
                 {
                     var aligned = times.Where(t => TrimSourceFrameCache.MatchesGrid(t, grid, media.FramesPerSecond))

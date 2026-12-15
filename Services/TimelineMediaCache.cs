@@ -35,6 +35,7 @@ internal sealed class TimelineMediaCache : IDisposable
     private CancellationTokenSource _cancellation = new();
     private long _access;
     private long _frame;
+    private long _requestOrder;
     private int _frameBitmaps;
     private int _generation;
     private bool _disposed;
@@ -49,6 +50,8 @@ internal sealed class TimelineMediaCache : IDisposable
         public long LastFrame = -1;
         public bool Finished;
         public bool Started;
+        public CancellationTokenSource? Cancellation;
+        public long RequestOrder;
         public WriteableBitmap[]? Frames;
         public float[]? Peaks;
         public WaveformPeakPyramid? Pyramid;
@@ -69,18 +72,24 @@ internal sealed class TimelineMediaCache : IDisposable
     {
         _frame++;
         _frameBitmaps = 0;
+        _requestOrder = 0;
         _rendering = true;
     }
 
-    // Only the latest viewport may dispatch queued jobs. The two in-flight
-    // jobs are allowed to finish (or cancelled on project/source reset).
+    // Only the latest viewport may dispatch queued jobs. In-flight
+    // jobs that leave the viewport are cancelled without releasing slots early.
     // This avoids a FIFO of obsolete FFmpeg requests after a scroll jump.
     public void EndFrame()
     {
         _rendering = false;
-        foreach (var pair in _cache.Where(pair => !pair.Value.Started &&
+        foreach (var pair in _cache.Where(pair =>
                      !pair.Value.Finished && pair.Value.LastFrame != _frame).ToArray())
+        {
             _cache.Remove(pair.Key);
+            // Keep the active slot until the worker exits; a new request for
+            // this key receives a new entry identity and cannot accept stale pixels.
+            pair.Value.Cancellation?.Cancel();
+        }
         TrimCompleted();
         Pump();
     }
@@ -90,15 +99,18 @@ internal sealed class TimelineMediaCache : IDisposable
         if (_disposed || _rendering) return;
         while (_running < MaxDecoders)
         {
-            var next = _cache.FirstOrDefault(pair => !pair.Value.Started &&
-                !pair.Value.Finished && pair.Value.LastFrame == _frame);
+            var next = _cache.Where(pair => !pair.Value.Started &&
+                !pair.Value.Finished && pair.Value.LastFrame == _frame)
+                .OrderBy(pair => pair.Value.RequestOrder).FirstOrDefault();
             if (next.Value is null) return;
             next.Value.Started = true;
             _running++;
             var key = next.Key;
             var generation = _generation;
-            var token = _cancellation.Token;
-            _ = Task.Run(() => DecodeAsync(key, generation, token));
+            var entry = next.Value;
+            var cancellation = CancellationTokenSource.CreateLinkedTokenSource(_cancellation.Token);
+            entry.Cancellation = cancellation;
+            _ = Task.Run(() => DecodeAsync(key, generation, entry, cancellation));
         }
     }
 
@@ -159,6 +171,7 @@ internal sealed class TimelineMediaCache : IDisposable
             {
                 if (_frameBitmaps + Bitmaps(key) > MaxFrameBitmaps) return null;
                 entry.LastFrame = _frame;
+                entry.RequestOrder = ++_requestOrder;
                 _frameBitmaps += Bitmaps(key);
             }
             return entry;
@@ -169,7 +182,8 @@ internal sealed class TimelineMediaCache : IDisposable
                 (value.Started || value.LastFrame == _frame)) >= MaxPendingEntries)
             return null;
 
-        entry = new CacheEntry { LastUsed = ++_access, LastFrame = _frame };
+        entry = new CacheEntry { LastUsed = ++_access, LastFrame = _frame,
+            RequestOrder = ++_requestOrder };
         _frameBitmaps += Bitmaps(key);
         _cache.Add(key, entry);
         Pump();
@@ -180,8 +194,10 @@ internal sealed class TimelineMediaCache : IDisposable
         !key.IsVideo ? 0 :
         key.SingleFrameMilliseconds >= 0 ? 1 : TimelineMediaDecoder.ThumbnailsPerChunk;
 
-    private async Task DecodeAsync(ChunkKey key, int generation, CancellationToken token)
+    private async Task DecodeAsync(ChunkKey key, int generation, CacheEntry request,
+        CancellationTokenSource cancellation)
     {
+        var token = cancellation.Token;
         try
         {
             token.ThrowIfCancellationRequested();
@@ -193,7 +209,7 @@ internal sealed class TimelineMediaCache : IDisposable
                             key.Path, key.SingleFrameMilliseconds / 1000d, ct) }
                         : await TimelineMediaDecoder.ReadVideoChunkAsync(key.Path, key.Chunk, ct), token,
                     sourceGeneration: key.SourceGeneration);
-                Dispatcher.UIThread.Post(() => CompleteVideo(key, generation, pixels));
+                Dispatcher.UIThread.Post(() => CompleteVideo(key, generation, request, pixels));
             }
             else
             {
@@ -201,7 +217,7 @@ internal sealed class TimelineMediaCache : IDisposable
                     ct => TimelineMediaDecoder.ReadAudioChunkAsync(key.Path, key.Chunk, ct), token,
                     sourceGeneration: key.SourceGeneration);
                 var pyramid = new WaveformPeakPyramid(peaks);
-                Dispatcher.UIThread.Post(() => CompleteAudio(key, generation, peaks, pyramid));
+                Dispatcher.UIThread.Post(() => CompleteAudio(key, generation, request, peaks, pyramid));
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -209,28 +225,30 @@ internal sealed class TimelineMediaCache : IDisposable
         {
             // An invalid, moved or unreadable media file must not crash Render.
             // Mark this chunk as failed, avoiding an infinite FFmpeg retry loop.
-            Dispatcher.UIThread.Post(() => Fail(key, generation));
+            Dispatcher.UIThread.Post(() => Fail(key, generation, request));
         }
         finally
         {
             Dispatcher.UIThread.Post(() =>
             {
+                request.Cancellation = null;
+                cancellation.Dispose();
                 _running--;
                 Pump();
             });
         }
     }
 
-    private bool Current(ChunkKey key, int generation, out CacheEntry entry)
+    private bool Current(ChunkKey key, int generation, CacheEntry request, out CacheEntry entry)
     {
         entry = null!;
         return !_disposed && generation == _generation &&
-               _cache.TryGetValue(key, out entry!);
+               _cache.TryGetValue(key, out entry!) && ReferenceEquals(entry, request);
     }
 
-    private void CompleteVideo(ChunkKey key, int generation, byte[][] pixels)
+    private void CompleteVideo(ChunkKey key, int generation, CacheEntry request, byte[][] pixels)
     {
-        if (!Current(key, generation, out var entry)) return;
+        if (!Current(key, generation, request, out var entry)) return;
         var bitmaps = new List<WriteableBitmap>(pixels.Length);
         try
         {
@@ -268,9 +286,9 @@ internal sealed class TimelineMediaCache : IDisposable
         Updated?.Invoke();
     }
 
-    private void CompleteAudio(ChunkKey key, int generation, float[] peaks, WaveformPeakPyramid pyramid)
+    private void CompleteAudio(ChunkKey key, int generation, CacheEntry request, float[] peaks, WaveformPeakPyramid pyramid)
     {
-        if (!Current(key, generation, out var entry)) return;
+        if (!Current(key, generation, request, out var entry)) return;
         entry.Peaks = peaks;
         entry.Pyramid = pyramid;
         entry.Finished = true;
@@ -278,9 +296,9 @@ internal sealed class TimelineMediaCache : IDisposable
         Updated?.Invoke();
     }
 
-    private void Fail(ChunkKey key, int generation)
+    private void Fail(ChunkKey key, int generation, CacheEntry request)
     {
-        if (!Current(key, generation, out var entry)) return;
+        if (!Current(key, generation, request, out var entry)) return;
         entry.Finished = true;
         TrimCompleted();
         Updated?.Invoke();

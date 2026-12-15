@@ -2194,6 +2194,37 @@ Check("timeline compaction only rebuilds touched lanes and extent follows live e
     Expect(index.EndTime() == 9999, "removed clip retained stale extent");
 });
 
+Check("structural timeline edits preserve unaffected lane snapshots", () =>
+{
+    var project = new EditorProject();
+    for (var i = 0; i < 1000; i++)
+        project.Clips.Add(new TimelineClip { TrackIndex = i % 5, Start = i, Duration = 1 });
+    var index = TimelineClipIndex.For(project);
+    index.EndTime();
+    var builds = index.TrackBuildCount;
+    var added = new TimelineClip { TrackIndex = 2, Start = 1001, Duration = 2 };
+    project.Clips.Add(added);
+    Expect(index.EndTime() == 1003 && index.TrackBuildCount == builds + 1, "insert rebuilt unrelated lanes");
+    project.Clips.Move(project.Clips.Count - 1, 0);
+    Expect(index.Hit(2, 1002) == added && index.TrackBuildCount == builds + 1, "reorder rebuilt spatial lanes");
+    project.Clips.Remove(added);
+    Expect(index.ById(added.Id) is null && index.EndTime() == 1000 &&
+        index.TrackBuildCount == builds + 2, "remove retained stale geometry");
+    project.Clips.Clear();
+    Expect(index.EndTime() == 0 && index.Visible(0, 2000).Count == 0, "reset retained clips");
+});
+
+Check("source timestamp index uses measured VFR floors and rejects unknown coverage", () =>
+{
+    var index = new SourceTimestampIndex();
+    index.Add("source-a", new[] { 0d, .041, .089, .101, .201 });
+    Expect(index.TryFloor("source-a", .09, out var t) && t == .089, "VFR floor incorrect");
+    Expect(index.TryFloor("source-a", .101, out t) && t == .101, "exact PTS incorrect");
+    Expect(!index.TryFloor("source-a", .201, out _) && !index.TryFloor("source-a", 1, out _),
+        "unknown probe tail treated as verified");
+    Expect(!index.TryFloor("source-b", .09, out _), "source generation crossed");
+});
+
 Check("indexed snap candidates preserve exclusions, secondary edges and tie order", () =>
 {
     var project = new EditorProject();

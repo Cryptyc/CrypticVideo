@@ -207,10 +207,13 @@ public partial class TimelineView : Control
 
     public override void Render(DrawingContext context)
     {
+        using var measurement = RendererProfiler.Measure("Timeline UI render recording ms");
         base.Render(context);
         context.FillRectangle(_bg, new Rect(Bounds.Size));
         if (Project is null) return;
         MediaCache?.BeginFrame();
+        try
+        {
         context.FillRectangle(_header, new Rect(0, 0, Bounds.Width, RulerHeight));
         var viewLeft = Math.Max(HeaderWidth, _viewportLeft);
         var viewRight = Math.Min(Bounds.Width, _viewportLeft + _viewportWidth + 100);
@@ -467,7 +470,8 @@ public partial class TimelineView : Control
             context.FillRectangle(brush,
                 new Rect(x0, RulerHeight - 5, Math.Max(1, x1 - x0), 4));
         }
-        MediaCache?.EndFrame();
+        }
+        finally { MediaCache?.EndFrame(); }
     }
 
     private void DrawFirstThumbnail(DrawingContext context, TimelineClip clip,
@@ -1193,6 +1197,7 @@ public partial class TimelineView : Control
 
     private void UpdatePlayhead(double x, KeyModifiers modifiers, bool skipUnchanged = false)
     {
+        using var measurement = RendererProfiler.Measure("Timeline pointer seek dispatch ms");
         if (Project is null) return;
         var candidate = TimeAt(x);
         var enabled = SnappingEnabled && (modifiers & KeyModifiers.Shift) == 0;
