@@ -107,7 +107,10 @@ internal static class TimeRemapFilterBuilder
         if(opticalReverse)start=Math.Max(0,start-sourcePad);
         var selectedSpan = opticalReverse ? Math.Max(1.0/fpsValue,maximum-seek-start+1e-6) :
             timeMap.Reverse ? Math.Max(1.0 / fpsValue, travel) : travel + sourcePad;
-        filter.Append($"trim=start={N(start)}:duration={N(selectedSpan)},");
+        // trim's end is exclusive and rounded to input timebase ticks.
+        // Use a microsecond timebase for the inclusive optical reverse anchor.
+        if(opticalReverse)filter.Append($"settb=AVTB,trim=start={Precise(start)}:end={Precise(maximum-seek+1e-6)},");
+        else filter.Append($"trim=start={N(start)}:duration={N(selectedSpan)},");
         if (timeMap.Reverse)
             filter.Append("setpts=PTS-STARTPTS,reverse,setpts=PTS-STARTPTS,");
         else
