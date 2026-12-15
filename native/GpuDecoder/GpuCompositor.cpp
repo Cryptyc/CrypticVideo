@@ -1841,7 +1841,7 @@ class Compositor {
     // depends on decoder state, so stop at that dependency instead.
     int ScrubEligibleEnd(const double* times,const LayerConstants* layers,
         bool scopeRequested) {
-        if(!_scrubEnabled || _scrubAdmissionDisabled || _hdrProfile || _exportEncoder || HasTemporal(times,layers) ||
+        if(!_scrubEnabled || _scrubAdmissionDisabled || (_hdrProfile && !_deliveryMode) || _exportEncoder || HasTemporal(times,layers) ||
             !_metrics.budgetBytes ||
             static_cast<long double>(_metrics.usageBytes)+PrefixReserve(layers,times,scopeRequested) >
                 .85L*_metrics.budgetBytes) {
@@ -1853,7 +1853,7 @@ class Compositor {
             if(times[i]<0) {end=i;continue;}
             const auto& source=*_sources[i];
             if(!source.adjustment) {
-                if(!_identityFresh[i])break;
+                if(!_identityFresh[i] || (_hdrProfile && layers[i].additional.w!=2))break;
             }
             end=i;
         }
@@ -1898,7 +1898,7 @@ class Compositor {
                 entry.lastUse=++_scrubClock;
                 return nullptr;
             }
-        const auto format=final?DXGI_FORMAT_B8G8R8A8_UNORM:_scratchFormat;
+        const auto format=final?(_hdrProfile?DXGI_FORMAT_R10G10B10A2_UNORM:DXGI_FORMAT_B8G8R8A8_UNORM):_scratchFormat;
         const uint64_t bytes=uint64_t(_width)*_height*
             (format==DXGI_FORMAT_R16G16B16A16_FLOAT?8:4);
         // Do not evict useful older frames for a request that cannot
@@ -2030,7 +2030,8 @@ class Compositor {
         }
         // Temporal reconstruction must still execute. Earlier unrelated
         // prefixes are ordinary deterministic composites. HDR prefixes
-        // remain linear FP16; only the final pass encodes PQ.
+        // remain FP16 in the session's composition domain; legacy HDR
+        // encodes PQ on the final pass, delivery HDR retains its signal.
         int eligible=0;
         for(int i=0;i<temporalStage;++i)if(times[i]>=0)++eligible;
         eligible=std::min(eligible,count-1);
@@ -2063,7 +2064,7 @@ class Compositor {
                     if(same && !source.adjustment) {
                         same=_identityFresh[i] && source.texture &&
                             (source.still || (source.decoder && source.repeatableFrame));
-                        if(same && _scrubEnabled && !_hdrProfile && !HasTemporal(times,layers) && !source.still)
+                        if(same && _scrubEnabled && (!_hdrProfile || _deliveryMode) && !HasTemporal(times,layers) && !source.still)
                             same=source.scrubPts!=std::numeric_limits<int64_t>::min();
                     }
                 }
@@ -2676,7 +2677,7 @@ class Compositor {
         EffectCheckpoint* checkpoint,bool reuseEffect) {
         const bool delivery=params.operation.y==-2;
         if(delivery) {
-            if(!_exportEncoder || source.adjustment || !source.exportWidth ||
+            if(!_deliveryMode || (!_exportEncoder && !_hdrProfile) || source.adjustment || !source.exportWidth ||
                 params.operation.z<0 || params.operation.z>4 ||
                 !std::isfinite(params.polygon[1].z) || params.polygon[1].z<=0)
                 throw std::runtime_error("Invalid native delivery geometry stage.");
@@ -3606,7 +3607,7 @@ public:
                 const bool exactClock=layers[i].additional.w==1;
                 const bool strictPts=exactClock || layers[i].additional.w==2;
                 _sources[i]->repeatableFrame=false;
-                const bool canonical=_scrubEnabled && !_hdrProfile && !_exportEncoder &&
+                const bool canonical=_scrubEnabled && (!_hdrProfile || (_deliveryMode && strictPts)) && !_exportEncoder &&
                     !HasTemporal(times,layers);
                 int64_t identity=std::numeric_limits<int64_t>::min();
                 const int decoded=canonical ?
