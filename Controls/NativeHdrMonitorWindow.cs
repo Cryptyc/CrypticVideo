@@ -73,6 +73,9 @@ internal sealed class NativeHdrMonitorView : Grid
     private double _latestRequested=double.NaN;
     private GpuWorkloadAdmission.PreviewPreparation? _startupPreparation;
     internal bool IsReady { get; private set; }
+    internal NativeHdrCachePlayback? CacheSchedule=>_cacheLease as NativeHdrCachePlayback;
+    internal bool Covers(double time)=>CacheSchedule?.Covers(time)??true;
+    internal bool ShowingHdr { get; private set; }
     internal bool IsCurrent => !_stopping && _time() is not null;
     internal event Action? Ready;
     internal event Action<string?>? Withdrawn;
@@ -164,6 +167,16 @@ internal sealed class NativeHdrMonitorView : Grid
             var fps=_plan.Graph.Snapshot.FrameRate.Value;
             var time=Math.Floor(Math.Max(0,next.Value)*fps+1e-6)/fps;
             ObserveRequest(time,paused:true);
+            if(!Covers(time))
+            {
+                HideForSoftware(time);
+                // Still initialize the persistent cached decoder table when
+                // opening in an uncovered region, without presenting black.
+                if(_renderer is not null || !_work.IsCompleted)return;
+                var hwnd=_host.Handle;
+                _work=RenderAsync(time,hwnd,Interlocked.Read(ref _epoch),Interlocked.Read(ref _requestSerial));
+                return;
+            }
             if (!_work.IsCompleted) return;
             if (_last == time && _renderer is not null && !_forceRefresh)
             {
@@ -192,6 +205,39 @@ internal sealed class NativeHdrMonitorView : Grid
         ObserveRequest(SequenceTimecode.SecondsAt(frame,_plan.Graph.Snapshot.FrameRate),paused:true);
     }
 
+    // Visibility is independent of native resource ownership. Keep the
+    // attached host and its swapchain across a software fallback interval.
+    internal void HideForSoftware(double time)
+    {
+        if(_stopping)return;
+        if(ShowingHdr || _host.IsVisible)
+        {
+            Interlocked.Increment(ref _epoch);
+            _forceRefresh=true;
+            _last=double.NaN;
+            ShowingHdr=false;
+            ResetScopeTracking();
+            _host.IsVisible=false;
+        }
+        _latestRequested=time;
+    }
+
+    private void RevealPresentedHdr()
+    {
+        if(_stopping)return;
+        ShowingHdr=true;
+        _host.IsVisible=true;
+    }
+
+    internal void InvalidateTransport()
+    {
+        if(_stopping)return;
+        _generation=int.MinValue;
+        Interlocked.Increment(ref _epoch);
+        _forceRefresh=true;
+        ResetScopeTracking();
+    }
+
     private void ObserveRequest(double time,bool paused)
     {
         if(_latestRequested!=time)
@@ -216,9 +262,10 @@ internal sealed class NativeHdrMonitorView : Grid
             ResetScopeTracking();
     }
 
-    internal async Task<bool> RequestTimeAsync(double time, int generation,long deadline)
+    internal async Task<bool> RequestTimeAsync(double time, int generation,long deadline,Func<bool> transportCurrent)
     {
-        if (_stopping || !IsReady || _time() is null || _host.Handle == IntPtr.Zero)
+        if (_stopping || !IsReady || _time() is null || _host.Handle == IntPtr.Zero ||
+            !Covers(time) || !transportCurrent())
             return false;
         if (_generation != generation)
         {
@@ -232,9 +279,9 @@ internal sealed class NativeHdrMonitorView : Grid
         if (_last == time && !_forceRefresh) return true;
         var epoch=Interlocked.Read(ref _epoch);
         var serial=Interlocked.Read(ref _requestSerial);
-        _work=RenderAsync(time,_host.Handle,epoch,serial,deadline);
+        _work=RenderAsync(time,_host.Handle,epoch,serial,deadline,transportCurrent);
         await _work;
-        return !_stopping && IsReady && _generation==generation &&
+        return transportCurrent() && !_stopping && IsReady && _generation==generation &&
             epoch==Interlocked.Read(ref _epoch) && serial==Interlocked.Read(ref _requestSerial) &&
             _last==time && !_forceRefresh;
     }
@@ -333,7 +380,7 @@ internal sealed class NativeHdrMonitorView : Grid
         catch (Exception ex) { await FailAsync(ex); }
     }
 
-    private async Task RenderAsync(double time, IntPtr hwnd, long epoch,long serial,long deadline=0)
+    private async Task RenderAsync(double time, IntPtr hwnd, long epoch,long serial,long deadline=0,Func<bool>? transportCurrent=null)
     {
         try
         {
@@ -341,7 +388,7 @@ internal sealed class NativeHdrMonitorView : Grid
             var renderer = _renderer;
             bool Valid()=>epoch==Interlocked.Read(ref _epoch) &&
                 serial==Interlocked.Read(ref _requestSerial) &&
-                (deadline==0 || Stopwatch.GetTimestamp()<deadline);
+                (deadline==0 || Stopwatch.GetTimestamp()<deadline) && (transportCurrent?.Invoke()??true);
             if (renderer is null)
             {
                 // Both monitor hosts use the shared interactive preparation
@@ -354,6 +401,7 @@ internal sealed class NativeHdrMonitorView : Grid
                 var requestedHeight=OutputHeight;
                 var initialReference=_referencePq;
                 var initialPeak=_displayPeakOverride;
+                var hasNativeFrame=Covers(time);
                 try
                 {
                     var opened=await Task.Run(() =>
@@ -389,8 +437,12 @@ internal sealed class NativeHdrMonitorView : Grid
                                 native.SetScrubCache(true);
                                 native.OpenHdrWindow(hwnd,_colour.HdrPeakNits,_colour.ExportMaxCll,_colour.ExportMaxFall);
                                 native.SetHdrDisplayPolicy(initialReference,initialPeak);
-                                PrepareFrame(time);
-                                bool presented=native.PresentHdrChecked(0,()=>!cancellation.IsCancellationRequested && Valid()?1:0);
+                                bool presented=false;
+                                if(hasNativeFrame)
+                                {
+                                    PrepareFrame(time);
+                                    presented=native.PresentHdrChecked(0,()=>!cancellation.IsCancellationRequested && Valid()?1:0);
+                                }
                                 cancellation.ThrowIfCancellationRequested();
                                 var result=(Renderer:native,Plan:candidate,Width:width,Height:height,Presented:presented);
                                 native=null; // ownership transfers only after transaction succeeds
@@ -430,7 +482,11 @@ internal sealed class NativeHdrMonitorView : Grid
                     if(opened.Presented && Valid())
                     {
                         _last=time;
+                        RevealPresentedHdr();
                         _forceRefresh=true; // obtain the first scope sample
+                    }
+                    if(!hasNativeFrame || opened.Presented && Valid())
+                    {
                         IsReady=true;
                         Ready?.Invoke();
                         UpdateStatus();
@@ -443,6 +499,7 @@ internal sealed class NativeHdrMonitorView : Grid
                     reservation.Dispose();
                 }
             }
+            if(!Covers(time))return;
             GpuWorkloadAdmission.Shared.ObserveInteractive(memoryPressure:false,preempt:deadline!=0);
             var referencePq=_referencePq;
             var displayPeakOverride=_displayPeakOverride;
@@ -471,8 +528,7 @@ internal sealed class NativeHdrMonitorView : Grid
                 if(!renderer.PresentHdrChecked(0,()=>Valid()?1:0)) return (Presented:false,Sample:(ColorScopeSample?)null,Prior:prior);
                 return (Presented: true, Sample: requestScopes?renderer.ReadScopes():null,Prior:prior);
             });
-            if (_stopping || _time() is null || epoch != Interlocked.Read(ref _epoch) ||
-                serial!=Interlocked.Read(ref _requestSerial))return;
+            if (_stopping || _time() is null || !Valid())return;
             if(requestScopes || result.Prior is not null) _waitingScope=false;
             if(!result.Presented)
             {
@@ -485,6 +541,7 @@ internal sealed class NativeHdrMonitorView : Grid
             if (result.Presented)
             {
                 _last = time;
+                RevealPresentedHdr();
                 _forceRefresh=false;
                 if (!IsReady)
                 {
