@@ -2425,7 +2425,9 @@ public partial class MainWindow : Window
             // Editing during playback can bump _revision before the old
             // decoder has emitted its last few buffered frames.
             var graphRevision = _revision;
-            _activeGpuFirstPlayback = HasEligibleGpuFirstPlan() && _nativeCachePlayback?.UsesSoftwareFallback != true;
+            _activeGpuFirstPlayback = HasEligibleGpuFirstPlan();
+            var hybrid = _activeGpuFirstPlayback && _nativeCachePlayback?.UsesSoftwareFallback == true
+                ? _nativeCachePlayback : null;
             // Cancel an older graph-fingerprinting task *before* releasing
             // cache pressure or starting the new playback generation. The
             // future debounce does not own this earlier task's completion.
@@ -2451,15 +2453,15 @@ public partial class MainWindow : Window
                 _stillCache.Clear();
                 _videoScopes?.Reset();
                 _lastScopeFrame = -1;
-                if (_viewerImage is not null) _viewerImage.IsVisible = false;
+                if (hybrid is null && _viewerImage is not null) _viewerImage.IsVisible = false;
             }
             else
                 RequestRenderCacheSchedule();
 
             _activePlaybackGeneration = _compositePlayer.Play(sequence,
-                playbackStart, _decodeMode, gpuFirst: _activeGpuFirstPlayback,
+                playbackStart, _decodeMode, gpuFirst: _activeGpuFirstPlayback && hybrid is null,
                 endAt: _professionalTrimPlaybackEnd, streamVst3: streamVst3,
-                loop: _professionalTrimPlaybackEnd.HasValue);
+                loop: _professionalTrimPlaybackEnd.HasValue, rolling: hybrid);
             if (_professionalTrimPlaybackEnd.HasValue)
                 _professionalTrimLoopStarted?.Invoke(_activePlaybackGeneration, qualityStart);
             _activePlaybackRevision = graphRevision;
@@ -2468,12 +2470,16 @@ public partial class MainWindow : Window
             _activePlaybackVideoSequence = captured;
             _activePlaybackAudioIdentity = null;
             _playbackVideoStale = false;
-            _previewBackendLabel = _activeGpuFirstPlayback
+            _previewBackendLabel = hybrid is not null
+                ? "Rolling GPU/software • audio master • software only in fallback spans"
+                : _activeGpuFirstPlayback
                 ? "GPU-first • D3D11VA/HLSL • audio master • no CPU video pipe"
                 : "Buffering FFmpeg composite preview • continuous audio clock";
             if (_viewerDetail is not null)
                 _viewerDetail.Text = _previewBackendLabel;
-            SetStatus(_activeGpuFirstPlayback
+            SetStatus(hybrid is not null
+                ? "Rolling playback: native spans use timestamp-only video; software decodes fallback spans."
+                : _activeGpuFirstPlayback
                 ? "GPU-first playback: native GPU frames driven directly by the mixed-audio clock."
                 : $"Buffering continuous FFmpeg preview at {_project.PlayheadSeconds:0.00}s…");
         }
