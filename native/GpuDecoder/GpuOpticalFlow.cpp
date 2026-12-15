@@ -456,6 +456,9 @@ class TrackingFlowSession {
     std::array<ComPtr<ID3D11Texture2D>,2> inputs,staging;
     std::array<ComPtr<ID3D11ShaderResourceView>,2> views;
     ComPtr<ID3D11Query> fence;
+    ComPtr<ID3D11Texture2D> cutStaging;
+    std::array<std::vector<unsigned char>,2> cachedGray{std::vector<unsigned char>(W*H),std::vector<unsigned char>(W*H)};
+    bool cached=false,cut=false;
     std::vector<unsigned> rgba=std::vector<unsigned>(W*H);
     using Vector=std::array<float,4>;
     std::array<std::vector<Vector>,2> fields{
@@ -477,12 +480,18 @@ public:
         d.Width=GW;d.Height=GH;d.Format=DXGI_FORMAT_R32G32B32A32_FLOAT;
         d.Usage=D3D11_USAGE_STAGING;d.BindFlags=0;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
         for(auto& t:staging)Check(device->CreateTexture2D(&d,nullptr,&t),"Tracking field staging.");
+        d.Width=d.Height=1;
+        Check(device->CreateTexture2D(&d,nullptr,&cutStaging),"Tracking cut staging.");
         D3D11_QUERY_DESC q{D3D11_QUERY_EVENT,0};
         Check(device->CreateQuery(&q,&fence),"Tracking flow fence.");
     }
     bool Predict(const unsigned char* a,const unsigned char* b,float x,float y,float& dx,float& dy) {
+        if(!cached || std::memcmp(cachedGray[0].data(),a,W*H)!=0 ||
+            std::memcmp(cachedGray[1].data(),b,W*H)!=0) {
+        cached=false;
         for(int i=0;i<2;i++) {
             const auto* src=i?b:a;
+            std::memcpy(cachedGray[i].data(),src,W*H);
             for(UINT p=0;p<W*H;p++)rgba[p]=0xff000000u|0x010101u*src[p];
             context->UpdateSubresource(inputs[i].Get(),0,nullptr,rgba.data(),W*4,0);
         }
@@ -492,6 +501,8 @@ public:
             ComPtr<ID3D11Resource> src;flow[i]->GetResource(&src);
             context->CopyResource(staging[i].Get(),src.Get());
         }
+        ComPtr<ID3D11Resource> cutResource;engine->CutInfo()->GetResource(&cutResource);
+        context->CopyResource(cutStaging.Get(),cutResource.Get());
         context->End(fence.Get()); context->Flush();
         auto start=GetTickCount64();
         for(;;) {
@@ -508,6 +519,12 @@ public:
                 static_cast<const char*>(map.pData)+row*map.RowPitch,GW*sizeof(Vector));
             context->Unmap(staging[i].Get(),0);
         }
+        D3D11_MAPPED_SUBRESOURCE cutMap{};
+        Check(context->Map(cutStaging.Get(),0,D3D11_MAP_READ,0,&cutMap),"Tracking cut map.");
+        Vector cutValue{};std::memcpy(cutValue.data(),cutMap.pData,sizeof(Vector));
+        context->Unmap(cutStaging.Get(),0);cut=cutValue[3]>.5f;cached=true;
+        }
+        if(cut)return false;
         const int gx=static_cast<int>(std::round((x-4)/8)),gy=static_cast<int>(std::round((y-4)/8));
         float sum=0;dx=dy=0;int accepted=0;
         for(int yy=gy-1;yy<=gy+1;yy++)for(int xx=gx-1;xx<=gx+1;xx++) {
