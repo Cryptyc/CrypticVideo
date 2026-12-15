@@ -359,6 +359,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         bool video, bool hardware, int maxFrames,
         bool cudaCompositing = false, bool floatAudio = false)
     {
+        if (video && (hardware || cudaCompositing))
+            GpuWorkloadAdmission.Shared.RequireNativeGpu();
         if (video) slice = TemporalVideoHistory.PrepareClock(slice);
         var info = new ProcessStartInfo
         {
