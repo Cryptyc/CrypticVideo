@@ -1496,6 +1496,44 @@ Check("expanded video effects use persisted ordered stack and bounded filter gra
     ExpandedVideoEffectsChecks.Run();
 });
 
+Check("GPU optical flow rational pair timing survives speed ramps, reversal and trimming", () =>
+{
+    foreach (var rate in SequenceFrameRate.Standard)
+    {
+        var period = SequenceTimecode.SecondsAt(1, rate);
+        var remap = new ClipTimeRemap(Enabled: true, FrameInterpolation: TimeRemapInterpolation.OpticalFlow,
+            Points: new[] { new SpeedRampPoint(0, .5) });
+        var clip = new RenderClip("flow", "fixture.mp4", 0, 0, 8 * period, 2 * period,
+            new ClipEffects(), false, false, "", Array.Empty<ClipKeyframe>(),
+            VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0, Remap: remap);
+        Expect(GpuOpticalFlowTiming.TrySourceLastFrame(20 * period, rate, out var last) && last == 19,
+            "invalid CFR endpoint");
+        Expect(GpuOpticalFlowTiming.IsSupportedRange(clip, rate, last), "valid source range rejected");
+        var pair = GpuOpticalFlowTiming.Evaluate(clip, period, rate);
+        Near(pair.First, 2 * period, "first source frame");
+        Near(pair.Second, 3 * period, "second source frame");
+        Near(pair.Phase, .5, "interpolation phase");
+        var reversed = clip with { Remap = remap with { Reverse = true }, SourceIn = 10 * period };
+        pair = GpuOpticalFlowTiming.Evaluate(reversed, period, rate);
+        Near(pair.First, 9 * period, "reverse first frame");
+        Near(pair.Phase, .5, "reverse phase");
+        var frozen = clip with { Remap = remap with { Freeze = true } };
+        pair = GpuOpticalFlowTiming.Evaluate(frozen, 5 * period, rate);
+        Expect(pair.Phase == 0 && pair.First == pair.Second, "freeze requested adjacent frame");
+        var ramp = remap with { Points = new[] { new SpeedRampPoint(0, .5), new SpeedRampPoint(8*period, 1.5) } };
+        var rampClip = clip with { Remap = ramp };
+        var split = rampClip with { Remap = ramp.Slice(3*period), SourceIn = ramp.SourceAt(clip.SourceIn,3*period) };
+        var original = GpuOpticalFlowTiming.Evaluate(rampClip,5*period,rate);
+        var sliced = GpuOpticalFlowTiming.Evaluate(split,2*period,rate);
+        Near(original.First,sliced.First,"trimmed curve frame");
+        Near(original.Phase,sliced.Phase,"trimmed curve phase");
+        Expect(!GpuOpticalFlowTiming.IsSupportedRange(clip with { SourceIn=19*period },rate,last),
+            "EOF overrun accepted");
+        Expect(!GpuOpticalFlowTiming.TrySourceLastFrame(20.25*period,rate,out _),
+            "non-CFR duration accepted");
+    }
+});
+
 Check("native GPU export admission preserves software, HDR, professional and fractional-frame delivery", () =>
 {
     var rate = SequenceFrameRate.Fps59_94;
