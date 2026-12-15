@@ -55,8 +55,8 @@ internal static class TemporalVideoHistory
             var proxyClock = !string.IsNullOrEmpty(c.PreviewVideoPath) &&
                 Math.Abs(sequence.FramesPerSecond - ProxyMediaService.ProxyFramesPerSecond) > .001;
             var nestedClock = nested is not null && nested.FrameRate != sequence.FrameRate;
-            var stable = c.StableVideoClock || ((temporal || proxyClock || nestedClock) &&
-                !c.IsAudio && !c.IsStillImage && !c.IsAdjustmentLayer && !c.TimeRemap.Enabled);
+            var stable = !c.PreparedOpticalReverse && (c.StableVideoClock || ((temporal || proxyClock || nestedClock) &&
+                !c.IsAudio && !c.IsStillImage && !c.IsAdjustmentLayer && !c.TimeRemap.Enabled));
             if (ReferenceEquals(nested, c.NestedSequence) && stable == c.StableVideoClock) return c;
             changed = true;
             return c with { NestedSequence = nested, StableVideoClock = stable };
