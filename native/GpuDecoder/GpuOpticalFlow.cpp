@@ -90,12 +90,12 @@ void EstimateCS(uint3 id:SV_DispatchThreadID) {
     float score=Cost(p,best);
     // Directly test small displacements before the broad coarse search;
     // fine texture may not correlate at a four-pixel stride.
-    [loop] for(int sy=-3;sy<=3;sy++)
-        [loop] for(int sx=-3;sx<=3;sx++)
+    [loop] for(int sy=-4;sy<=4;sy++)
+        [loop] for(int sx=-4;sx<=4;sx++)
             Candidate(p,int2(sx,sy),best,score);
     int2 coarse=0;
     float coarseScore=PyramidCost(p/4,coarse,true);
-    // Search every coarse integer displacement; small textured features
+    // Search a coarse lattice, then refine integer displacement; small textured features
     // are refined separately on the original raster.
     [loop] for(int y=-16;y<=16;y+=2)
         [loop] for(int x=-16;x<=16;x+=2)
