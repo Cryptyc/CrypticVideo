@@ -3156,7 +3156,7 @@ public:
         _hdrReferencePq=referencePq;
         _hdrPeakOverride=peak/10000.0f;
     }
-    bool PresentHdr(int slot) {
+    bool PresentHdr(int slot,int (__cdecl *mayPresent)()=nullptr) {
         if(slot<0 || slot>=kPoolSize) throw std::runtime_error("Invalid HDR slot.");
         if(!_poolHealthy) throw std::runtime_error("HDR compositor is no longer reusable.");
         ValidateHdrOutput();
@@ -3206,6 +3206,10 @@ public:
         WaitFence();
         Check(dest.mutex->ReleaseSync(0),"Recycle HDR output");
         released=true;
+        // The managed request may have expired or been superseded while the
+        // display conversion/fence was executing. The output key is already
+        // recycled; do not submit a stale swapchain buffer.
+        if(mayPresent && !mayPresent()) {_scopeSnapshotReady=false;return false;}
         // No wait for vertical blank on the editor worker. Drop busy presents.
         auto hr=_hdrSwap->Present(0,DXGI_PRESENT_DO_NOT_WAIT);
         if(hr==DXGI_ERROR_WAS_STILL_DRAWING || hr==DXGI_STATUS_OCCLUDED) {
@@ -4144,6 +4148,13 @@ __declspec(dllexport) int __cdecl cv_composite_hdr_present(void* handle,int slot
     if(!handle) return -1;
     auto* c=reinterpret_cast<Compositor*>(handle);
     try {return c->PresentHdr(slot)?0:1;}
+    catch(const std::exception& e){c->InvalidatePool();c->SetError(e);return -1;}
+    catch(...){c->InvalidatePool();return -1;}
+}
+__declspec(dllexport) int __cdecl cv_composite_hdr_present_checked(void* handle,int slot,int (__cdecl *mayPresent)()) noexcept {
+    if(!handle || !mayPresent)return -1;
+    auto* c=reinterpret_cast<Compositor*>(handle);
+    try {return c->PresentHdr(slot,mayPresent)?0:1;}
     catch(const std::exception& e){c->InvalidatePool();c->SetError(e);return -1;}
     catch(...){c->InvalidatePool();return -1;}
 }
