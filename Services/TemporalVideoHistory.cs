@@ -31,7 +31,7 @@ internal static class TemporalVideoHistory
         if (depth > 32)
             throw new InvalidOperationException("Nested temporal render graph exceeds its depth limit.");
         return sequence.Clips.Any(c => Visible(sequence, c) &&
-            ((c.SoftwareEffectStack ?? c.Effects.EffectStack)?.Any(e => e.Enabled &&
+            ((c.SoftwareEffectStack ?? c.Effects.EffectStack)?.Any(e => e.Enabled && (e.Kind!=StackEffectKind.OpticalFlowMotionBlur || GpuOpticalFlowTiming.IsActiveShutter(e)) &&
                 (StackEffectRules.IsTemporal(e.Kind) || StackEffectRules.HasParameterKeys(e) ||
                  e.Kind == StackEffectKind.AnimatedFilmGrain)) == true ||
              c.NestedSequence is { } nested && NeedsClock(nested, depth + 1)));
