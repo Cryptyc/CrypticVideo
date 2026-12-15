@@ -199,6 +199,7 @@ internal static class ExpandedVideoEffectsChecks
             {
                 var effect = StackEffectRules.Create(kind);
                 var chain = StackEffectFilterBuilder.Video(new[] { effect }, 3, bitDepth: depth,motionFlowRate:SequenceFrameRate.Fps30);
+                if(kind==StackEffectKind.OpticalFlowMotionBlur)continue; // separate exact-clock proof below
                 var actual = await HashFrames(ffmpeg, format, chain, alpha: alpha);
                 if ((kind != StackEffectKind.DropShadow || alpha) && actual.SequenceEqual(baseline))
                     throw new InvalidOperationException(kind + " produced no pixel changes in " + format);
@@ -236,6 +237,7 @@ internal static class ExpandedVideoEffectsChecks
                 throw new InvalidOperationException("Animated grain seek parity failed: " + format);
             Console.WriteLine("PASS temporal and grain seek parity " + format);
         }
+        await OpticalShutterProofAsync(ffmpeg);
         // Production-generated shutter and projective expressions, not
         // handwritten stand-ins. Repeated graphs must produce identical frames.
         var moving=new ClipMask("shutter", Width:.2,Height:.4,Feather:0,
@@ -414,6 +416,41 @@ internal static class ExpandedVideoEffectsChecks
             if(At(animatedFrames,3,width+1,0)!=0 || At(animatedFrames,3,width+1,4)==0)
                 throw new InvalidOperationException("Animated pin failed to reveal newly covered pixels.");
             Console.WriteLine("PASS mask alpha preservation, cached/static and animated raster parity "+depth);
+        }
+    }
+
+    private static async Task OpticalShutterProofAsync(string ffmpeg)
+    {
+        foreach(var rate in new[]{SequenceFrameRate.Fps30,SequenceFrameRate.Fps29_97})
+        foreach(int depth in new[]{8,10})
+        {
+            var format=depth==8?"yuv444p":"yuv444p10le";
+            var effect=StackEffectRules.Create(StackEffectKind.OpticalFlowMotionBlur) with {Amount=1};
+            var chain=StackEffectFilterBuilder.Video(new[]{effect},bitDepth:depth,motionFlowRate:rate);
+            async Task<string[]> Render(int count,bool cut,bool filtered)
+            {
+                var info=new System.Diagnostics.ProcessStartInfo(ffmpeg)
+                {UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true,CreateNoWindow=true};
+                var args=new List<string>{"-v","error","-nostdin","-filter_complex_threads","1","-f","lavfi","-i",
+                    (cut?"color=black":"testsrc2")+"=s=64x64:r="+rate.Ffmpeg+":d=1"};
+                if(cut) {
+                    // color uses color=black:s=... rather than color=black=s=...
+                    args[^1]="color=black:s=64x64:r="+rate.Ffmpeg+":d=1";
+                    args.AddRange(new[]{"-f","lavfi","-i","color=white:s=64x64:r="+rate.Ffmpeg+":d=1"});
+                }
+                var setup=cut?"[0:v]trim=end_frame=4[a];[1:v]trim=end_frame=4[b];[a][b]concat=n=2:v=1:a=0,fps="+rate.Ffmpeg:
+                    "[0:v]trim=end_frame="+count;
+                args.AddRange(new[]{"-filter_complex",setup+",format="+format+(filtered?chain:"")+",format="+format+"[v]",
+                    "-map","[v]","-fps_mode","passthrough","-f","framehash","-"});
+                foreach(var arg in args)info.ArgumentList.Add(arg);
+                return await RunHashProcessAsync(info,count);
+            }
+            foreach(int count in new[]{1,2,7,8,12})await Render(count,false,true);
+            var baseline=await Render(8,true,false);
+            var shutter=await Render(8,true,true);
+            if(!baseline.SequenceEqual(shutter))
+                throw new InvalidOperationException("Optical shutter changed hard-cut position or blended shots at "+rate.Ffmpeg+" / "+depth);
+            Console.WriteLine("PASS optical shutter exact counts and cut at "+rate.Ffmpeg+" / "+depth);
         }
     }
 
