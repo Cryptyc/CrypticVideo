@@ -24,7 +24,18 @@ internal sealed class GpuWorkloadAdmission
     internal bool NativeGpuAllowed
     {
         get { lock (_gate) return NativeQuarantineReason is null &&
-            _activeRetirements.All(t => t.IsCompletedSuccessfully); }
+            _offlineActive?.Kind!=Work.Tracking && _activeRetirements.All(t => t.IsCompletedSuccessfully); }
+    }
+    // Interactive callers withdraw tracking before testing the native gate.
+    // Do not let another D3D owner enter until the child has actually exited.
+    internal bool TryInteractiveNative()
+    {
+        lock(_gate)
+        {
+            _lastPreview=Stopwatch.GetTimestamp();_hasPreview=true;
+            if(_offlineActive?.Kind==Work.Tracking)PreemptLowerLocked(Work.ExplicitRender);
+            return NativeGpuAllowed;
+        }
     }
     internal void RequireNativeGpu()
     {
