@@ -476,7 +476,7 @@ internal sealed class NativeGpuCompositor : IDisposable
 
     private sealed class Api
     {
-        private const uint ExpectedAbi = 29;
+        private const uint ExpectedAbi = 30;
         private static readonly Lazy<Api> Loader =
             new(OpenExports, LazyThreadSafetyMode.ExecutionAndPublication);
         private readonly AbiDelegate _abi;
@@ -734,7 +734,7 @@ internal sealed class NativeGpuCompositor : IDisposable
             if (_abi() != ExpectedAbi)
                 throw new NotSupportedException(
                     "GPU compositor ABI mismatch. Rebuild the native GPU DLL " +
-                    "with -p:BuildNativeGpuDecoder=true (GPU optical flow ABI 29).");
+                    "with -p:BuildNativeGpuDecoder=true (GPU optical flow ABI 30).");
             _flowWitness=Get<FlowWitnessDelegate>("cv_composite_flow_witness_flags");
             _reservationOpen = Get<ReservationOpenDelegate>("cv_reservation_open");
             _reservationAdd = Get<ReservationAddDelegate>("cv_reservation_add");
