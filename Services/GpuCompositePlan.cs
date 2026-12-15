@@ -550,6 +550,7 @@ internal sealed class GpuCompositePlan
                 masks.Select(m=>m.TessellationPlan(Math.Max(sequence.Settings.Width,sequence.Settings.Height))).ToArray(),pin,orderedEffects,clockEffects,geometry));
         }
 
+        if(nativeHdr && deliveryCanvas) ValidateHdrScratchBudget(list,deliveryWidth,deliveryHeight);
         if (list.Sum(l => l.DeliveryGeometry is { } g ? (long)g.RasterWidth * g.RasterHeight : 0L) > 67_108_864)
             throw new NotSupportedException("Native delivery source raster budget exceeded.");
         RendererProfiler.Observe("Incremental graph reused nodes", graph.Delta.ReusedNodes);
@@ -558,6 +559,45 @@ internal sealed class GpuCompositePlan
         return new GpuCompositePlan(list, graph, preparedByFfmpeg, nativeHdr ? working : VideoColourSpace.Rec709, exactFramePlayback,
             deliveryCanvas ? new Vector2(positionSpace.Width,
                 positionSpace.Width * (float)outputCanvas.Height / outputCanvas.Width) : new Vector2(960, 540));
+    }
+
+    // Mirrors the native size-keyed scratch slots. Reserve the maximum
+    // combination per size across the session, not just one effect pass.
+    // Offline callers must fall back at the requested raster, not downscale.
+    internal static void ValidateHdrScratchBudget(IReadOnlyList<GpuCompositeLayer> layers,int width,int height)
+    {
+        var bySize=new Dictionary<(int Width,int Height),(int Effects,bool Mask,bool Normalize)>();
+        foreach(var layer in layers)
+        {
+            if(!layer.OrderedEffects && layer.Masks.Count==0)continue;
+            var g=layer.DeliveryGeometry;
+            var size=(g?.RasterWidth??width,g?.RasterHeight??height);
+            int effects=0;
+            if(layer.OrderedEffects)
+            {
+                effects=2;
+                if(layer.Clip.Effects.EffectPreset==ClipEffectPreset.Blur)effects=3;
+                foreach(var effect in layer.Clip.Effects.EffectStack??Array.Empty<StackEffect>())
+                    if(effect.Enabled)
+                    {
+                        if(UsesEndpointAnimation(effect))effects=4;
+                        else if(effect.Kind is StackEffectKind.Blur or StackEffectKind.Pixelation)
+                            effects=Math.Max(effects,3);
+                    }
+            }
+            var old=bySize.GetValueOrDefault(size);
+            // Working profile is not in the layer. Reserve normalization
+            // for every non-adjustment ordered/masked source conservatively.
+            bySize[size]=(Math.Max(old.Effects,effects),old.Mask||layer.Masks.Count!=0,
+                old.Normalize||!layer.IsAdjustment);
+        }
+        foreach(var pair in bySize)
+        {
+            var (effects,mask,normalize)=pair.Value;
+            long bytes=(long)pair.Key.Width*pair.Key.Height*8*(effects+(mask?1:0)+(normalize?1:0));
+            if(bytes>128L*1024*1024)
+                throw new NotSupportedException("HDR effect scratch exceeds 128 MiB at the requested raster; use colour-managed rendering.");
+        }
     }
 
     private static bool ExpandedSpatial(StackEffectKind kind) =>
