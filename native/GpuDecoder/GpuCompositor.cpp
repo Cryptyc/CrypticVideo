@@ -96,9 +96,11 @@ struct alignas(16) LayerConstants {
     Float4 maskBank[3640];
     struct OrderedEffect { Float4 value,first,second,flags; } ordered[32];
     Float4 flowTiming,flowControl,flowSamples0,flowSamples1,flowAltSamples0,flowAltSamples1;
+    int32_t flowPrefixSlots[8];
+    struct FlowPrefixValue { Float4 value,second; } flowPrefixValues[144];
 };
-static_assert(sizeof(LayerConstants) == 60736,
-    "Managed GpuLayerConstants must match 60736-byte native wire layout");
+static_assert(sizeof(LayerConstants) == 65376,
+    "Managed GpuLayerConstants must match 65376-byte native wire layout");
 
 // All shaders are assembled from literals, never user-controlled filter text.
 // Source images and output textures are GPU-resident throughout this path.
@@ -4132,13 +4134,13 @@ public:
                     const auto control=layers[i].flowControl;
                     const bool scheduled=blurMode && control.z>=1;
                     const bool hasPrefix=scheduled && control.z>=2;
-                    const int prefixCount=hasPrefix?static_cast<int>(control.z)-2:0;
                     const bool freeze=blurMode?control.w==1:timing.w==1;
                     if(blurMode && (!std::isfinite(control.x) || control.x<0 || control.x>1 ||
                         !std::isfinite(control.y) || control.y<0 || control.y>1 ||
                         !std::isfinite(control.z) || control.z<0 || control.z>34 || control.z!=std::floor(control.z) ||
                         (control.w!=0 && control.w!=1)))
                         throw std::runtime_error("Invalid optical flow shutter controls.");
+                    const int prefixCount=hasPrefix?static_cast<int>(control.z)-2:0;
                     const double n=timing.x,d=timing.y;
                     float phase=timing.z;
                     const float strength=blurMode?timing.z:0;
@@ -4183,9 +4185,20 @@ public:
                                     throw std::runtime_error("Unsupported optical shutter exposure prefix.");
                                 prefix=std::make_unique<LayerConstants>(layers[i]);
                                 for(int k=prefixCount;k<32;k++)prefix->ordered[k]=LayerConstants::OrderedEffect{};
+                                std::array<bool,32> assigned{};
+                                for(int slot:prefix->flowPrefixSlots)if(slot!=0) {
+                                    if(slot<1 || slot>prefixCount || assigned[slot-1])throw std::runtime_error("Invalid optical flow prefix override slot.");
+                                    assigned[slot-1]=true;
+                                }
                             }
-                            auto applyPrefix=[&](ID3D11ShaderResourceView* image) {
+                            auto applyPrefix=[&](ID3D11ShaderResourceView* image,int sample) {
                                 if(!prefix)return image;
+                                for(int k=0;k<8;k++)if(int slot=prefix->flowPrefixSlots[k]) {
+                                    auto& item=prefix->ordered[slot-1];
+                                    const auto& change=prefix->flowPrefixValues[sample*8+k];
+                                    if(change.value.x!=item.value.x)throw std::runtime_error("Optical flow prefix opcode changed.");
+                                    item.value=change.value;item.second=change.second;
+                                }
                                 D3D11_VIEWPORT viewport{};
                                 viewport.Width=static_cast<float>(flowWidth);viewport.Height=static_cast<float>(flowHeight);
                                 viewport.MaxDepth=1;
@@ -4215,7 +4228,9 @@ public:
                             for(int j=0;j<9;j++)if(!std::isfinite(offsets[j]) || std::abs(offsets[j])>16*d/n+1e-5 ||
                                 target+offsets[j]<-1e-6 || (j && (backwards?offsets[j]>offsets[j-1]+1e-6:offsets[j]<offsets[j-1]-1e-6)))
                                 throw std::runtime_error("Invalid optical flow sample clock.");
-                            const bool integrate=blurMode && std::abs(offsets[0])>1e-8;
+                            const bool integrate=blurMode && (scheduled?
+                                std::min(2*d/n*(alternate?control.x:strength),static_cast<double>(timing.w))>1e-8:
+                                std::abs(offsets[0])>1e-8);
                             const bool accumulate=integrate || !!prefix;
                             const int samples=integrate?9:1;
                             if(collectWitnesses && integrate)_flowWitnessFlags|=16;
@@ -4294,7 +4309,7 @@ public:
                                 }
                                 if(prefix) {
                                     submitted=true;
-                                    image=applyPrefix(image);
+                                    image=applyPrefix(image,(alternate?9:0)+(integrate?sample:8));
                                 }
                                 if(accumulate) {
                                     // If a sparse sample skipped an entire uncertified
@@ -4774,7 +4789,8 @@ __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
     // ABI 27 adds actual timestamp bracket mode 4 and causal shutter mode 5.
     // ABI 28 gives source reconstruction its own timing, controls and sample offsets.
     // ABI 29 requires rendered optical flow condition telemetry.
-    return 29;
+    // ABI 30 adds bounded per-sample upstream descriptor overrides.
+    return 30;
 }
 static int OpenComposite(const wchar_t* const* paths,int count,int width,int height,int profile,void** result,bool transparent=false,const int* rasters=nullptr,
     const int* sourceProfiles=nullptr,int nominalPeak=1000,int sdrWhite=203) noexcept {
