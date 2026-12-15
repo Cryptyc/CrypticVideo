@@ -1,0 +1,226 @@
+#include "GpuOpticalFlow.h"
+#include <d3dcompiler.h>
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+namespace {
+using Microsoft::WRL::ComPtr;
+void Check(HRESULT hr, const char* message) {
+    if (FAILED(hr)) throw std::runtime_error(message);
+}
+constexpr char kShader[] = R"HLSL(
+Texture2D<float4> first : register(t0);
+Texture2D<float4> second : register(t1);
+Texture2D<float4> forwardFlow : register(t2);
+Texture2D<float4> backwardFlow : register(t3);
+RWTexture2D<float4> result : register(u0);
+SamplerState linearClamp : register(s0);
+cbuffer Parameters : register(b0) {
+    uint width, height, gridWidth, gridHeight;
+    float phase, shutter;
+    uint cut, padding;
+};
+float Luma(float4 c) { return dot(c.rgb, float3(.2126,.7152,.0722)); }
+bool Inside(float2 p) { return all(p >= 0) && all(p <= float2(width-1,height-1)); }
+float Cost(int2 p, int2 d) {
+    float sum=0;
+    [unroll] for(int y=-2;y<=2;y+=2) {
+        [unroll] for(int x=-2;x<=2;x+=2) {
+            int2 a=clamp(p+int2(x,y),int2(0,0),int2(width-1,height-1));
+            int2 b=a+d;
+            if(!Inside(float2(b))) sum+=1;
+            else sum+=abs(Luma(first.Load(int3(a,0)))-Luma(second.Load(int3(b,0))));
+        }
+    }
+    return sum/9.0;
+}
+void Candidate(int2 p, int2 d, inout int2 best, inout float score) {
+    // Prefer the smallest motion when texture is ambiguous. Bound every
+    // candidate even during refinement, independently of image dimensions.
+    if(any(abs(d)>24)) return;
+    float s=Cost(p,d)+.00015*float(abs(d.x)+abs(d.y));
+    if(s<score) { score=s; best=d; }
+}
+[numthreads(8,8,1)]
+void EstimateCS(uint3 id:SV_DispatchThreadID) {
+    if(id.x>=gridWidth || id.y>=gridHeight) return;
+    int2 p=min(int2(id.xy*8+4),int2(width-1,height-1));
+    int2 best=0;
+    float score=Cost(p,best);
+    [loop] for(int y=-24;y<=24;y+=4)
+        [loop] for(int x=-24;x<=24;x+=4)
+            Candidate(p,int2(x,y),best,score);
+    [unroll] for(int step=2;step>=1;step/=2) {
+        int2 origin=best;
+        [unroll] for(int y=-1;y<=1;y++)
+            [unroll] for(int x=-1;x<=1;x++)
+                Candidate(p,origin+int2(x,y)*step,best,score);
+    }
+    float error=Cost(p,best);
+    // Texture-less matches carry no reliable displacement; reject them
+    // rather than moving a flat patch using an arbitrary tied candidate.
+    float lo=1, hi=0;
+    [unroll] for(int yy=-2;yy<=2;yy+=2)
+        [unroll] for(int xx=-2;xx<=2;xx+=2) {
+            float l=Luma(first.Load(int3(clamp(p+int2(xx,yy),int2(0,0),int2(width-1,height-1)),0)));
+            lo=min(lo,l); hi=max(hi,l);
+        }
+    float confidence=saturate((hi-lo)*8)*saturate(1-error*5);
+    result[id.xy]=float4(float2(best),error,confidence);
+}
+float2 ImageUV(float2 p) { return (p+.5)/float2(width,height); }
+float2 FlowUV(float2 p) {
+    return ((p-4)/8+.5)/float2(gridWidth,gridHeight);
+}
+float4 F(float2 p) { return forwardFlow.SampleLevel(linearClamp,FlowUV(p),0); }
+float4 B(float2 p) { return backwardFlow.SampleLevel(linearClamp,FlowUV(p),0); }
+float4 AColor(float2 p) { return first.SampleLevel(linearClamp,ImageUV(p),0); }
+float4 BColor(float2 p) { return second.SampleLevel(linearClamp,ImageUV(p),0); }
+float Reliability(float4 v,float4 inverse) {
+    return min(v.w,inverse.w)*saturate(1-length(v.xy+inverse.xy)/3);
+}
+float4 At(float2 p,float t) {
+    if(t<=0) return AColor(p);
+    if(t>=1) return BColor(p);
+    if(cut!=0) return t<.5 ? AColor(p) : BColor(p);
+    float2 a=p-t*F(p).xy;
+    a=p-t*F(a).xy;
+    float2 b=p-(1-t)*B(p).xy;
+    b=p-(1-t)*B(b).xy;
+    float4 f=F(a), g=B(b);
+    float wa=Inside(a)&&Inside(a+f.xy) ? Reliability(f,B(a+f.xy))*(1-t) : 0;
+    float wb=Inside(b)&&Inside(b+g.xy) ? Reliability(g,F(b+g.xy))*t : 0;
+    if(wa+wb<.05) return t<.5 ? AColor(p) : BColor(p);
+    return (AColor(a)*wa+BColor(b)*wb)/(wa+wb);
+}
+[numthreads(8,8,1)]
+void SynthesizeCS(uint3 id:SV_DispatchThreadID) {
+    if(id.x>=width || id.y>=height) return;
+    float2 p=float2(id.xy);
+    if(shutter<=0 || cut!=0) { result[id.xy]=At(p,phase); return; }
+    float4 color=0;
+    [unroll] for(int i=0;i<5;i++)
+        color+=At(p,saturate(phase+shutter*(i/4.0-.5)));
+    result[id.xy]=color/5;
+}
+)HLSL";
+ComPtr<ID3D11ComputeShader> Compile(ID3D11Device* device,const char* entry) {
+    ComPtr<ID3DBlob> bytes, errors;
+    HRESULT hr=D3DCompile(kShader,std::strlen(kShader),"GpuOpticalFlow.hlsl",nullptr,nullptr,
+        entry,"cs_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&bytes,&errors);
+    if(FAILED(hr)) throw std::runtime_error(errors ?
+        std::string(static_cast<const char*>(errors->GetBufferPointer()),errors->GetBufferSize()) :
+        "GPU optical flow shader compilation failed.");
+    ComPtr<ID3D11ComputeShader> shader;
+    Check(device->CreateComputeShader(bytes->GetBufferPointer(),bytes->GetBufferSize(),nullptr,&shader),
+        "GPU optical flow shader creation failed.");
+    return shader;
+}
+}
+GpuOpticalFlow::GpuOpticalFlow(ID3D11Device* device,UINT w,UINT h)
+    :device_(device),width_(w),height_(h),gridWidth_((w+Tile-1)/Tile),gridHeight_((h+Tile-1)/Tile) {
+    if(!device || w<8 || h<8 || w>MaxWidth || h>MaxHeight ||
+       device->GetFeatureLevel()<D3D_FEATURE_LEVEL_11_0)
+        throw std::invalid_argument("Unsupported GPU optical flow raster or device.");
+    estimate_=Compile(device,"EstimateCS");
+    synthesize_=Compile(device,"SynthesizeCS");
+    D3D11_BUFFER_DESC cb{};
+    cb.ByteWidth=sizeof(Constants); cb.Usage=D3D11_USAGE_DEFAULT; cb.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+    Check(device->CreateBuffer(&cb,nullptr,&constants_),"Optical flow constants allocation failed.");
+    D3D11_SAMPLER_DESC s{};
+    s.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    s.AddressU=s.AddressV=s.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;
+    s.ComparisonFunc=D3D11_COMPARISON_NEVER; s.MaxAnisotropy=1; s.MaxLOD=D3D11_FLOAT32_MAX;
+    Check(device->CreateSamplerState(&s,&sampler_),"Optical flow sampler allocation failed.");
+    forward_=Allocate(gridWidth_,gridHeight_);
+    backward_=Allocate(gridWidth_,gridHeight_);
+    output_=Allocate(width_,height_);
+}
+GpuOpticalFlow::Surface GpuOpticalFlow::Allocate(UINT w,UINT h) {
+    Surface s;
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width=w; d.Height=h; d.MipLevels=d.ArraySize=1;
+    d.Format=DXGI_FORMAT_R32G32B32A32_FLOAT; d.SampleDesc.Count=1;
+    d.Usage=D3D11_USAGE_DEFAULT;
+    d.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS;
+    Check(device_->CreateTexture2D(&d,nullptr,&s.texture),"Optical flow texture allocation failed.");
+    Check(device_->CreateShaderResourceView(s.texture.Get(),nullptr,&s.srv),"Optical flow SRV failed.");
+    Check(device_->CreateUnorderedAccessView(s.texture.Get(),nullptr,&s.uav),"Optical flow UAV failed.");
+    return s;
+}
+void GpuOpticalFlow::ValidateContext(ID3D11DeviceContext* c) const {
+    ComPtr<ID3D11Device> owner;
+    if(c) c->GetDevice(&owner);
+    if(!c || owner.Get()!=device_.Get() || c->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)
+        throw std::invalid_argument("Optical flow requires its own device's immediate context.");
+    Check(device_->GetDeviceRemovedReason(),"Optical flow device removed.");
+}
+void GpuOpticalFlow::ValidateInput(ID3D11ShaderResourceView* v) const {
+    if(!v) throw std::invalid_argument("Missing optical flow input.");
+    ComPtr<ID3D11Device> owner;
+    v->GetDevice(&owner);
+    D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+    v->GetDesc(&view);
+    ComPtr<ID3D11Resource> resource;
+    v->GetResource(&resource);
+    ComPtr<ID3D11Texture2D> texture;
+    if(owner.Get()!=device_.Get() || view.ViewDimension!=D3D11_SRV_DIMENSION_TEXTURE2D ||
+       view.Texture2D.MostDetailedMip!=0 || view.Texture2D.MipLevels!=1 ||
+       FAILED(resource.As(&texture)))
+        throw std::invalid_argument("Invalid optical flow source view.");
+    D3D11_TEXTURE2D_DESC d{};
+    texture->GetDesc(&d);
+    if(d.Width!=width_ || d.Height!=height_ || d.SampleDesc.Count!=1 || d.ArraySize!=1 ||
+       texture.Get()==output_.texture.Get() || texture.Get()==forward_.texture.Get() ||
+       texture.Get()==backward_.texture.Get() ||
+       (view.Format!=DXGI_FORMAT_B8G8R8A8_UNORM && view.Format!=DXGI_FORMAT_R8G8B8A8_UNORM &&
+        view.Format!=DXGI_FORMAT_R16G16B16A16_FLOAT && view.Format!=DXGI_FORMAT_R32G32B32A32_FLOAT))
+        throw std::invalid_argument("Optical flow source raster/format mismatch or alias.");
+}
+void GpuOpticalFlow::Dispatch(ID3D11DeviceContext* c,ID3D11ComputeShader* shader,Surface& dest,
+    ID3D11ShaderResourceView* const* inputs,const Constants& p,UINT w,UINT h) {
+    // Compute slots 0..3, UAV 0, sampler 0 and CB 0 are owned for this
+    // dispatch. Caller must unbind these resources from other pipeline stages.
+    c->UpdateSubresource(constants_.Get(),0,nullptr,&p,0,0);
+    ID3D11Buffer* cb=constants_.Get();
+    ID3D11SamplerState* sampler=sampler_.Get();
+    ID3D11UnorderedAccessView* uav=dest.uav.Get();
+    c->CSSetShader(shader,nullptr,0);
+    c->CSSetConstantBuffers(0,1,&cb);
+    c->CSSetSamplers(0,1,&sampler);
+    c->CSSetShaderResources(0,4,inputs);
+    c->CSSetUnorderedAccessViews(0,1,&uav,nullptr);
+    c->Dispatch((w+7)/8,(h+7)/8,1);
+    ID3D11ShaderResourceView* empty[4]{};
+    uav=nullptr; cb=nullptr; sampler=nullptr;
+    c->CSSetUnorderedAccessViews(0,1,&uav,nullptr);
+    c->CSSetShaderResources(0,4,empty);
+    c->CSSetConstantBuffers(0,1,&cb);
+    c->CSSetSamplers(0,1,&sampler);
+    c->CSSetShader(nullptr,nullptr,0);
+    Check(device_->GetDeviceRemovedReason(),"Optical flow dispatch device removed.");
+}
+void GpuOpticalFlow::Estimate(ID3D11DeviceContext* c,ID3D11ShaderResourceView* a,ID3D11ShaderResourceView* b) {
+    ready_=outputReady_=false;
+    first_.Reset(); second_.Reset();
+    ValidateContext(c); ValidateInput(a); ValidateInput(b);
+    Constants p{width_,height_,gridWidth_,gridHeight_,0,0,0,0};
+    ID3D11ShaderResourceView* inputs[4]{a,b,nullptr,nullptr};
+    Dispatch(c,estimate_.Get(),forward_,inputs,p,gridWidth_,gridHeight_);
+    inputs[0]=b; inputs[1]=a;
+    Dispatch(c,estimate_.Get(),backward_,inputs,p,gridWidth_,gridHeight_);
+    first_=a; second_=b; ready_=true;
+}
+void GpuOpticalFlow::Synthesize(ID3D11DeviceContext* c,float t,float shutter,bool cut) {
+    outputReady_=false;
+    ValidateContext(c);
+    if(!ready_ || !std::isfinite(t) || t<0 || t>1 ||
+       !std::isfinite(shutter) || shutter<0 || shutter>1)
+        throw std::invalid_argument("Invalid optical flow synthesis request.");
+    Constants p{width_,height_,gridWidth_,gridHeight_,t,shutter,cut?1u:0u,0};
+    ID3D11ShaderResourceView* inputs[4]{first_.Get(),second_.Get(),forward_.srv.Get(),backward_.srv.Get()};
+    Dispatch(c,synthesize_.Get(),output_,inputs,p,width_,height_);
+    outputReady_=true;
+}
