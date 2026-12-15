@@ -6,6 +6,9 @@ namespace CrypticVideo.Services;
 /// The native decoder independently verifies both requested PTS values.</summary>
 internal static class GpuOpticalFlowTiming
 {
+    internal const string OptInVariable = "CRYPTICVIDEO_EXPERIMENTAL_GPU_OPTICAL_FLOW";
+    internal static bool Enabled => Environment.GetEnvironmentVariable(OptInVariable)=="1";
+
     internal readonly record struct Pair(double First, double Second, float Phase);
 
     internal static bool TrySourceLastFrame(double duration, SequenceFrameRate rate, out long last)
