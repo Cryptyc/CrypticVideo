@@ -43,8 +43,8 @@ internal static class NativeGpuExportService
             !sequence.FrameRate.IsValid ||
             sequence.Clips.Any(c => c.NestedSequence is not null || c.PreviewVideoPath is not null ||
                 (!c.IsAudio && !c.IsAdjustmentLayer &&
-                    ((hdr && (c.IsStillImage || c.ColourInfo is not { BitDepth: 10, Override: SourceColourOverride.Auto })) ||
-                    c.ColourInfo is { } colour && (colour.BitDepth != (hdr ? 10 : 8) ||
+                    (hdr ? c.IsStillImage || !GpuCompositePlan.SupportsHdrSource(c.ColourInfo) :
+                    c.ColourInfo is { } colour && (colour.BitDepth != 8 ||
                         colour.Profile != working ||
                         (!c.IsStillImage && (colour.FullRange || colour.Rgb)))))))
             return false;
@@ -348,8 +348,10 @@ internal static class NativeGpuExportService
                 token.ThrowIfCancellationRequested();
                 var asset = await FfmpegMediaService.ProbeAsync(source, token).ConfigureAwait(false);
                 if (!asset.HasVideo || asset.ColourInfo is not { FullRange: false, Rgb: false } info ||
-                    info.BitDepth != (hdr ? 10 : 8) || info.Profile != settings.OutputColour ||
-                    (hdr ? asset.PixelFormat is not ("yuv420p10le" or "p010le") : asset.PixelFormat is not ("yuv420p" or "nv12")) ||
+                    (hdr ? !GpuCompositePlan.SupportsHdrSource(info) :
+                        info.BitDepth != 8 || info.Profile != settings.OutputColour) ||
+                    (info.BitDepth==10 ? asset.PixelFormat is not ("yuv420p10le" or "p010le") :
+                        asset.PixelFormat is not ("yuv420p" or "nv12")) ||
                     asset.RotationDegrees != 0 || asset.VariableFrameCadence == true ||
                     !double.IsFinite(asset.FramesPerSecond) ||
                     !double.IsFinite(asset.NominalFramesPerSecond) ||
