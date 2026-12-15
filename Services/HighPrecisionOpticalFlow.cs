@@ -75,6 +75,7 @@ internal static class HighPrecisionOpticalFlow
                         if(score<best){best=score;bestError=mean;bx=dx;by=dy;}
                     }
                     Candidate(0,0);
+                    for(int dy=-4;dy<=4;dy++)for(int dx=-4;dx<=4;dx++)Candidate(dx,dy);
                     for(int dy=-Radius;dy<=Radius;dy+=8)for(int dx=-Radius;dx<=Radius;dx+=8)Candidate(dx,dy);
                     for(int step=4;step>=1;step/=2)
                     {
