@@ -2206,13 +2206,19 @@ class Compositor {
         for(int i=0;i<Count();++i)if(times[i]>=0) {
             ordered|=layers[i].advancedColour.w>.5f;
             masked|=layers[i].operation.z>0;
+            if(layers[i].additional.w==3 && layers[i].ordered[31].flags.z>0 && !_sources[i]->flow) {
+                const auto& source=*_sources[i];
+                const UINT w=source.exportWidth?source.exportWidth:_width,h=source.exportHeight?source.exportHeight:_height;
+                bytes+=GpuOpticalFlow::RequiredBytes(w,h)+8ull*w*h;
+            }
         }
         if(ordered)
             for(const auto& target:_effectScratch)if(!target.texture)bytes+=pixels*8;
         if(masked)
             for(const auto& entry:_maskCache)if(!entry.raster.texture)bytes+=pixels*4;
-        if(HasTemporal(times,layers))
-            for(const auto& target:_historyScratch)if(!target.texture)bytes+=pixels*8;
+        bool history=false;
+        for(int i=0;i<Count();++i)if(times[i]>=0 && layers[i].additional.w!=3 && StageTemporal(layers[i]))history=true;
+        if(history)for(const auto& target:_historyScratch)if(!target.texture)bytes+=pixels*8;
         if(scopeRequested && !_scopeSnapshot.texture)bytes+=pixels*4;
         return bytes;
     }
@@ -3009,7 +3015,7 @@ class Compositor {
         const int width=source.adjustment?_width:source.exportWidth,
             height=source.adjustment?_height:source.exportHeight;
         const bool ordered=params.advancedColour.w>.5f;
-        auto* original=source.adjustment?base:source.view.Get();
+        auto* original=source.adjustment?base:(source.flowActive?source.flow->Output():source.view.Get());
         if(!original)throw std::runtime_error("Missing native delivery source.");
         if(!ordered && !count)return original;
         const bool normalize=_hdrProfile && !source.adjustment && source.hdrProfile!=_hdrProfile;
@@ -4088,18 +4094,20 @@ public:
                     const auto timing=layers[i].ordered[31].flags;
                     const double n=timing.x,d=timing.y;
                     const float phase=timing.z;
-                    if(_hdrProfile || source.exportWidth || source.still || source.adjustment ||
+                    const int flowWidth=source.exportWidth?source.exportWidth:_width;
+                    const int flowHeight=source.exportHeight?source.exportHeight:_height;
+                    if((_hdrProfile && !_deliveryMode) || source.still || source.adjustment ||
                         layers[i].advancedColour.w>.5f || !std::isfinite(n) || !std::isfinite(d) ||
                         n<1 || n>60000 || d<1 || d>1001 || n!=std::floor(n) || d!=std::floor(d) ||
                         n/d<1 || n/d>120 || !std::isfinite(phase) || phase<0 || phase>1 ||
-                        _width<8 || _height<8 || _width>GpuOpticalFlow::MaxWidth || _height>GpuOpticalFlow::MaxHeight)
+                        flowWidth<8 || flowHeight<8 || flowWidth>static_cast<int>(GpuOpticalFlow::MaxWidth) || flowHeight>static_cast<int>(GpuOpticalFlow::MaxHeight))
                         throw std::runtime_error("Invalid or unsupported native optical flow descriptor.");
                     if(phase>0) {
                         const double first=times[i], second=first+d/n;
                         if(!source.flow) {
-                            const auto bytes=GpuOpticalFlow::RequiredBytes(_width,_height)+8ull*_width*_height;
+                            const auto bytes=GpuOpticalFlow::RequiredBytes(flowWidth,flowHeight)+8ull*flowWidth*flowHeight;
                             CheckNewScratchBytes(bytes);
-                            source.flow=std::make_unique<GpuOpticalFlow>(_device.Get(),_width,_height);
+                            source.flow=std::make_unique<GpuOpticalFlow>(_device.Get(),flowWidth,flowHeight,source.hdrProfile);
                             D3D11_TEXTURE2D_DESC desc{}; source.texture->GetDesc(&desc);
                             desc.MiscFlags=0; desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
                             for(int k=0;k<2;k++) {
@@ -4107,7 +4115,7 @@ public:
                                 Check(_device->CreateShaderResourceView(source.flowFrames[k].Get(),nullptr,&source.flowViews[k]),"Optical flow input copy view failed.");
                             }
                         }
-                        if(!_identityFresh[i] || source.flowFirst!=first || source.flowSecond!=second) {
+                        if(_scrubAdmissionDisabled || !_identityFresh[i] || source.flowFirst!=first || source.flowSecond!=second) {
                             source.flowFirst=source.flowSecond=-1;
                             for(int k=0;k<2;k++) {
                                 const double request=k?second:first;
@@ -4117,7 +4125,7 @@ public:
                                 if(source.mutex->AcquireSync(1,40)!=S_OK)
                                     throw std::runtime_error("Cannot acquire optical flow source texture.");
                                 source.acquired=true;
-                                if(bits!=8)throw std::runtime_error("Optical flow requires 8-bit SDR source.");
+                                if(bits!=(source.hdrProfile?10:8))throw std::runtime_error("Optical flow source bit depth changed.");
                                 submitted=true; fenceAttempted=false; fenceComplete=false;
                                 _context->CopyResource(source.flowFrames[k].Get(),source.texture.Get());
                                 fenceAttempted=true; WaitFence(); fenceComplete=true;
@@ -4133,7 +4141,7 @@ public:
                         source.flow->Synthesize(_context.Get(),phase);
                         fenceAttempted=true; WaitFence(); fenceComplete=true;
                         submitted=false; fenceAttempted=false; fenceComplete=false;
-                        source.flowFirst=first; source.flowSecond=second;
+                        source.flowFirst=_identityFresh[i]?first:-1; source.flowSecond=_identityFresh[i]?second:-1;
                         source.flowActive=true; source.repeatableFrame=false;
                         source.scrubPts=std::numeric_limits<int64_t>::min();
                         continue;
