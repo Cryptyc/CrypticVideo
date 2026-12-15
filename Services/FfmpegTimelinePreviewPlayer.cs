@@ -62,6 +62,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     /// or launching a second FFmpeg video compositor.</summary>
     public event Func<int, double, Task<bool>>? GpuFrameDue;
     internal event Func<int,double,long,Task<bool>>? GpuFrameDeadlineDue;
+    internal event Func<int,double,Task>? RollingSoftwareFrameSkipped;
     public event Action<int, double>? SegmentFinished;
     public event Action<int, string>? PlaybackFailed;
     // Peak readings are taken from the actual post-master, post-limiter PCM
