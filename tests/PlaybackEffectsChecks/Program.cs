@@ -1563,6 +1563,33 @@ Check("actual VFR optical flow and shutter plan preserve requested timestamps an
         Expect(evaluated.Layers[0].Additional.W==5,"shutter descriptor missing");
         Near(evaluated.Times[0],clip.SourceIn+4d/30,"shutter source clock");
         Near(evaluated.Layers[0].FlowTiming.Z,.75,"shutter amount");
+        var combined=clip with {Effects=new ClipEffects(EffectStack:new[]{effect,StackEffectRules.Create(StackEffectKind.Exposure)})};
+        var combinedFrame=GpuCompositePlan.Build(Seq(combined),new[]{asset}).EvaluateExport(4,rate);
+        Expect(combinedFrame.Layers[0].Additional.W==5,"retimed shutter missing");
+        Near(combinedFrame.Layers[0].FlowSamples0.X,-.75/30,"retimed exposure offsets");
+        var animated=effect with {AmountKeys=new[]{new StackAmountKeyframe(0,.25),new StackAmountKeyframe(1,.75)}};
+        combined=combined with {Effects=new ClipEffects(EffectStack:new[]{animated})};
+        var animatedFrame=GpuCompositePlan.Build(Seq(combined),new[]{asset}).EvaluateExport(15,rate);
+        Near(animatedFrame.Layers[0].FlowControl.Y,.5,"animated shutter endpoint blend");
+        Near(animatedFrame.Layers[0].FlowTiming.Z,.25,"low shutter endpoint");
+        Near(animatedFrame.Layers[0].FlowControl.X,.75,"high shutter endpoint");
+        var cfr=new MediaAsset{FilePath=file,Width=1920,Height=1080,HasVideo=true,DurationSeconds=2,
+            FramesPerSecond=30,NominalFramesPerSecond=30,VariableFrameCadence=false,ColourInfo=colour};
+        var zero=shutter with {SourceIn=0,Effects=new ClipEffects(EffectStack:new[]{effect with {Amount=0}})};
+        Expect(GpuCompositePlan.Build(Seq(zero),new[]{cfr}).EvaluateExport(3,rate).Layers[0].Additional.W==0,
+            "zero shutter changed ordinary preview mode");
+        var padded=TimelinePreviewGraph.ForVideo(TimelinePreviewGraph.Slice(Seq(shutter with {SourceIn=0}),.5,.2));
+        var nativeCache=NativeGpuPrerender.Candidate(padded);
+        Expect(padded.VideoPrerollFrames==2 && nativeCache is not null && nativeCache.VideoPrerollFrames==0,
+            "native shutter cache pre-roll rejected");
+        var pq=new MediaColourInfo(Detected:SourceColourOverride.Rec2020Pq,BitDepth:10);
+        var hdrAsset=new MediaAsset{FilePath=file,Width=1920,Height=1080,HasVideo=true,DurationSeconds=2,
+            FramesPerSecond=30,NominalFramesPerSecond=30,VariableFrameCadence=false,ColourInfo=pq};
+        var hdrSequence=Seq(clip with {ColourInfo=pq,SourceIn=0}) with
+            {ColourSettings=new ColourManagementSettings(WorkingSpace:VideoColourSpace.Rec2020Pq)};
+        var hdrPlan=GpuCompositePlan.BuildHdrMonitor(hdrSequence,new[]{hdrAsset},960,540);
+        Expect(hdrPlan.NativeHdrProfile==VideoColourSpace.Rec2020Pq &&
+            hdrPlan.EvaluateExport(1,rate).Layers[0].Additional.W==4,"HDR monitor lost optical flow descriptor");
         var software=StackEffectFilterBuilder.Video(new[]{effect},motionFlowRate:rate);
         Expect(software.Contains("minterpolate=fps=120/1") && software.Contains("maskedmerge=planes=7") && software.Contains("c3_expr=A"),"SDR motion fallback");
         Expect(StackEffectFilterBuilder.Video(new[]{effect},bitDepth:10,motionFlowRate:rate).Contains("maskedmerge=planes=7") &&
