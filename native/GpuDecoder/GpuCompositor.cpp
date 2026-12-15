@@ -3204,7 +3204,7 @@ class Compositor {
         ID3D11ShaderResourceView* resources[]={
             below.view.Get(),layerView,coverage,
             count && !coverage && !delivery?_maskGeometryView.Get():nullptr,
-            params.advancedColour.w>.5f && !source.adjustment && !delivery?source.view.Get():nullptr};
+            params.advancedColour.w>.5f && !source.adjustment && !delivery?(source.flowActive?source.FlowView():source.view.Get()):nullptr};
         _context->PSSetShaderResources(0,5,resources);
         _context->Draw(3,0);
         ID3D11ShaderResourceView* nulls[]={nullptr,nullptr,nullptr,nullptr,nullptr};
@@ -4111,7 +4111,7 @@ public:
                     const int flowWidth=source.exportWidth?source.exportWidth:_width;
                     const int flowHeight=source.exportHeight?source.exportHeight:_height;
                     if((_hdrProfile && !_deliveryMode) || source.still || source.adjustment ||
-                        layers[i].advancedColour.w>.5f || !std::isfinite(n) || !std::isfinite(d) ||
+                        !std::isfinite(n) || !std::isfinite(d) ||
                         n<1 || n>60000 || d<1 || d>1001 || n!=std::floor(n) || d!=std::floor(d) ||
                         n/d<1 || n/d>120 || !std::isfinite(phase) || phase<0 || phase>1 ||
                         flowWidth<8 || flowHeight<8 || flowWidth>static_cast<int>(GpuOpticalFlow::MaxWidth) || flowHeight>static_cast<int>(GpuOpticalFlow::MaxHeight))
@@ -4133,7 +4133,7 @@ public:
                             double cachedFirst=(!_scrubAdmissionDisabled && _identityFresh[i])?source.flowFirst:-1;
                             double cachedSecond=cachedFirst>=0?source.flowSecond:-1;
                             source.flowFirst=source.flowSecond=-1;
-                            double previousSample=-1,previousUpper=-1;
+                            double previousSample=-1,previousUpper=-1,previousLower=-1;
                             const double target=times[i];
                             // Trailing shutter covers up to two sequence frame periods,
                             // bounded by the original clip start and nine samples.
@@ -4201,11 +4201,17 @@ public:
                                 if(integrate) {
                                     // If a sparse sample skipped an entire uncertified
                                     // source interval, discard old exposure conservatively.
-                                    const bool gap=sample>0 && cachedFirst>previousUpper+1e-7;
+                                    // A previous midpoint may have been crossed after its last sample,
+                                    // before the decoder replaced the cut classifier. Reset conservatively
+                                    // rather than mixing an uncertified earlier shot into this sample.
+                                    const bool missedBoundary=sample>0 && previousUpper>previousLower &&
+                                        cachedFirst>=previousUpper-1e-7 && previousSample<(previousLower+previousUpper)*.5;
+                                    const bool gap=sample>0 && (cachedFirst>previousUpper+1e-7 || missedBoundary);
                                     submitted=true;
                                     source.flow->AccumulateExposure(_context.Get(),image,crossedCut,gap);
                                 }
                                 previousSample=at;
+                                previousLower=cachedFirst;
                                 previousUpper=source.flowSingle?cachedFirst:cachedSecond;
                                 if(submitted) {
                                     fenceAttempted=true;WaitFence();fenceComplete=true;
