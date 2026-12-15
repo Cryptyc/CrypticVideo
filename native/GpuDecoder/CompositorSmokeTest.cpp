@@ -456,7 +456,7 @@ int wmain(int argc, wchar_t** argv) {
     GetEnvironmentVariableW(L"CV_GPU_CACHE_TEST_MODE",mode,32);
     const bool required=_wcsicmp(mode,L"optional")!=0;
     std::puts(required?"GPU cache qualification: REQUIRED":"GPU cache qualification: OPTIONAL (parity only if denied)");
-    if(cv_composite_abi()!=28) {
+    if(cv_composite_abi()!=29) {
         std::fputs("Phase 7 fidelity capture compositor ABI mismatch.\n",stderr);
         return 3;
     }
