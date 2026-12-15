@@ -1202,8 +1202,8 @@ internal sealed class GpuCompositePlan
                         param.FlowPrefixSlots[animatedPrefix]=descriptorIndex+1;
                         for(int sample=0;sample<18;sample++)
                         {
-                            double strength=sample<9?param.FlowTiming.Z:param.FlowControl.X;
-                            double span=Math.Min(local,2*strength/Graph.Snapshot.FrameRate.Value);
+                            double endpointStrength=sample<9?param.FlowTiming.Z:param.FlowControl.X;
+                            double span=Math.Min(local,2*endpointStrength/Graph.Snapshot.FrameRate.Value);
                             double at=local-span*(8-sample%9)/8;
                             var item=param.OrderedStack[descriptorIndex];
                             float sampledAmount=(float)StackEffectAutomation.Evaluate(effect,at);
