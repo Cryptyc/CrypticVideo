@@ -34,9 +34,12 @@ public:
     // in linear HDR light. Begin before the first sample; finish publishes Output.
     static constexpr unsigned long long ExposureBytes(UINT w,UINT h) noexcept {return 32ull*w*h;}
     bool HasExposureStorage() const noexcept {return !!accum_[0].texture && !!accum_[1].texture;}
-    void BeginExposure(ID3D11DeviceContext*);
+    void BeginExposure(ID3D11DeviceContext*,UINT exposureProfile=UINT(-1));
     void AccumulateExposure(ID3D11DeviceContext*,ID3D11ShaderResourceView*,bool crossedCut,bool forceReset);
-    void FinishExposure(ID3D11DeviceContext*);
+    void FinishExposure(ID3D11DeviceContext*,ID3D11ShaderResourceView* alpha=nullptr);
+    bool HasBaseStorage() const noexcept {return !!base_.texture;}
+    void SaveBase(ID3D11DeviceContext*,ID3D11ShaderResourceView*);
+    ID3D11ShaderResourceView* BaseView() const noexcept {return base_.srv.Get();}
     void ResetExposureOnCut(ID3D11DeviceContext*);
     void QueueCutReadback(ID3D11DeviceContext*);
     bool ReadCutAfterFence(ID3D11DeviceContext*);
@@ -81,8 +84,8 @@ private:
     Ptr<ID3D11SamplerState> sampler_;
     Ptr<ID3D11ShaderResourceView> first_, second_;
     Surface forward_, backward_, cut_, output_;
-    Surface half_[2], quarter_[2], accum_[2], dense_[2], saved_, mixed_;
-    unsigned exposureSamples_=0, exposureIndex_=0;
+    Surface half_[2], quarter_[2], accum_[2], dense_[2], saved_, mixed_, base_;
+    unsigned exposureSamples_=0, exposureIndex_=0, exposureProfile_=0;
     bool exposureOpen_=false;
     bool ready_=false, outputReady_=false;
 };
