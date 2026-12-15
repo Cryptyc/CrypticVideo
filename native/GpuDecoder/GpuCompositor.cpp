@@ -95,9 +95,10 @@ struct alignas(16) LayerConstants {
     Float4 effects[4];
     Float4 maskBank[3640];
     struct OrderedEffect { Float4 value,first,second,flags; } ordered[32];
+    Float4 flowTiming,flowControl,flowSamples0,flowSamples1,flowAltSamples0,flowAltSamples1;
 };
-static_assert(sizeof(LayerConstants) == 60640,
-    "Managed GpuLayerConstants must match 60640-byte native wire layout");
+static_assert(sizeof(LayerConstants) == 60736,
+    "Managed GpuLayerConstants must match 60736-byte native wire layout");
 
 // All shaders are assembled from literals, never user-controlled filter text.
 // Source images and output textures are GPU-resident throughout this path.
@@ -4102,7 +4103,7 @@ public:
                 const bool blurMode=layers[i].additional.w==5;
                 if(flowMode) {
                     auto& source=*_sources[i];
-                    const auto timing=layers[i].ordered[31].flags;
+                    const auto timing=layers[i].flowTiming;
                     const double n=timing.x,d=timing.y;
                     float phase=timing.z;
                     const float strength=blurMode?timing.z:0;
@@ -4660,7 +4661,8 @@ __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
     // ABI 25 adds complete grade endpoint groups.
     // ABI 26 adds exact CFR optical flow mode and reserved descriptor flags.
     // ABI 27 adds actual timestamp bracket mode 4 and causal shutter mode 5.
-    return 27;
+    // ABI 28 gives source reconstruction its own timing, controls and sample offsets.
+    return 28;
 }
 static int OpenComposite(const wchar_t* const* paths,int count,int width,int height,int profile,void** result,bool transparent=false,const int* rasters=nullptr,
     const int* sourceProfiles=nullptr,int nominalPeak=1000,int sdrWhite=203) noexcept {
