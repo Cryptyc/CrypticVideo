@@ -33,6 +33,10 @@ internal sealed class TimelineMediaCache : IDisposable
     private bool _rendering;
     private readonly Dictionary<ChunkKey, CacheEntry> _cache = new();
     private readonly Dictionary<object, Dictionary<ChunkKey, double>> _consumers = new();
+    private readonly Dictionary<ChunkKey, Dictionary<object, double>> _dependents = new();
+    private KeyValuePair<ChunkKey, double>[]? _ranked;
+    private readonly HashSet<ChunkKey> _changedKeys = new();
+    private bool _notificationPosted;
     private Dictionary<ChunkKey, double>? _recording;
     private object? _recordingConsumer;
     private HashSet<ChunkKey> _admitted = new();
@@ -99,8 +103,61 @@ internal sealed class TimelineMediaCache : IDisposable
         }
     }
 
-    /// <summary>Raised on Avalonia's UI thread after a chunk finishes.</summary>
+    /// <summary>Full cache reset only. Normal completion uses ConsumersUpdated.</summary>
     public event Action? Updated;
+    /// <summary>Batched current consumer identities whose visible media changed.</summary>
+    public event Action<IReadOnlyCollection<object>>? ConsumersUpdated;
+
+    private void Notify(ChunkKey key)
+    {
+        if (_disposed) return;
+        _changedKeys.Add(key);
+        if (_notificationPosted) return;
+        _notificationPosted = true;
+        _dispatch(FlushNotifications);
+    }
+
+    private void FlushNotifications()
+    {
+        _notificationPosted = false;
+        if (_disposed) return;
+        var affected = new HashSet<object>();
+        foreach (var key in _changedKeys)
+            if (_dependents.TryGetValue(key, out var consumers))
+                affected.UnionWith(consumers.Keys);
+        _changedKeys.Clear();
+        if (affected.Count != 0) ConsumersUpdated?.Invoke(affected.ToArray());
+    }
+
+    private void ReplaceDemand(object consumer, Dictionary<ChunkKey, double>? next)
+    {
+        _consumers.TryGetValue(consumer, out var previous);
+        if (previous is null && (next is null || next.Count == 0)) return;
+        if (previous is not null && next is not null && previous.Count == next.Count &&
+            previous.All(pair => next.TryGetValue(pair.Key, out var priority) && priority.Equals(pair.Value)))
+            return;
+
+        if (previous is not null)
+            foreach (var key in previous.Keys)
+            {
+                var owners = _dependents[key];
+                owners.Remove(consumer);
+                if (owners.Count == 0) _dependents.Remove(key);
+            }
+        if (next is { Count: > 0 })
+        {
+            _consumers[consumer] = next;
+            foreach (var (key, priority) in next)
+            {
+                if (!_dependents.TryGetValue(key, out var owners))
+                    _dependents.Add(key, owners = new());
+                owners[consumer] = priority;
+            }
+        }
+        else _consumers.Remove(consumer);
+        _ranked = null;
+        ScheduleReconcile();
+    }
 
     // Rendering records demand, not decoder admission. All consumers publish
     // before the background dispatcher reconciliation chooses globally ranked work.
@@ -116,11 +173,11 @@ internal sealed class TimelineMediaCache : IDisposable
     public void EndConsumer(object consumer)
     {
         if (_disposed || !Equals(_recordingConsumer, consumer)) return;
-        _consumers[consumer] = _recording!;
+        var next = _recording!;
         _recordingConsumer = null;
         _recording = null;
         _rendering = false;
-        ScheduleReconcile();
+        ReplaceDemand(consumer, next);
     }
 
     public void BeginLane(int lane) => BeginConsumer(lane);
@@ -128,7 +185,7 @@ internal sealed class TimelineMediaCache : IDisposable
 
     public void ReleaseConsumer(object consumer)
     {
-        if (_consumers.Remove(consumer)) ScheduleReconcile();
+        ReplaceDemand(consumer, null);
     }
 
     public void SetVisibleLanes(IEnumerable<int> lanes)
@@ -152,16 +209,13 @@ internal sealed class TimelineMediaCache : IDisposable
     private void Reconcile()
     {
         if (_rendering) { ScheduleReconcile(); return; }
-        var demand = new Dictionary<ChunkKey, double>();
-        foreach (var requests in _consumers.Values)
-            foreach (var (key, priority) in requests)
-                demand[key] = Math.Min(demand.GetValueOrDefault(key, double.MaxValue), priority);
-
         var selected = new HashSet<ChunkKey>();
         var bitmaps = 0;
         var audio = 0;
         // Stable tie order avoids oscillation when lanes share equal priorities.
-        var ordered = demand.OrderBy(pair => pair.Value)
+        var ordered = _ranked ??= _dependents.Select(pair =>
+                new KeyValuePair<ChunkKey, double>(pair.Key, pair.Value.Values.Min()))
+            .OrderBy(pair => pair.Value)
             .ThenBy(pair => pair.Key.MediaId, StringComparer.Ordinal)
             .ThenBy(pair => pair.Key.Path, StringComparer.Ordinal)
             .ThenBy(pair => pair.Key.SourceGeneration, StringComparer.Ordinal)
@@ -178,10 +232,12 @@ internal sealed class TimelineMediaCache : IDisposable
             if (weight == 0) audio++;
         }
 
-        var redraw = _admitted.Any(key => !selected.Contains(key) &&
-            _cache.TryGetValue(key, out var entry) && entry.Finished) ||
-            selected.Any(key => !_admitted.Contains(key) &&
-            _cache.TryGetValue(key, out var entry) && entry.Finished);
+        foreach (var key in _admitted)
+            if (!selected.Contains(key) && _cache.TryGetValue(key, out var entry) && entry.Finished)
+                Notify(key);
+        foreach (var key in selected)
+            if (!_admitted.Contains(key) && _cache.TryGetValue(key, out var entry) && entry.Finished)
+                Notify(key);
         _admitted = selected;
         foreach (var pair in _cache.Where(pair => !pair.Value.Finished && !selected.Contains(pair.Key)).ToArray())
         {
@@ -214,7 +270,6 @@ internal sealed class TimelineMediaCache : IDisposable
                 RequestOrder = ++_requestOrder, Priority = priority });
         }
         TrimCompleted();
-        if (redraw) Updated?.Invoke();
         Pump();
     }
 
@@ -402,7 +457,7 @@ internal sealed class TimelineMediaCache : IDisposable
         }
         entry.Finished = true;
         TrimCompleted();
-        Updated?.Invoke();
+        if (_admitted.Contains(key)) Notify(key);
     }
 
     private void CompleteAudio(ChunkKey key, int generation, CacheEntry request, float[] peaks, WaveformPeakPyramid pyramid)
@@ -412,7 +467,7 @@ internal sealed class TimelineMediaCache : IDisposable
         entry.Pyramid = pyramid;
         entry.Finished = true;
         TrimCompleted();
-        Updated?.Invoke();
+        if (_admitted.Contains(key)) Notify(key);
     }
 
     private void Fail(ChunkKey key, int generation, CacheEntry request)
@@ -420,7 +475,7 @@ internal sealed class TimelineMediaCache : IDisposable
         if (!Current(key, generation, request, out var entry)) return;
         entry.Finished = true;
         TrimCompleted();
-        Updated?.Invoke();
+        if (_admitted.Contains(key)) Notify(key);
     }
 
     private void TrimCompleted()
@@ -452,6 +507,9 @@ internal sealed class TimelineMediaCache : IDisposable
         foreach (var entry in _cache.Values) entry.Dispose();
         _cache.Clear();
         _consumers.Clear();
+        _dependents.Clear();
+        _ranked = null;
+        _changedKeys.Clear();
         _admitted.Clear();
         _recording = null;
         _recordingConsumer = null;
@@ -470,6 +528,9 @@ internal sealed class TimelineMediaCache : IDisposable
         foreach (var entry in _cache.Values) entry.Dispose();
         _cache.Clear();
         _consumers.Clear();
+        _dependents.Clear();
+        _ranked = null;
+        _changedKeys.Clear();
         _admitted.Clear();
         _recording = null;
         _recordingConsumer = null;

@@ -28,6 +28,7 @@ public partial class MainWindow
     private TextBlock? _captionActiveWord;
     private DispatcherTimer? _captionWordTimer;
     private Action? _captionWaveformRefresh;
+    private Action<IReadOnlyCollection<object>>? _captionMediaConsumersUpdated;
     private bool _captionAdvancedSync;
     private CaptionAdvancedService.Finding[] _captionFindings =
         Array.Empty<CaptionAdvancedService.Finding>();
@@ -254,6 +255,12 @@ public partial class MainWindow
         _captionWordTimer.Start();
         _captionWaveformRefresh = () => _captionTiming?.InvalidateVisual();
         _timelineMediaCache.Updated += _captionWaveformRefresh;
+        _captionMediaConsumersUpdated = consumers =>
+        {
+            if (_captionTiming is { } timingView && timingView.IsEffectivelyVisible &&
+                consumers.Contains(timingView)) timingView.InvalidateVisual();
+        };
+        _timelineMediaCache.ConsumersUpdated += _captionMediaConsumersUpdated;
         return tabs;
     }
 
@@ -264,6 +271,9 @@ public partial class MainWindow
         if (_captionWaveformRefresh is not null)
             _timelineMediaCache.Updated -= _captionWaveformRefresh;
         _captionWaveformRefresh = null;
+        if (_captionMediaConsumersUpdated is not null)
+            _timelineMediaCache.ConsumersUpdated -= _captionMediaConsumersUpdated;
+        _captionMediaConsumersUpdated = null;
         _captionTiming?.ReleaseMediaDemand();
         _captionTiming = null;
         _captionWordList = null;

@@ -174,6 +174,10 @@ public partial class MainWindow : Window
         {
             if (!_closing) Timeline.InvalidateVisual();
         };
+        _timelineMediaCache.ConsumersUpdated += consumers =>
+        {
+            if (!_closing) Timeline.InvalidateMediaConsumers(consumers);
+        };
         TimelineScroll.ScrollChanged += (_, _) => UpdateTimelineViewport();
         TimelineScroll.SizeChanged += (_, _) => UpdateTimelineViewport();
         Timeline.SelectionChanged += OnTimelineSelectionChanged;

@@ -37,6 +37,13 @@ public partial class TimelineView
         if (layoutChanged) InvalidateMeasure();
     }
 
+    internal void InvalidateMediaConsumers(IReadOnlyCollection<object> consumers)
+    {
+        foreach (var lane in consumers.OfType<int>())
+            if (lane >= 0 && lane < _trackLayers.Count && _trackLayers[lane].IsEffectivelyVisible)
+                _trackLayers[lane].InvalidateVisual();
+    }
+
     private void InvalidateEditedLanes(IEnumerable<TimelineClip> clips, IEnumerable<int> previous)
     {
         var dirty = previous.ToHashSet();
