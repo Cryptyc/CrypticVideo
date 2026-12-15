@@ -153,6 +153,7 @@ internal sealed class D3D11InteropPreview : Control
             // the ordinary FFmpeg viewer already supplies software fallback.
             // Select a physical DXGI adapter, matching the supported pattern
             // used by Avalonia 11's own D3D11 GPU composition sample.
+            GpuWorkloadAdmission.Shared.RequireNativeGpu();
             using var factory = new Factory1();
             using var adapter = factory.GetAdapter1(0);
             var device = new D3DDevice(adapter,
@@ -204,6 +205,11 @@ internal sealed class D3D11InteropPreview : Control
     private void QueueFrame()
     {
         if (!_ready || _frameQueued || _compositor is null) return;
+        if (!GpuWorkloadAdmission.Shared.NativeGpuAllowed)
+        {
+            Fail("Native GPU work quarantined until editor restart.");
+            return;
+        }
         _frameQueued = true;
         _compositor.RequestCompositionUpdate(RenderFrame);
     }
