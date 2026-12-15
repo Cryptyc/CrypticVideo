@@ -40,7 +40,7 @@ if(BUILD_GPU_SMOKE)
     add_executable(OpticalFlowSmoke OpticalFlowSmoke.cpp GpuOpticalFlow.cpp)
     target_compile_features(OpticalFlowSmoke PRIVATE cxx_std_20)
     target_compile_definitions(OpticalFlowSmoke PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
-    target_link_libraries(OpticalFlowSmoke PRIVATE d3d11 d3dcompiler)
+    target_link_libraries(OpticalFlowSmoke PRIVATE d3d11 d3dcompiler dxgi)
     set_target_properties(OpticalFlowSmoke PROPERTIES OUTPUT_NAME "CrypticVideo.OpticalFlowSmoke")
 
     add_executable(GpuCompositeSmoke CompositorSmokeTest.cpp)
