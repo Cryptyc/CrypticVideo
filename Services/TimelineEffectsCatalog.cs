@@ -310,6 +310,9 @@ internal static class TimelineEffectsCatalog
             new("video.temporal-shutter-blur", "Temporal Shutter Blur", "BLUR & FOCUS",
                 "Average three adjacent frames for a simulated long shutter (not optical flow).", TimelineEffectKind.VideoAdjustment,
                 (int)StackEffectKind.TemporalShutterBlur),
+            new("video.optical-flow-motion-blur", "Optical Flow Motion Blur", "BLUR & FOCUS",
+                "Motion-compensated trailing shutter on supported native video; temporal approximation on software fallback.", TimelineEffectKind.VideoAdjustment,
+                (int)StackEffectKind.OpticalFlowMotionBlur),
 
             new("transition.dissolve.in", "Dissolve In", "VIDEO TRANSITIONS",
                 "0.75-second fade into a clip", TimelineEffectKind.VideoFadeIn),
