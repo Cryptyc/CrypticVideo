@@ -159,8 +159,11 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
             _ = audioClock.Seconds;
             if (audioClock.DeviceUnavailable)
                 throw new InvalidOperationException("Audio preview: output device clock stopped.");
-            if ((handoff?.UnderrunFrames ?? renderAudio.UnderrunFrames) > 0)
+            var underruns = handoff?.UnderrunFrames ?? renderAudio.UnderrunFrames;
+            if (underruns > 0)
                 throw new InvalidOperationException("Audio preview: PCM underrun; playback stopped to preserve sync.");
+            if (generation == Generation)
+                DeviceClockObserved?.Invoke(generation, audioClock.RawSeconds, underruns);
         }
 
         try
@@ -969,6 +972,10 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         public void MarkStarted() => _watch.Restart();
 
         public bool DeviceUnavailable => _deviceUnavailable;
+        // Unlike Seconds, this is the un-clamped (apart from zero) actual
+        // device sample position and can expose a backward/reset discontinuity.
+        public double RawSeconds => Math.Max(0, (_wraps + _previous - _initial) /
+            (double)_bytesPerSecond);
 
         public double Seconds
         {
