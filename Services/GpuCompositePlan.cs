@@ -408,7 +408,7 @@ internal sealed class GpuCompositePlan
                 // A bounded per-sample bank carries animated upstream values;
                 // the static descriptor topology, LUT identity and endpoint
                 // ranges stay shared across the exposure.
-                if(stack.Take(index).Any(e=>e.Kind==StackEffectKind.DropShadow || StackEffectRules.IsTemporal(e.Kind)) ||
+                if(stack.Take(index).Any(e=>StackEffectRules.IsTemporal(e.Kind)) ||
                     stack.Take(index).Count(e=>StackEffectRules.HasKeys(e) || e.Kind==StackEffectKind.AnimatedFilmGrain)>8)
                     throw new NotSupportedException("Optical shutter prefix exceeds animated/temporal/alpha support.");
                 stack=stack.Where(e=>e.Kind!=StackEffectKind.OpticalFlowMotionBlur).ToArray();
@@ -530,9 +530,11 @@ internal sealed class GpuCompositePlan
             if (stack.Length + secondaryCount + stackedSecondaries > StackEffectRules.MaxPerClip)
                 throw new NotSupportedException("Expanded native colour-look descriptors exceed the ordered stack budget.");
             bool shutterPrefix=shutter && (upstreamCount>0 || !grade.IsNeutral || fx.EffectPreset!=ClipEffectPreset.None);
-            if(shutterPrefix && (activeMasks.Length>0 || nativeHdr && clip.ColourInfo?.Profile!=working))
-                throw new NotSupportedException("Masked or mixed-transfer shutter prefixes require software rendering.");
-            bool orderedEffects = shutterPrefix || secondaryCount != 0 || stackedSecondaries != 0 || stack.Length > 4 || animatedEndpoints || stack.Any(e => NewRasterEffect(e.Kind)) ||
+            bool shutterEffectMask=shutter && activeMasks.Any(m=>m.Application==MaskApplication.Effects);
+            if(shutter && activeMasks.Any(m=>m.Application==MaskApplication.CornerPin) ||
+                shutterEffectMask && nativeHdr && clip.ColourInfo?.Profile!=working)
+                throw new NotSupportedException("Optical shutter corner-pin or mixed-transfer effect masks require software rendering.");
+            bool orderedEffects = shutterPrefix || shutterEffectMask || secondaryCount != 0 || stackedSecondaries != 0 || stack.Length > 4 || animatedEndpoints || stack.Any(e => NewRasterEffect(e.Kind)) ||
                 (expandedKind && (!grade.IsNeutral || fx.EffectPreset != ClipEffectPreset.None)) ||
                 legacySpatialConflict ||
                 (stack.Length > 1 && stack.Any(e => ExpandedSpatial(e.Kind))) ||
