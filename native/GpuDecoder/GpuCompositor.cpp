@@ -4154,6 +4154,14 @@ public:
                                 const bool cached=cachedFirst>=0 && cachedSecond>cachedFirst &&
                                     request>=cachedFirst && request<cachedSecond;
                                 if(!cached) {
+                                    // Resolve a previous pair's still-pending cut before its field is overwritten.
+                                    if(integrate && sample>0 && previousUpper>previousLower &&
+                                        previousSample<(previousLower+previousUpper)*.5 && request>=previousUpper) {
+                                        submitted=true;
+                                        source.flow->ResetExposureOnCut(_context.Get());
+                                        fenceAttempted=true;WaitFence();fenceComplete=true;
+                                        submitted=false;fenceAttempted=false;fenceComplete=false;
+                                    }
                                     struct PairCopy {
                                         Compositor* self; Source* source;
                                         bool* submitted; bool* attempted; bool* complete;
@@ -4201,12 +4209,7 @@ public:
                                 if(integrate) {
                                     // If a sparse sample skipped an entire uncertified
                                     // source interval, discard old exposure conservatively.
-                                    // A previous midpoint may have been crossed after its last sample,
-                                    // before the decoder replaced the cut classifier. Reset conservatively
-                                    // rather than mixing an uncertified earlier shot into this sample.
-                                    const bool missedBoundary=sample>0 && previousUpper>previousLower &&
-                                        cachedFirst>=previousUpper-1e-7 && previousSample<(previousLower+previousUpper)*.5;
-                                    const bool gap=sample>0 && (cachedFirst>previousUpper+1e-7 || missedBoundary);
+                                    const bool gap=sample>0 && cachedFirst>previousUpper+1e-7;
                                     submitted=true;
                                     source.flow->AccumulateExposure(_context.Get(),image,crossedCut,gap);
                                 }
