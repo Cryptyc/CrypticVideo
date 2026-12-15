@@ -81,6 +81,8 @@ internal sealed class NativeGpuVideoSurface : Control
     public async Task<bool> StartAsync(string path)
     {
         await _teardown;
+        if (!GpuWorkloadAdmission.Shared.NativeGpuAllowed)
+            return Unsupported("Native GPU work quarantined until editor restart.");
         if (_ready) return true;
         if (!OperatingSystem.IsWindows()) return Unsupported("D3D11VA requires Windows.");
         if (this.GetVisualRoot() is null)
@@ -160,6 +162,11 @@ internal sealed class NativeGpuVideoSurface : Control
         if (!_ready || _busy || _decoder is null ||
             !double.IsFinite(sourceTime) || sourceTime < 0)
             return;
+        if (!GpuWorkloadAdmission.Shared.NativeGpuAllowed)
+        {
+            Fail("Native GPU work quarantined until editor restart.");
+            return;
+        }
         for (var offset = 0; offset < PoolSize; offset++)
         {
             var slot = (_nextSlot + offset) % PoolSize;
