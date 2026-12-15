@@ -248,7 +248,7 @@ internal static class ExpandedVideoEffectFilters
         // blend input. Padding never extends output or removes the last frame.
         // Native 10-bit fallback avoids minterpolate's 8-bit conversion.
         return ",settb="+tb+",setpts=N,format="+alpha+",split=2["+prefix+"color]["+prefix+"original];"+
-            "["+prefix+"color]format="+colour+",tpad=start=2:stop=5:start_mode=clone:stop_mode=clone"+
+            "["+prefix+"color]format="+colour+",tpad=start=2:stop=5:start_mode=clone:stop_mode=clone,settb="+tb+",setpts=N"+
             (depth==8?",minterpolate=fps="+high+":mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=fdiff":"")+
             CutAwareMix(prefix,count,string.Join(" ",weights),depth)+
             (oversample>1?",select='not(mod(n,"+oversample+"))'":"")+
