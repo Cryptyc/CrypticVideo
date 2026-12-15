@@ -678,10 +678,11 @@ internal sealed class NativeGpuCompositingSurface : Control
             Unsupported("A previous GPU session has not retired. Software preview remains active.");
             return false;
         }
-        if (!GpuWorkloadAdmission.Shared.NativeGpuAllowed)
+        if (!GpuWorkloadAdmission.Shared.TryInteractiveNative())
         {
-            Unsupported("Native GPU work quarantined until editor restart: " +
-                GpuWorkloadAdmission.Shared.NativeQuarantineReason);
+            Unsupported(GpuWorkloadAdmission.Shared.NativeQuarantineReason is {} reason?
+                "Native GPU work quarantined until editor restart: "+reason:
+                "A GPU tracking session is retiring; software preview remains active.");
             return false;
         }
         if (!OperatingSystem.IsWindows() || !NativeGpuDecoder.IsInstalled)
@@ -851,9 +852,9 @@ internal sealed class NativeGpuCompositingSurface : Control
         if (!_ready || plan is null || compositor is null ||
             !double.IsFinite(timelineTime) || timelineTime < 0)
             return false;
-        if (!GpuWorkloadAdmission.Shared.NativeGpuAllowed)
+        if (!GpuWorkloadAdmission.Shared.TryInteractiveNative())
         {
-            Fail("Native GPU work quarantined until editor restart.");
+            Fail("Native GPU is quarantined or another native session is retiring.");
             return false;
         }
         var rolling = RollingPlan;
