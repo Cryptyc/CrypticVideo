@@ -56,7 +56,7 @@ int wmain(int argc, wchar_t** argv) {
         const D3D_SHADER_MACRO hdr[] = {{"HDR", "1"}, {nullptr, nullptr}};
         pass &= Compile(scopes, "GpuScopes.h", "main", "cs_5_0", 0, hdr);
         const auto opticalFlow = ReadShader(root / "GpuOpticalFlow.cpp");
-        for (const char* entry : {"DownsampleCS", "EstimateCS", "ClassifyCS", "SynthesizeCS"})
+        for (const char* entry : {"DownsampleCS", "EstimateCS", "ClassifyCS", "SynthesizeCS", "AccumulateCS", "FinishCS"})
             pass &= Compile(opticalFlow, "GpuOpticalFlow.hlsl", entry, "cs_5_0", D3DCOMPILE_ENABLE_STRICTNESS);
         return pass ? 0 : 1;
     } catch (const std::exception& ex) {
