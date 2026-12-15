@@ -1534,6 +1534,49 @@ Check("GPU optical flow rational pair timing survives speed ramps, reversal and 
     }
 });
 
+Check("actual VFR optical flow and shutter plan preserve requested timestamps and fallback", () =>
+{
+    var rate=SequenceFrameRate.Fps30;
+    var file=Path.GetTempFileName();
+    var opt=Environment.GetEnvironmentVariable(GpuOpticalFlowTiming.OptInVariable);
+    try
+    {
+        Environment.SetEnvironmentVariable(GpuOpticalFlowTiming.OptInVariable,"1");
+        var colour=new MediaColourInfo(Detected:SourceColourOverride.Rec709);
+        var asset=new MediaAsset {FilePath=file,Width=1920,Height=1080,HasVideo=true,
+            DurationSeconds=2.015,FramesPerSecond=23.2,NominalFramesPerSecond=30,
+            VariableFrameCadence=true,ColourInfo=colour};
+        var clip=new RenderClip("VFR",file,0,0,1,.0123,new ClipEffects(),false,false,"",
+            Array.Empty<ClipKeyframe>(),VideoTransitionKind.None,0,0,AudioTransitionKind.None,0,0,
+            Remap:new ClipTimeRemap(Enabled:true,FrameInterpolation:TimeRemapInterpolation.OpticalFlow,
+                Points:new[]{new SpeedRampPoint(0,.5)}),ColourInfo:colour);
+        RenderSequence Seq(RenderClip c)=>new(new[]{c},c.Duration,SequenceSettings.Default);
+        Expect(GpuOpticalFlowTiming.IsSupportedSourceRange(clip,rate,asset.DurationSeconds),"VFR duration rejected");
+        var plan=GpuCompositePlan.Build(Seq(clip),new[]{asset});
+        var evaluated=plan.EvaluateExport(1,rate);
+        Near(evaluated.Times[0],clip.SourceIn+.5/30,"VFR source target was rounded to CFR");
+        Expect(evaluated.Layers[0].Additional.W==4,"VFR bracket mode missing");
+        var effect=StackEffectRules.Create(StackEffectKind.OpticalFlowMotionBlur) with {Amount=.75};
+        var shutter=clip with {Remap=null,Effects=new ClipEffects(EffectStack:new[]{effect})};
+        plan=GpuCompositePlan.Build(Seq(shutter),new[]{asset});
+        evaluated=plan.EvaluateExport(4,rate);
+        Expect(evaluated.Layers[0].Additional.W==5,"shutter descriptor missing");
+        Near(evaluated.Times[0],clip.SourceIn+4d/30,"shutter source clock");
+        Near(evaluated.Layers[0].OrderedStack[31].Flags.Z,.75,"shutter amount");
+        var software=StackEffectFilterBuilder.Video(new[]{effect},motionFlowRate:rate);
+        Expect(software.Contains("minterpolate=fps=120/1") && software.Contains("alphamerge=shortest=1"),"SDR motion fallback");
+        Expect(StackEffectFilterBuilder.Video(new[]{effect},bitDepth:10,motionFlowRate:rate).Contains("tmix=frames=3"),
+            "HDR must retain precision rather than use 8-bit minterpolate");
+        Expect(!GpuOpticalFlowTiming.IsSupportedSourceRange(clip with {SourceIn=2.015},rate,asset.DurationSeconds),
+            "source beyond duration admitted");
+        Environment.SetEnvironmentVariable(GpuOpticalFlowTiming.OptInVariable,null);
+        bool rejected=false;
+        try {GpuCompositePlan.Build(Seq(shutter),new[]{asset});} catch(NotSupportedException){rejected=true;}
+        Expect(rejected,"experimental shutter admitted without opt-in");
+    }
+    finally {Environment.SetEnvironmentVariable(GpuOpticalFlowTiming.OptInVariable,opt);File.Delete(file);}
+});
+
 Check("native GPU export admission preserves software, HDR, professional and fractional-frame delivery", () =>
 {
     var rate = SequenceFrameRate.Fps59_94;
