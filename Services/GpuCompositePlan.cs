@@ -127,8 +127,40 @@ internal sealed class GpuCompositePlan
          info.Detected is SourceColourOverride.Rec2020Pq or SourceColourOverride.Rec2020Hlg &&
             info.BitDepth == 10);
 
+    // PNG originals are allowed only at SDR precision; never quantize a
+    // high-bit-depth image to WIC BGRA8 and call it native HDR.
+    internal static bool SupportsHdrStill(RenderClip clip)
+    {
+        if(!clip.IsStillImage || clip.ColourInfo is { Profile: not VideoColourSpace.Rec709 } ||
+            clip.ColourInfo is { BitDepth: > 8 } ||
+            clip.ColourInfo is { Override: not SourceColourOverride.Auto } ||
+            !clip.SourcePath.EndsWith(".png",StringComparison.OrdinalIgnoreCase))return false;
+        try
+        {
+            using var input=File.OpenRead(clip.SourcePath);
+            Span<byte> header=stackalloc byte[25];
+            input.ReadExactly(header);
+            return header[..8].SequenceEqual(new byte[]{137,80,78,71,13,10,26,10}) &&
+                header.Slice(12,4).SequenceEqual("IHDR"u8) &&
+                header[24] is 1 or 2 or 4 or 8;
+        }
+        catch(IOException){return false;}
+        catch(UnauthorizedAccessException){return false;}
+    }
+
     internal int[] HdrSourceProfiles() => Layers.Select(layer =>
+        layer.IsAdjustment ? (int)NativeHdrProfile : layer.Clip.IsStillImage ? 0 :
         (int)(layer.Clip.ColourInfo?.Profile ?? throw new InvalidOperationException("Missing HDR source metadata."))).ToArray();
+
+    // These kernels operate on the declared Rec.2020 signal rather than an
+    // SDR proxy. Temporal and complex look/LUT operations remain excluded
+    // until independent high-precision equivalence is established.
+    private static bool HdrEffect(StackEffect effect) =>
+        !UsesEndpointAnimation(effect) && effect.Kind is
+        StackEffectKind.Grayscale or StackEffectKind.Sepia or StackEffectKind.Exposure or
+        StackEffectKind.Contrast or StackEffectKind.Saturation or StackEffectKind.Gamma or
+        StackEffectKind.Blur or StackEffectKind.Sharpen or StackEffectKind.ColourLook or
+        StackEffectKind.DirectionalMotionBlur or StackEffectKind.RadialBlur or StackEffectKind.Pixelation;
 
     // Monitoring and delivery use identical source-raster geometry and
     // transfer-encoded composition. Only the final output consumer differs.
@@ -248,21 +280,21 @@ internal sealed class GpuCompositePlan
                     "This timeline contains video effects not safely executable " +
                     "by the Phase 5 HLSL backend. Use explicit FFmpeg preparation.");
 
-            if (nativeHdr && (adjustment || clip.IsStillImage ||
-                !SupportsHdrSource(clip.ColourInfo) ||
-                (!deliveryCanvas && clip.ColourInfo!.Profile != working) ||
-                clip.BlendMode != ClipBlendMode.Normal ||
-                fx.Grade is { Enabled: true, IsNeutral: false } ||
-                (fx.EffectPreset != ClipEffectPreset.None &&
-                    (!deliveryCanvas || fx.EffectPreset != ClipEffectPreset.Grayscale)) ||
-                fx.EffectStack?.Any(e => e.Enabled && !StackEffectRules.IsAudio(e.Kind)) == true ||
-                fx.Masks?.Any(m => m.Enabled &&
-                    (!deliveryCanvas || m.Application != MaskApplication.Clip)) == true ||
+            if (nativeHdr && (
+                (!adjustment && (clip.IsStillImage ? !deliveryCanvas || !SupportsHdrStill(clip) :
+                    !SupportsHdrSource(clip.ColourInfo) || (!deliveryCanvas && clip.ColourInfo!.Profile!=working))) ||
+                (adjustment && !deliveryCanvas) || clip.BlendMode != ClipBlendMode.Normal ||
+                (fx.Grade is { Enabled:true, IsNeutral:false } hdrGrade &&
+                    (!deliveryCanvas || !HdrGrade(hdrGrade))) ||
+                (!deliveryCanvas && fx.EffectPreset!=ClipEffectPreset.None) ||
+                fx.EffectStack?.Any(e=>e.Enabled && !StackEffectRules.IsAudio(e.Kind) &&
+                    (!deliveryCanvas || !HdrEffect(e) ||
+                     (e.Kind==StackEffectKind.ColourLook && (e.Grade is null || !HdrGrade(e.Grade)))))==true ||
+                fx.Masks?.Any(m=>m.Enabled && (!deliveryCanvas || m.Application==MaskApplication.CornerPin))==true ||
                 clip.SoftwareEffectStack is not null || Math.Abs(clip.SoftwareEffectTimeOffset)>1e-8 ||
                 (!deliveryCanvas && clip.VideoTransition is not (VideoTransitionKind.None or VideoTransitionKind.Dissolve)) ||
-                (clip.VideoTransition == VideoTransitionKind.None &&
-                    (clip.VideoFadeIn != 0 || clip.VideoFadeOut != 0))))
-                throw new NotSupportedException("Native HDR supports explicitly tagged SDR/PQ/HLG video, normal blend, transforms, opacity, supported transitions and clip coverage masks; unsupported effects use FFmpeg.");
+                (clip.VideoTransition==VideoTransitionKind.None && (clip.VideoFadeIn!=0 || clip.VideoFadeOut!=0))))
+                throw new NotSupportedException("Native HDR effect, source or blend mode requires colour-managed preparation.");
             if ((!nativeHdr && clip.ColourInfo is { Profile: not VideoColourSpace.Rec709 }) ||
                 ((!deliveryCanvas || !clip.IsStillImage) &&
                     (clip.ColourInfo?.FullRange == true || clip.ColourInfo?.Rgb == true)))
@@ -317,11 +349,16 @@ internal sealed class GpuCompositePlan
             var grade = fx.Grade is { Enabled: true } g ? g : new ColorGrade();
             var sourceAsset = adjustment ? null : media.FirstOrDefault(m => string.Equals(m.FilePath,
                 clip.SourcePath, StringComparison.OrdinalIgnoreCase));
-            if (nativeHdr && (sourceAsset is not { HasVideo: true, IsMissing: false } ||
-                !SupportsHdrSource(sourceAsset.ColourInfo) ||
-                sourceAsset.ColourInfo!.Profile != clip.ColourInfo!.Profile ||
-                sourceAsset.ColourInfo.BitDepth != clip.ColourInfo.BitDepth))
+            if (nativeHdr && !adjustment && !clip.IsStillImage &&
+                (sourceAsset is not { HasVideo:true, IsMissing:false } ||
+                 !SupportsHdrSource(sourceAsset.ColourInfo) ||
+                 sourceAsset.ColourInfo!.Profile!=clip.ColourInfo!.Profile ||
+                 sourceAsset.ColourInfo.BitDepth!=clip.ColourInfo.BitDepth))
                 throw new NotSupportedException("Native HDR requires matching original source colour metadata.");
+            if(nativeHdr && clip.IsStillImage && (sourceAsset is null ||
+                sourceAsset.ColourInfo is { Profile:not VideoColourSpace.Rec709 } ||
+                sourceAsset.ColourInfo is { BitDepth:>8 }))
+                throw new NotSupportedException("Native HDR PNG requires SDR original metadata.");
             GpuDeliveryGeometry? geometry = null;
             if (deliveryCanvas && !adjustment)
             {
@@ -384,11 +421,11 @@ internal sealed class GpuCompositePlan
             // Dedicated SDR source rasters run the existing ordered stack
             // before transform, even for a single grade/preset. Masks are
             // subsequently baked on the source raster, not the canvas.
-            if (geometry is not null && !nativeHdr &&
+            if ((geometry is not null || nativeHdr && adjustment) &&
                 (stack.Length != 0 || fx.EffectPreset != ClipEffectPreset.None || !grade.IsNeutral))
                 orderedEffects = true;
             bool expanded = orderedEffects || expandedKind;
-            if (expanded && (clip.ColourInfo?.BitDepth > 8 || clip.SoftwareEffectStack is not null ||
+            if (expanded && ((!nativeHdr && clip.ColourInfo?.BitDepth > 8) || clip.SoftwareEffectStack is not null ||
                 Math.Abs(clip.SoftwareEffectTimeOffset) > 1e-8))
                 throw new NotSupportedException("Expanded native effects need an original SDR stack.");
             if (temporalCount != 0 && (!grade.IsNeutral || fx.EffectPreset != ClipEffectPreset.None))
@@ -518,6 +555,9 @@ internal sealed class GpuCompositePlan
             StackEffectKind.Contrast or StackEffectKind.Saturation or StackEffectKind.Gamma or
             StackEffectKind.Vibrance or StackEffectKind.Blur or StackEffectKind.Sharpen or
             StackEffectKind.Vignette or StackEffectKind.LensFlare;
+
+    private static bool HdrGrade(ColorGrade grade) => SimpleGrade(grade) &&
+        Math.Abs(grade.Temperature)<1e-6 && Math.Abs(grade.Tint)<1e-6 && Math.Abs(grade.Vibrance)<1e-6;
 
     private static bool SimpleGrade(ColorGrade grade) =>
         !grade.Enabled || (
