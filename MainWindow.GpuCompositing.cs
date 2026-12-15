@@ -499,7 +499,7 @@ public partial class MainWindow
 
     /// <summary>Called once per audio-master frame deadline by the shared
     /// playback scheduler. No CPU BGRA frame is decoded or copied.</summary>
-    private async Task<bool> PresentGpuFirstFrameAsync(int generation, double timelineTime)
+    private async Task<bool> PresentGpuFirstFrameAsync(int generation, double timelineTime,long deadline)
     {
         if (_closing || !_playingRequested || !_activeGpuFirstPlayback ||
             generation != _activePlaybackGeneration ||
@@ -516,7 +516,7 @@ public partial class MainWindow
             PlayCurrentSegment();
             return false;
         }
-        var admission = hdr ? _embeddedHdr!.RequestTimeAsync(timelineTime,generation) :
+        var admission = hdr ? _embeddedHdr!.RequestTimeAsync(timelineTime,generation,deadline) :
             Task.FromResult(_gpuCompositeSurface!.RequestTime(timelineTime));
         _project.PlayheadSeconds = timelineTime;
         ObserveVoiceoverPlaybackFrame(timelineTime);
