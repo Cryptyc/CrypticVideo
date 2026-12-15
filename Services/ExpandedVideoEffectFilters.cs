@@ -28,7 +28,7 @@ internal static class ExpandedVideoEffectFilters
     private static string At(string c, string x, string y) => c + "(" + x + "," + y + ")";
 
     public static string Build(StackEffect effect, double a, string name,
-        double timeOffset, int depth, double pixelScale = 1)
+        double timeOffset, int depth, double pixelScale = 1, SequenceFrameRate? motionFlowRate = null)
     {
         if (Math.Abs(a) < 1e-6) return "";
         if (!double.IsFinite(pixelScale) || pixelScale <= 0)
@@ -69,7 +69,7 @@ internal static class ExpandedVideoEffectFilters
             StackEffectKind.MotionTrails => Temporal(a, name, depth, 5, "1 1 2 3 5"),
             StackEffectKind.TemporalShutterBlur => Temporal(a, name, depth, 3, "1 1 1"),
             // Causal temporal approximation when hardware motion vectors are unavailable.
-            StackEffectKind.OpticalFlowMotionBlur => Temporal(a, name, depth, 2, "1 1"),
+            StackEffectKind.OpticalFlowMotionBlur => OpticalShutter(a,name,depth,motionFlowRate),
             _ => throw new ArgumentOutOfRangeException(nameof(effect))
         };
     }
@@ -206,6 +206,37 @@ internal static class ExpandedVideoEffectFilters
         var expression = "A*(1-(" + weight + "))+B*(" + weight + ")";
         return "blend=c0_expr='" + expression + "':c1_expr='" + expression +
             "':c2_expr='" + expression + "':c3_expr='A':shortest=1";
+    }
+
+    private static string OpticalShutter(double amount,string name,int depth,SequenceFrameRate? rate)
+    {
+        // minterpolate is an 8-bit video filter. Preserve HDR and unknown
+        // clocks with the explicitly documented temporal approximation.
+        if(depth!=8 || rate is null || !rate.IsValid)
+            return Temporal(amount,name,depth,3,"1 1 1");
+        // 4x oversampling covers up to two sequence intervals. Fractional
+        // oldest weight avoids a discontinuity between exposure lengths.
+        double intervals=amount*8;
+        int count=Math.Clamp((int)Math.Ceiling(intervals)+1,2,9);
+        var weights=new[]{N(Math.Clamp(intervals-(count-2),0,1))}
+            .Concat(Enumerable.Repeat("1",count-1));
+        var prefix="flowshutter"+name;
+        var fps=rate.Ffmpeg;
+        var high=(rate.Numerator*4).ToString(System.Globalization.CultureInfo.InvariantCulture)+"/"+
+            rate.Denominator.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var tb=rate.Denominator.ToString(System.Globalization.CultureInfo.InvariantCulture)+"/"+
+            rate.Numerator.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        // Clone two starting and three ending frames so interpolation
+        // drains even one-frame clips. The unchanged alpha branch is the
+        // exact duration/PTS authority; the extra padding never escapes.
+        return ",format=yuva444p,split=2["+prefix+"color]["+prefix+"alpha];"+
+            "["+prefix+"alpha]alphaextract["+prefix+"coverage];"+
+            "["+prefix+"color]format=yuv444p,tpad=start=2:stop=3:start_mode=clone:stop_mode=clone,"+
+            "minterpolate=fps="+high+":mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=fdiff,"+
+            "tmix=frames="+count+":weights='"+string.Join(" ",weights)+"',"+
+            "select='not(mod(n,4))',trim=start_frame=2,settb="+tb+",setpts=N["+prefix+"filtered];"+
+            "["+prefix+"filtered]["+prefix+"coverage]alphamerge=shortest=1["+prefix+"output];"+
+            "["+prefix+"output]null";
     }
 
     private static string Temporal(double amount, string name, int depth, int frames, string weights) =>
