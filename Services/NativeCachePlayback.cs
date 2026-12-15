@@ -5,7 +5,12 @@ namespace CrypticVideo.Services;
 /// <summary>Prepared opaque native cache plan and its read leases.
 /// All original media and cache tiles remain immutable while the GPU
 /// compositor owns the plan. Audio stays on the original sequence.</summary>
-internal sealed class NativeCachePlayback : IDisposable
+internal interface INativePreviewSchedule
+{
+    NativeCachePlayback.Span? SpanAtFrame(long frame);
+}
+
+internal sealed class NativeCachePlayback : IDisposable, INativePreviewSchedule
 {
     private readonly List<FileStream> _files = new();
     private readonly BackgroundPreviewCache _cache;
@@ -18,6 +23,8 @@ internal sealed class NativeCachePlayback : IDisposable
     internal IReadOnlyList<Span> Spans => _spans;
 
     internal bool UsesSoftwareFallback => _spans.Any(s => s.Plan is null);
+
+    NativeCachePlayback.Span? INativePreviewSchedule.SpanAtFrame(long frame)=>SpanAtFrame(frame);
 
     internal Span? SpanAtFrame(long frame)
     {
