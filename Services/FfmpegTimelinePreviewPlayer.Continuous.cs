@@ -689,6 +689,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                     Process? process = null;
                     Task<string>? stderr = null;
                     string? script = null;
+                    OpticalReversePreparation? reverse=null;
                     try
                     {
                         var attempt = currentIndex == 0 ? window :
@@ -699,6 +700,9 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                         // FFmpeg input indices. Audio-only sources never
                         // start decoders in the video worker.
                         var videoAttempt = TimelinePreviewGraph.ForVideo(attempt);
+                        reverse=await OpticalReversePreparation.PrepareAsync(videoAttempt,token,preview:true);
+                        videoAttempt=reverse.Sequence;
+                        if(reverse.Changed){cuda=false;hardware=false;backend=VideoDecodeBackend.Software;}
                         var renderSize = AdaptivePreviewPolicy.Resolution(
                             videoAttempt, ResolutionMode, SlowPreviewWindows);
                         var firstFrameAt = Stopwatch.GetTimestamp();
@@ -814,6 +818,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                         }
                         RendererProfiler.Finished(process);
                         process?.Dispose();
+                        if(reverse is not null)await reverse.DisposeAsync();
                         Delete(script);
                     }
                 }
