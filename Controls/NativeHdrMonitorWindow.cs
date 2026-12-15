@@ -59,6 +59,10 @@ internal sealed class NativeHdrMonitorView : Grid
     private readonly TextBlock _status = new() { Text = "Waiting for HDR display…", TextWrapping = Avalonia.Media.TextWrapping.Wrap };
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(16) };
     private readonly GpuCompositePlan _plan;
+    private readonly Func<double,GpuCompositePlan>? _planAt;
+    private GpuCompositePlan? _openedPlan;
+    internal int OutputWidth { get; }
+    internal int OutputHeight { get; }
     private readonly ColourManagementSettings _colour;
     private readonly Func<double?> _time;
     private readonly Func<bool> _externalClock;
@@ -83,9 +87,11 @@ internal sealed class NativeHdrMonitorView : Grid
 
     internal NativeHdrMonitorView(GpuCompositePlan plan, ColourManagementSettings colour,
         Func<double?> time, bool embedded = false, Func<bool>? externalClock = null,
-        IDisposable? cacheLease = null)
+        IDisposable? cacheLease = null, Func<double,GpuCompositePlan>? planAt = null,
+        int width = RenderWidth, int height = RenderHeight)
     {
         _plan = plan; _colour = colour; _time = time; _cacheLease = cacheLease;
+        _planAt=planAt; OutputWidth=width; OutputHeight=height;
         _externalClock = externalClock ?? (() => false);
         RowDefinitions = new RowDefinitions(embedded ? "*" : "*,Auto,200,Auto");
         if (!embedded) Margin = new Thickness(10);
@@ -252,13 +258,22 @@ internal sealed class NativeHdrMonitorView : Grid
     {
         try
         {
+            var plan=_planAt?.Invoke(time) ?? _plan;
+            if (!ReferenceEquals(plan,_openedPlan) && _renderer is not null)
+            {
+                // Only one swapchain may own this HWND. Drain the old
+                // renderer before opening the next; never reset audio.
+                ResetScopeTracking();
+                await ReleaseRendererAsync();
+                if (_stopping || epoch!=Interlocked.Read(ref _epoch)) return;
+                _forceRefresh=true;
+            }
             var renderer = _renderer;
             if (renderer is null)
             {
                 renderer = await Task.Run(() =>
                 {
-                    // Fixed 1080p output, bounded independent decoder pool.
-                    var opened = NativeGpuCompositor.OpenHdrMonitor(_plan, RenderWidth, RenderHeight);
+                    var opened = NativeGpuCompositor.OpenHdrMonitor(plan, OutputWidth, OutputHeight);
                     try
                     {
                         opened.SetScrubCache(true);
@@ -269,9 +284,10 @@ internal sealed class NativeHdrMonitorView : Grid
                     catch { opened.DisposeUnpooled(); throw; }
                 });
                 _renderer = renderer;
-                if (_stopping) return;
+                _openedPlan=plan;
+                if (_stopping || epoch!=Interlocked.Read(ref _epoch)) return;
             }
-            var (times, layers) = _plan.Evaluate(time);
+            var (times, layers) = plan.Evaluate(time);
             var pendingTime=_pendingScopeTime;
             var pollPrevious=_waitingScope;
             var requestScopes=_lastScopeRequestAt==0 || _forceRefresh || !double.IsFinite(_last) || Math.Abs(time-_last)>.25 ||
@@ -317,7 +333,7 @@ internal sealed class NativeHdrMonitorView : Grid
         catch (Exception ex) { await FailAsync(ex); }
     }
 
-    private void UpdateStatus() => _status.Text = $"HDR10 PQ output · {_plan.NativeHdrProfile} composition · {RenderWidth}×{RenderHeight} · {_last:0.000}s · display-adaptive highlights · " +
+    private void UpdateStatus() => _status.Text = $"HDR10 PQ output · {_plan.NativeHdrProfile} composition · {OutputWidth}×{OutputHeight} · {_last:0.000}s · display-adaptive highlights · " +
         (double.IsFinite(_lastScopeTime)?$"Pre-display scopes {_lastScopeTime:0.000}s · ":"Waiting for pre-display scopes · ") +
         "Rec.2020 luminance, PQ-spaced nits · confidence monitor · scopes up to 10 Hz";
 
@@ -325,6 +341,7 @@ internal sealed class NativeHdrMonitorView : Grid
     {
         var renderer=_renderer;
         _renderer=null;
+        _openedPlan=null;
         if(renderer is not null) await Task.Run(renderer.DisposeUnpooled);
     }
 
@@ -353,11 +370,11 @@ internal sealed class NativeHdrMonitorWindow : Window
     private Task? _shutdown;
     private bool _closeAllowed;
     internal NativeHdrMonitorWindow(GpuCompositePlan plan, ColourManagementSettings colour,
-        Func<double?> time)
+        Func<double?> time,int width=RenderWidth,int height=RenderHeight)
     {
         Title="Unified native HDR10 confidence monitor (experimental)";
         Width=1000; Height=850; MinWidth=520; MinHeight=420;
-        _view=new NativeHdrMonitorView(plan,colour,time);
+        _view=new NativeHdrMonitorView(plan,colour,time,width:width,height:height);
         Content=_view;
         _view.Withdrawn += reason => { _ = ShutdownAsync(); };
         Closing += (_,args) =>
