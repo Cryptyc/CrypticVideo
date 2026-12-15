@@ -253,6 +253,25 @@ void SynthesizeCS(uint3 id:SV_DispatchThreadID) {
     }
     result[id.xy]=float4(EncodeSignal(color.rgb),color.a);
 }
+
+// Accumulate on the GPU. The preceding accumulator stores linear RGB sum
+// and sample count. A detected cut discards the earlier shot, not the
+// samples belonging to the shot containing the output timestamp.
+[numthreads(8,8,1)]
+void AccumulateCS(uint3 id:SV_DispatchThreadID) {
+    if(id.x>=width || id.y>=height)return;
+    float3 value=DecodeSignal(first.Load(int3(id.xy,0)).rgb);
+    bool reset=cut!=0 || shutter>.5 || (phase>.5 && cutInfo.Load(int3(0,0,0)).w>.5);
+    float4 prior=0;
+    if(!reset)prior=second.Load(int3(id.xy,0));
+    result[id.xy]=prior+float4(value,1);
+}
+[numthreads(8,8,1)]
+void FinishCS(uint3 id:SV_DispatchThreadID) {
+    if(id.x>=width || id.y>=height)return;
+    float4 total=first.Load(int3(id.xy,0));
+    result[id.xy]=float4(EncodeSignal(total.rgb/max(1,total.w)),1);
+}
 )HLSL";
 ComPtr<ID3D11ComputeShader> Compile(ID3D11Device* device,const char* entry) {
     ComPtr<ID3DBlob> bytes, errors;
@@ -276,6 +295,7 @@ GpuOpticalFlow::GpuOpticalFlow(ID3D11Device* device,UINT w,UINT h,UINT profile)
     estimate_=Compile(device,"EstimateCS");
     classify_=Compile(device,"ClassifyCS");
     synthesize_=Compile(device,"SynthesizeCS");
+    accumulate_=Compile(device,"AccumulateCS");finish_=Compile(device,"FinishCS");
     D3D11_BUFFER_DESC cb{};
     cb.ByteWidth=sizeof(Constants); cb.Usage=D3D11_USAGE_DEFAULT; cb.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
     Check(device->CreateBuffer(&cb,nullptr,&constants_),"Optical flow constants allocation failed.");
@@ -334,7 +354,7 @@ void GpuOpticalFlow::ValidateInput(ID3D11ShaderResourceView* v) const {
 }
 void GpuOpticalFlow::Dispatch(ID3D11DeviceContext* c,ID3D11ComputeShader* shader,Surface& dest,
     ID3D11ShaderResourceView* const* inputs,const Constants& p,UINT w,UINT h) {
-    // Compute slots 0..4, UAV 0, sampler 0 and CB 0 are owned for this
+    // Compute slots 0..8, UAV 0, sampler 0 and CB 0 are owned for this
     // dispatch. Caller must unbind these resources from other pipeline stages.
     c->UpdateSubresource(constants_.Get(),0,nullptr,&p,0,0);
     ID3D11Buffer* cb=constants_.Get();
@@ -390,6 +410,39 @@ void GpuOpticalFlow::Synthesize(ID3D11DeviceContext* c,float t,float shutter,boo
     outputReady_=true;
 }
 
+
+void GpuOpticalFlow::BeginExposure(ID3D11DeviceContext* c) {
+    ValidateContext(c);exposureOpen_=false;outputReady_=false;
+    if(!HasExposureStorage()) {
+        auto a=Allocate(width_,height_),b=Allocate(width_,height_);
+        accum_[0]=std::move(a);accum_[1]=std::move(b);
+    }
+    exposureSamples_=0;exposureIndex_=0;exposureOpen_=true;
+}
+void GpuOpticalFlow::AccumulateExposure(ID3D11DeviceContext* c,ID3D11ShaderResourceView* sample,
+    bool crossedCut,bool forceReset) {
+    ValidateContext(c);
+    if(!exposureOpen_ || exposureSamples_>=9 || !sample ||
+        (sample==output_.srv.Get() && !outputReady_) || (crossedCut && !ready_))
+        throw std::invalid_argument("Invalid optical flow exposure sample.");
+    if(sample!=output_.srv.Get())ValidateInput(sample);
+    const unsigned next=1-exposureIndex_;
+    Constants p{width_,height_,gridWidth_,gridHeight_,crossedCut?1.f:0.f,
+        exposureSamples_?0.f:1.f,forceReset?1u:0u,profile_};
+    ID3D11ShaderResourceView* inputs[9]{sample,exposureSamples_?accum_[exposureIndex_].srv.Get():nullptr,
+        nullptr,nullptr,crossedCut?cut_.srv.Get():nullptr};
+    Dispatch(c,accumulate_.Get(),accum_[next],inputs,p,width_,height_);
+    exposureIndex_=next;++exposureSamples_;
+}
+void GpuOpticalFlow::FinishExposure(ID3D11DeviceContext* c) {
+    ValidateContext(c);outputReady_=false;
+    if(!exposureOpen_ || !exposureSamples_)throw std::invalid_argument("Empty optical flow exposure.");
+    exposureOpen_=false;
+    Constants p{width_,height_,gridWidth_,gridHeight_,0,0,0,profile_};
+    ID3D11ShaderResourceView* inputs[9]{accum_[exposureIndex_].srv.Get()};
+    Dispatch(c,finish_.Get(),output_,inputs,p,width_,height_);
+    outputReady_=true;
+}
 
 // Optional translation tracking seed. The existing grayscale decoder and
 // CPU bidirectional verifier remain authoritative. Only compact fields are
