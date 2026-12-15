@@ -29,6 +29,9 @@ internal sealed class OpticalReversePreparation : IAsyncDisposable
             throw new NotSupportedException("Optical reverse source raster exceeds the bounded chunk budget.");
         return (int)Math.Clamp(ReverseMemoryBytes/bytes-1,1,120);
     }
+    internal static bool NeedsHighPrecision(RenderClip clip)=>!clip.IsAudio && !clip.IsStillImage &&
+        clip.NestedSequence is null && clip.ColourInfo is {BitDepth:>8} && clip.TimeRemap.Enabled &&
+        !clip.TimeRemap.Freeze && clip.TimeRemap.FrameInterpolation==TimeRemapInterpolation.OpticalFlow;
     internal static async Task<OpticalReversePreparation> PrepareAsync(RenderSequence sequence,
         CancellationToken token,bool preview=false)
     {
@@ -51,8 +54,8 @@ internal sealed class OpticalReversePreparation : IAsyncDisposable
             var next=clip;
             if(clip.NestedSequence is {} nested)
                 next=next with {NestedSequence=await PrepareSequenceAsync(nested,preview,token,depth+1).ConfigureAwait(false)};
-            if(TimeRemapFilterBuilder.NeedsOpticalReverse(next) &&
-                SequenceTimecode.LastExclusive(next.Duration,sequence.FrameRate)>InlineFrames)
+            if(NeedsHighPrecision(next) || (TimeRemapFilterBuilder.NeedsOpticalReverse(next) &&
+                SequenceTimecode.LastExclusive(next.Duration,sequence.FrameRate)>InlineFrames))
             {
                 if(next.NestedSequence is not null)
                     throw new NotSupportedException("Long optical reverse of a nested sequence needs a bounded child intermediate.");
@@ -116,11 +119,14 @@ internal sealed class OpticalReversePreparation : IAsyncDisposable
     }
     private async Task<RenderClip> PrepareClipAsync(RenderClip clip,SequenceFrameRate rate,bool preview,CancellationToken token)
     {
-        string source=preview && !string.IsNullOrEmpty(clip.PreviewVideoPath)?clip.PreviewVideoPath!:clip.SourcePath;
+        string source=preview && !NeedsHighPrecision(clip) && !string.IsNullOrEmpty(clip.PreviewVideoPath)?clip.PreviewVideoPath!:clip.SourcePath;
         using var sourceLock=File.Open(source,FileMode.Open,FileAccess.Read,FileShare.Read);
         var media=await FfmpegMediaService.ProbeAsync(source,token).ConfigureAwait(false);
         if(!media.HasVideo || media.Width<=0 || media.Height<=0)throw new InvalidDataException("Missing optical reverse source raster.");
         int chunk=ChunkFrames(media.Width,media.Height);
+        bool reverse=clip.TimeRemap.Reverse;
+        bool precision=NeedsHighPrecision(clip);
+        if(precision && media.RotationDegrees!=0)throw new NotSupportedException("Precision flow needs unrotated source planes.");
         // These are the planar formats shared by the interpolation filters
         // and FFV1. Fail closed instead of silently discarding precision/alpha.
         string pixels=media.PixelFormat switch
@@ -137,24 +143,61 @@ internal sealed class OpticalReversePreparation : IAsyncDisposable
         long count=SequenceTimecode.LastExclusive(clip.Duration,rate);
         var (seek,span)=TimeRemapFilterBuilder.InputSpan(clip,rate.Value);
         string tb=rate.Denominator+"/"+rate.Numerator;
-        var forward=Tool("ffmpeg","-v","error","-nostdin","-threads","2","-filter_threads","2",
-            "-ss",N(seek),"-t",N(span),"-i",source,"-map","0:v:0","-an",
-            "-vf",TimeRemapFilterBuilder.OpticalReverseChronological(clip,rate,seek).TrimEnd(','),
-            "-frames:v",N(count),"-c:v","ffv1","-level","3","-g","1","-threads","2","-pix_fmt",pixels,
+        ProcessStartInfo forward;
+        string? sampled=null;
+        if(precision)
+        {
+            var range=clip.TimeRemap.SourceRange(clip.SourceIn,clip.Duration);
+            double decodeSeek=Math.Max(0,Math.Floor(range.Minimum-1));
+            double decodeSpan=Math.Min(media.DurationSeconds-decodeSeek,range.Maximum-decodeSeek+1);
+            string raw=Path.Combine(folder,"source.yuv"),stamps=Path.Combine(folder,"source.pts");
+            sampled=Path.Combine(folder,"sampled.yuv");
+            var decode=Tool("ffmpeg","-v","error","-nostdin","-threads","2","-ss",N(decodeSeek),
+                "-t",N(decodeSpan),"-i",source,"-map","0:v:0","-an","-c:v","rawvideo","-threads:v","1",
+                "-pix_fmt",pixels,"-enc_time_base","1/1000000","-fps_mode","passthrough",
+                "-f","tee","[f=rawvideo]source.yuv|[f=framehash:hash=adler32]source.pts");
+            decode.WorkingDirectory=folder;
+            await RunAsync(decode,"Decode precision optical flow source",token).ConfigureAwait(false);
+            var raster=HighPrecisionOpticalFlow.Raster.From(media.Width,media.Height,pixels);
+            using(var cpu=await GlobalResourceManager.Shared.AcquireAsync(GlobalResourceManager.Priority.Normal,
+                2,2,token,"Precision optical flow reconstruction").ConfigureAwait(false))
+            {
+                await Task.Run(()=>HighPrecisionOpticalFlow.Reconstruct(raw,stamps,sampled,raster,clip,rate,decodeSeek,
+                    reverse,decodeSeek+decodeSpan>=media.DurationSeconds-1e-6,CheckDisk,cpu.Token),cpu.Token).ConfigureAwait(false);
+                cpu.Token.ThrowIfCancellationRequested();
+            }
+            File.Delete(raw);File.Delete(stamps);
+            forward=Tool("ffmpeg","-v","error","-nostdin","-f","rawvideo","-pixel_format",pixels,
+                "-video_size",media.Width+"x"+media.Height,"-framerate",rate.Ffmpeg,"-i",sampled,"-map","0:v:0","-an");
+            var colour=clip.ColourInfo!;
+            foreach(string arg in new[]{"-color_range",colour.FullRange?"pc":"tv","-color_primaries",VideoColourManagement.PrimariesTag(colour.Profile),
+                "-colorspace",VideoColourManagement.MatrixTag(colour.Profile),"-color_trc",VideoColourManagement.TransferTag(colour.Profile)})
+                forward.ArgumentList.Add(arg);
+        }
+        else
+        {
+            var script=Path.Combine(folder,"forward.filter");
+            await File.WriteAllTextAsync(script,TimeRemapFilterBuilder.OpticalReverseChronological(clip,rate,seek).TrimEnd(','),token).ConfigureAwait(false);
+            forward=Tool("ffmpeg","-v","error","-nostdin","-threads","2","-filter_threads","2",
+                "-ss",N(seek),"-t",N(span),"-i",source,"-map","0:v:0","-an","-/filter:v",script);
+        }
+        foreach(string arg in new[]{"-frames:v",N(count),"-c:v","ffv1","-level","3","-g","1","-threads","2","-pix_fmt",pixels,
             "-enc_time_base",tb,"-fps_mode","passthrough","-f","segment","-segment_format","nut",
             "-segment_time",N(SequenceTimecode.SecondsAt(chunk,rate)),"-segment_time_delta",N(.5/rate.Value),
-            "-reset_timestamps","1",Path.Combine(folder,"part-%08d.nut"));
-        await RunAsync(forward,"Spool chronological optical reverse",token).ConfigureAwait(false);
+            "-reset_timestamps","1",Path.Combine(folder,"part-%08d.nut")})forward.ArgumentList.Add(arg);
+        await RunAsync(forward,"Spool chronological optical flow",token).ConfigureAwait(false);
+        if(sampled is not null)File.Delete(sampled);
         var files=Directory.GetFiles(folder,"part-*.nut").OrderBy(p=>p,StringComparer.Ordinal).ToArray();
         if(files.Length==0)throw new InvalidDataException("Optical reverse spool is empty.");
         long total=0;
         var manifest=new List<string>{"ffconcat version 1.0"};
-        foreach(string file in files.Reverse())
+        foreach(string file in reverse?files.Reverse():files)
         {
             long frames=await CountAsync(file,token).ConfigureAwait(false);
             if(frames>chunk+1 || frames>count-total)throw new InvalidDataException("Optical reverse chunk exceeds frame budget.");
             total+=frames;
             string reversed=Path.Combine(folder,"rev-"+Path.GetFileName(file));
+            if(!reverse){manifest.Add("file '"+Path.GetFileName(file)+"'");manifest.Add("duration "+N(SequenceTimecode.SecondsAt(frames,rate)));continue;}
             await RunAsync(Tool("ffmpeg","-v","error","-nostdin","-threads","2","-i",file,"-an",
                 "-vf","reverse,settb="+tb+",setpts=N","-c:v","ffv1","-level","3","-g","1","-threads","2",
                 "-pix_fmt","+"+pixels,"-enc_time_base",tb,"-fps_mode","passthrough",reversed),
@@ -170,21 +213,24 @@ internal sealed class OpticalReversePreparation : IAsyncDisposable
         await File.WriteAllLinesAsync(list,manifest,token).ConfigureAwait(false);
         var join=Tool("ffmpeg","-v","error","-nostdin","-threads","2","-f","concat","-safe","1","-i",list);
         void Add(params string[] args){foreach(string arg in args)join.ArgumentList.Add(arg);}
-        // Reverse retiming mutes original audio. Preserve a silent stream
-        // if the original graph expected one, including linked-audio logic.
-        if(clip.HasAudio)Add("-f","lavfi","-i","anullsrc=r=48000:cl=stereo");
+        // Precompute only source audio mapping and retiming (the graph's
+        // original order); preserve subsequent source/clip audio effects.
+        bool audio=!preview && clip.HasAudio;
+        if(audio)Add("-ss",N(seek),"-t",N(span),"-i",clip.SourcePath);
         Add("-map","0:v:0","-vf","settb="+tb+",setpts=N","-c:v","ffv1","-level","3","-g","1","-threads","2",
             "-pix_fmt","+"+pixels,"-enc_time_base",tb,"-fps_mode","passthrough","-frames:v",N(count));
-        if(clip.HasAudio)Add("-map","1:a:0","-c:a","pcm_s16le","-t",N(SequenceTimecode.SecondsAt(count,rate)));
+        if(audio)Add("-map","1:a:0","-af",(SourceProcessingService.AudioMapping(clip.SourceAudioMapping)+
+            TimeRemapFilterBuilder.Audio(clip,rate.Value)).TrimEnd(','),"-c:a","pcm_f32le","-t",N(SequenceTimecode.SecondsAt(count,rate)));
         else Add("-an");
         Add(output);
         await RunAsync(join,"Join reversed optical chunks",token).ConfigureAwait(false);
         if(await CountAsync(output,token).ConfigureAwait(false)!=count)
             throw new InvalidDataException("Optical reverse join lost frames.");
-        foreach(string file in Directory.GetFiles(folder,"rev-*.nut"))File.Delete(file);
+        foreach(string file in Directory.GetFiles(folder,"rev-*.nut").Concat(Directory.GetFiles(folder,"part-*.nut")))File.Delete(file);
         File.Delete(list);
         return clip with {SourcePath=output,PreviewVideoPath=null,SourceIn=0,Remap=null,
-            StableVideoClock=false,SourceGeneration=Guid.NewGuid().ToString("N"),PreparedOpticalReverse=true};
+            StableVideoClock=false,SourceGeneration=Guid.NewGuid().ToString("N"),PreparedOpticalReverse=true,
+            HasAudio=audio,SourceAudioMapping=SourceAudioMapping.Original};
     }
     public ValueTask DisposeAsync()
     {
