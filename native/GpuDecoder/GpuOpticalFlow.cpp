@@ -498,6 +498,23 @@ void GpuOpticalFlow::AccumulateExposure(ID3D11DeviceContext* c,ID3D11ShaderResou
     Dispatch(c,accumulate_.Get(),accum_[next],inputs,p,width_,height_);
     exposureIndex_=next;++exposureSamples_;
 }
+void GpuOpticalFlow::QueueCutReadback(ID3D11DeviceContext* c) {
+    ValidateContext(c);
+    if(!ready_)throw std::invalid_argument("No classified optical flow pair.");
+    if(!cutReadback_) {
+        D3D11_TEXTURE2D_DESC d{};cut_.texture->GetDesc(&d);
+        d.Usage=D3D11_USAGE_STAGING;d.BindFlags=0;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+        Check(device_->CreateTexture2D(&d,nullptr,&cutReadback_),"Optical flow cut witness allocation.");
+    }
+    c->CopyResource(cutReadback_.Get(),cut_.texture.Get());
+}
+bool GpuOpticalFlow::ReadCutAfterFence(ID3D11DeviceContext* c) {
+    ValidateContext(c);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    Check(c->Map(cutReadback_.Get(),0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&mapped),"Optical flow witness readback.");
+    float v[4];std::memcpy(v,mapped.pData,sizeof(v));c->Unmap(cutReadback_.Get(),0);
+    return v[3]>.5f;
+}
 void GpuOpticalFlow::ResetExposureOnCut(ID3D11DeviceContext* c) {
     ValidateContext(c);
     if(!exposureOpen_ || !exposureSamples_ || !ready_)return;
