@@ -856,13 +856,18 @@ float3 HdrSourceSignal(float3 signal) {
     float3 light;
     if(source==0) {
         signal=saturate(signal);
-        float3 rec709=lerp(signal/4.5,pow((signal+.099)/1.099,1.0/.45),step(.081,signal));
+        // zscale's SDR-to-HDR path is display-referred (BT.1886 zero black),
+        // not the inverse Rec.709 camera OETF. SDR white sets absolute light.
+        float3 rec709=pow(signal,2.4);
         light=float3(dot(rec709,float3(.627404,.329283,.043313)),
             dot(rec709,float3(.069097,.919540,.011362)),
             dot(rec709,float3(.016391,.088013,.895595)))*Additional.w;
     } else if(source==1)light=PqLinear(signal);
-    else light=HlgDisplayLinear(signal,Additional.z);
-    return working==1?LinearPq(light):LinearHlg(light,Additional.z);
+    // zscale's cross-transfer HLG conversion uses its BT.2100 1000-nit
+    // reference OOTF. The project peak only controls the presentation
+    // transform of the already-composited HLG signal.
+    else light=HlgDisplayLinear(signal,.1);
+    return working==1?LinearPq(light):LinearHlg(light,.1);
 }
 float4 PSHdrNormalize(VSOut i):SV_TARGET {
     float4 source=LayerImage.Sample(LinearSampler,i.uv);
@@ -2717,6 +2722,18 @@ class Compositor {
         uint64_t missing=count && !workspace->mask.texture?bytes:0;
         if(normalize && !workspace->normalized.texture)missing+=bytes;
         for(int k=0;k<required;k++)if(!workspace->effects[k].texture)missing+=bytes;
+        if(_hdrProfile && resident+missing>kDeliveryScratchBytes) {
+            // Earlier layers have already drawn into the composite. Their
+            // source-space workspaces are not inputs to the next layer.
+            // D3D11 retains submitted resources until their draws complete.
+            for(auto& entry:_deliveryScratch)if(&entry!=workspace && entry.width) {
+                const auto oldBytes=uint64_t(entry.width)*entry.height*8;
+                for(const auto& texture:entry.effects)if(texture.texture)resident-=oldBytes;
+                if(entry.mask.texture)resident-=oldBytes;
+                if(entry.normalized.texture)resident-=oldBytes;
+                entry=DeliveryScratch{};
+            }
+        }
         if(resident+missing>kDeliveryScratchBytes)
             throw std::runtime_error("Delivery source effects exceed aggregate scratch memory.");
         CheckNewScratchBytes(missing);
