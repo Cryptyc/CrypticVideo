@@ -620,6 +620,8 @@ int wmain(int argc, wchar_t** argv) {
             // Fixture retains source frames 0,1,3,4,...,34 at 30 fps.
             p.additional.w=3;p.ordered[31].flags={15,1,.5f,0};
             pass=capture(1/30.0,a);
+            uint64_t coldEvictions=0;
+            pass=pass && cv_composite_trim_paused(vfr,&coldEvictions)==0;
             p.additional.w=4;p.ordered[31].flags={30,1,0,0};
             pass=pass && capture(2/30.0,b) && a==b && capture(11/30.0,c) &&
                 capture(2/30.0,b) && a==b;
