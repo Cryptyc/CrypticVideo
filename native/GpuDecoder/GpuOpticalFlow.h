@@ -1,0 +1,57 @@
+#pragma once
+#include <d3d11.h>
+#include <wrl/client.h>
+
+// GPU-only SDR motion analysis. One instance per immediate context/raster;
+// callers own synchronization, source texture lifetime and budget admission.
+// Borrowed views remain valid until the instance is destroyed; their contents
+// change on the next Estimate/Synthesize. No CPU frame readback.
+class GpuOpticalFlow final {
+public:
+    static constexpr UINT Tile = 8;
+    static constexpr UINT MaxWidth = 4096, MaxHeight = 2160;
+    static constexpr unsigned long long RequiredBytes(UINT w, UINT h) noexcept {
+        return 16ull*w*h + 32ull*((w+Tile-1)/Tile)*((h+Tile-1)/Tile);
+    }
+    GpuOpticalFlow(ID3D11Device* device, UINT width, UINT height);
+    GpuOpticalFlow(const GpuOpticalFlow&) = delete;
+    GpuOpticalFlow& operator=(const GpuOpticalFlow&) = delete;
+    // Inputs: single-sample, single-mip, normalized SDR RGBA, same raster
+    // and device. Vector xy is displacement in full-resolution pixels;
+    // z is mean absolute luma error and w is match confidence (0..1).
+    void Estimate(ID3D11DeviceContext* context, ID3D11ShaderResourceView* first,
+                  ID3D11ShaderResourceView* second);
+    // shutter is a fraction of one input frame interval, centered on phase.
+    // Known cuts must set cut=true; this selects the nearest source with no blur.
+    void Synthesize(ID3D11DeviceContext* context, float phase, float shutter=0,
+                    bool cut=false);
+    ID3D11ShaderResourceView* Forward() const noexcept { return ready_ ? forward_.srv.Get() : nullptr; }
+    ID3D11ShaderResourceView* Backward() const noexcept { return ready_ ? backward_.srv.Get() : nullptr; }
+    ID3D11ShaderResourceView* Output() const noexcept { return outputReady_ ? output_.srv.Get() : nullptr; }
+private:
+    template<class T> using Ptr = Microsoft::WRL::ComPtr<T>;
+    struct Surface {
+        Ptr<ID3D11Texture2D> texture;
+        Ptr<ID3D11ShaderResourceView> srv;
+        Ptr<ID3D11UnorderedAccessView> uav;
+    };
+    struct alignas(16) Constants {
+        UINT width, height, gridWidth, gridHeight;
+        float phase, shutter;
+        UINT cut, padding;
+    };
+    static_assert(sizeof(Constants)==32);
+    void ValidateContext(ID3D11DeviceContext*) const;
+    void ValidateInput(ID3D11ShaderResourceView*) const;
+    void Dispatch(ID3D11DeviceContext*, ID3D11ComputeShader*, Surface&,
+                  ID3D11ShaderResourceView* const*, const Constants&, UINT, UINT);
+    Surface Allocate(UINT,UINT);
+    Ptr<ID3D11Device> device_;
+    UINT width_, height_, gridWidth_, gridHeight_;
+    Ptr<ID3D11ComputeShader> estimate_, synthesize_;
+    Ptr<ID3D11Buffer> constants_;
+    Ptr<ID3D11SamplerState> sampler_;
+    Ptr<ID3D11ShaderResourceView> first_, second_;
+    Surface forward_, backward_, output_;
+    bool ready_=false, outputReady_=false;
+};
