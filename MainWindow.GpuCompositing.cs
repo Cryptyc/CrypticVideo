@@ -217,6 +217,12 @@ public partial class MainWindow
                 if (_nativeGpuSurface?.IsReady == true)
                     await StopNativeGpuVideoAsync();
 
+                // Edits may invalidate ownership while another renderer
+                // is draining. Never start its obsolete captured plan.
+                if (_closing || !ReferenceEquals(project, _project) ||
+                    sequenceId != _project.ActiveSequenceId || revision != _revision ||
+                    proxyRevision != _proxies.Revision || !ReferenceEquals(_gpuCompositePlan, plan))
+                    throw new OperationCanceledException("GPU compositor startup was superseded.");
                 _gpuCompositeSurface.ConfigureQuality(_previewResolutionMode,
                     _project.SequenceSettings, paused: !_playingRequested);
                 if (await _gpuCompositeSurface.StartAsync(plan))
