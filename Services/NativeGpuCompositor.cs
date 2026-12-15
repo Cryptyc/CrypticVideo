@@ -155,6 +155,7 @@ internal sealed class NativeGpuCompositor : IDisposable
     internal static NativeGpuCompositor OpenPaths(IReadOnlyList<string> paths,
         int width, int height, int hdrProfile = 0, bool transparent = false)
     {
+        GpuWorkloadAdmission.Shared.RequireNativeGpu();
         if (!NativeGpuDecoder.IsInstalled)
             throw new NotSupportedException(
                 "The optional native FFmpeg 9 D3D11VA library is not installed. " +
