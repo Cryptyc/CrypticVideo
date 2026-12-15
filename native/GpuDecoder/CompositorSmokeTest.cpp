@@ -670,6 +670,7 @@ int wmain(int argc, wchar_t** argv) {
                 exactCapture(4,cold) && warm==cold &&
                 cv_composite_scrub_cache_stats(exact,&videoAfter)==0 &&
                 videoAfter.residentBytes==0;
+            cv_composite_disable_optional_caches(exact,0);
             p.additional.w=3;
             const auto flowCapture=[&](int frame,float phase,std::vector<unsigned char>& pixels) {
                 p.ordered[31].flags={30,1,phase,0};
