@@ -204,12 +204,16 @@ internal static class NativeGpuPrerender
 
     internal static RenderSequence? Candidate(RenderSequence slice)
     {
-        if (slice.VideoPrerollFrames != 0 ||
+        bool flowOnlyHistory=GpuOpticalFlowTiming.Enabled && slice.Clips.Any(GpuOpticalFlowTiming.HasShutter) &&
+            slice.Clips.All(c=>c.NestedSequence is null && (c.SoftwareEffectStack??c.Effects.EffectStack)?.Any(e=>e.Enabled &&
+                e.Kind!=StackEffectKind.OpticalFlowMotionBlur && (StackEffectRules.IsTemporal(e.Kind) ||
+                    StackEffectRules.HasParameterKeys(e) || e.Kind==StackEffectKind.AnimatedFilmGrain))!=true);
+        if ((slice.VideoPrerollFrames != 0 && !flowOnlyHistory) ||
             (slice.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709) != VideoColourSpace.Rec709 ||
             Math.Abs(slice.Settings.AspectRatio - 16d / 9d) > .001 ||
             !slice.FrameRate.IsValid ||
             !NativeGpuExportService.IsFrameAligned(slice.DurationSeconds, slice.FrameRate) ||
-            TemporalVideoHistory.HasClockEffects(slice) ||
+            (TemporalVideoHistory.HasClockEffects(slice) && !flowOnlyHistory) ||
             !slice.Clips.Any(c => !c.IsAudio && !c.IsAdjustmentLayer && !c.IsStillImage))
             return null;
         foreach (var c in slice.Clips)
@@ -225,7 +229,8 @@ internal static class NativeGpuPrerender
                 c.VideoFadeIn != 0 || c.VideoFadeOut != 0 ||
                 c.Keyframes.Count != 0 ||
                 (c.SoftwareEffectStack ?? c.Effects.EffectStack)?.Any(e => e.Enabled &&
-                    (StackEffectRules.HasParameterKeys(e) || StackEffectRules.IsTemporal(e.Kind) ||
+                    (StackEffectRules.HasParameterKeys(e) || (StackEffectRules.IsTemporal(e.Kind) &&
+                        !(flowOnlyHistory && e.Kind==StackEffectKind.OpticalFlowMotionBlur)) ||
                         e.Kind is StackEffectKind.FilmGrain or StackEffectKind.AnimatedFilmGrain)) == true ||
                 c.ColourInfo is { } colour && (colour.Profile != VideoColourSpace.Rec709 ||
                     colour.BitDepth != 8 || colour.FullRange || colour.Rgb ||
@@ -234,9 +239,14 @@ internal static class NativeGpuPrerender
         }
         return slice with
         {
+            // Native shutter reconstructs its own history from the padded source.
+            // Worker emits only the requested output indices, not the lead frames.
+            DurationSeconds=slice.DurationSeconds+SequenceTimecode.SecondsAt(slice.VideoPrerollFrames,slice.FrameRate),
+            VideoPrerollFrames=0,
             Clips = slice.Clips.Select(c => c with
             {
-                SoftwareEffectStack = null, SoftwareEffectTimeOffset = 0
+                SoftwareEffectStack = null, SoftwareEffectTimeOffset = 0,
+                StableVideoClock=flowOnlyHistory?false:c.StableVideoClock
             }).ToArray()
         };
     }
@@ -281,7 +291,8 @@ internal static class NativeGpuPrerender
             var settings = new ExportSettings(destination, gpuEncode ? "auto" : "png",
                 segment.Width, segment.Height, bitrate);
             await NativeExportWorker.EncodeAsync(plan, candidate, settings, destination,
-                segment.FrameCount, null, token, maximum, transparent, gpuEncode).ConfigureAwait(false);
+                segment.FrameCount, null, token, maximum, transparent, gpuEncode,
+                firstFrame:segment.Slice.VideoPrerollFrames).ConfigureAwait(false);
             if (!File.Exists(destination) || new FileInfo(destination).Length > maximum)
                 throw new IOException("Native intermediate exceeded its disk allowance.");
             token.ThrowIfCancellationRequested();
