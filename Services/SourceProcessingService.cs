@@ -50,7 +50,7 @@ internal static class SourceProcessingService
     }
 
     public static string Video(SourceCorrection? correction, IEnumerable<StackEffect>? effects, int layer = 0, int bitDepth = 8, double pixelScale = 1) =>
-        ClipEffectFilterBuilder.ColourGrade(correction?.ToGrade()) +
+        ClipEffectFilterBuilder.ColourGrade(correction?.ToGrade(), bitDepth) +
         StackEffectFilterBuilder.Video(effects?.Where(e => !StackEffectRules.IsAudio(e.Kind)),
             layer, labelPrefix: "source", bitDepth: bitDepth, pixelScale: pixelScale);
 

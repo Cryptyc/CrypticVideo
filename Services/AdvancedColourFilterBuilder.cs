@@ -9,13 +9,18 @@ internal static class AdvancedColourFilterBuilder
         MissingLuts = new(StringComparer.OrdinalIgnoreCase);
     private static string N(double v) => ClipEffectFilterBuilder.Number(v);
 
-    public static string Build(ColorGrade? grade)
+    public static string Build(ColorGrade? grade, int bitDepth = 8)
     {
         if (grade is null || grade.IsNeutral) return "";
         if (!ColorGrade.IsValid(grade))
             throw new ArgumentOutOfRangeException(nameof(grade));
 
         var filters = "";
+        // Define the advanced SDR boundary explicitly. Both the software
+        // reference and the experimental native stages retain 16-bit RGB.
+        if (bitDepth == 8 && (!(grade.Wheels?.IsNeutral ?? true) ||
+            !(grade.Curves?.IsNeutral ?? true) || !string.IsNullOrEmpty(grade.CubeLutPath)))
+            filters += ",format=gbrap16le";
         if (grade.Wheels is { IsNeutral: false } wheels)
         {
             static (double r, double g, double b) Balance(ColorWheelValue? wheel)
@@ -47,11 +52,23 @@ internal static class AdvancedColourFilterBuilder
                 " 0.75/" + N(.75 + high) + " 1/1'";
             // FFmpeg's RGB spline curves are applied in the native filter;
             // each channel has fixed x positions, editable y offsets.
-            filters += ",curves=all=" +
+            filters += ",curves=master=" +
                 Points(curves.MasterLow, curves.MasterMid, curves.MasterHigh) +
                 ":red=" + Points(curves.RedLow, curves.RedMid, curves.RedHigh) +
                 ":green=" + Points(curves.GreenLow, curves.GreenMid, curves.GreenHigh) +
                 ":blue=" + Points(curves.BlueLow, curves.BlueMid, curves.BlueHigh);
+        }
+
+        // Secondary qualification sees the corrected image, before the creative LUT.
+        var secondaries = SecondaryColourSlots.Active(grade).ToArray();
+        if (secondaries.Length != 0)
+        {
+            // The production HDR clip boundary is already limited-range
+            // Rec.2020 YUV. An upstream RGB filter may require an explicit
+            // matrix when returning to this representation.
+            if (bitDepth == 10)
+                filters += ",scale=out_color_matrix=bt2020:out_range=tv,format=yuva444p10le";
+            filters += SecondaryColourFilterBuilder.BuildStack(secondaries, bitDepth);
         }
 
         if (!string.IsNullOrEmpty(grade.CubeLutPath))

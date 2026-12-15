@@ -203,8 +203,8 @@ internal static class GpuAdvancedPreparationService
             // advanced previews. Only the new HDR-monitor quality gets a
             // separate fingerprint, avoiding unnecessary re-encodes.
             CacheFormat = width == DefaultWidth && height == DefaultHeight
-                ? "gpu-advanced-phase5-v1"
-                : "gpu-advanced-hdr-monitor-v2",
+                ? "gpu-advanced-phase5-v2-colour"
+                : "gpu-advanced-hdr-monitor-v3-colour",
             Resolution = width == DefaultWidth && height == DefaultHeight
                 ? "960x540 SDR Rec709 H264 20Mbps"
                 : $"{width}x{height} SDR Rec709 H264 {bitrate / 1000}Mbps",

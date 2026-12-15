@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Security.Cryptography;
-using System.Text;
 
 namespace CrypticVideo.Services;
 
@@ -57,24 +56,30 @@ internal static class CubeLutService
 
     public static string Filter(string originalPath)
     {
-        var file = new FileInfo(originalPath);
-        if (!file.Exists || file.Length > MaxBytes)
-            throw new FileNotFoundException("The colour LUT is unavailable or too large.",
-                originalPath);
-        // Fast fingerprint of source identity & version, not the file
-        // bytes. A path with quote/comma/semicolon may be selected, but
-        // FFmpeg receives only a hex filename within the staging folder.
-        var signature = file.FullName + ":" + file.LastWriteTimeUtc.Ticks + ":" +
-            file.Length;
-        var digest = SHA256.HashData(Encoding.UTF8.GetBytes(signature));
-        var name = Convert.ToHexString(digest)[..32] + ".cube";
+        using var source = new FileStream(originalPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (source.Length <= 0 || source.Length > MaxBytes)
+            throw new InvalidDataException("The colour LUT is empty or too large.");
+        // Content identity prevents same-size/same-timestamp edits from
+        // producing a stale software reference during native parity.
+        var bytes = new byte[checked((int)source.Length)];
+        source.ReadExactly(bytes);
+        var name = Convert.ToHexString(SHA256.HashData(bytes)) + ".cube";
         var directory = Path.Combine(Path.GetTempPath(), "CrypticVideo", "ColourLuts");
         var destination = Path.Combine(directory, name);
         lock (Gate)
         {
             Directory.CreateDirectory(directory);
             if (!File.Exists(destination))
-                File.Copy(file.FullName, destination);
+            {
+                var temporary = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    File.WriteAllBytes(temporary, bytes);
+                    try { File.Move(temporary, destination); }
+                    catch (IOException) when (File.Exists(destination)) { }
+                }
+                finally { if (File.Exists(temporary)) File.Delete(temporary); }
+            }
         }
         var input = Path.GetFullPath(destination).Replace('\\', '/')
             .Replace(":", "\\:");

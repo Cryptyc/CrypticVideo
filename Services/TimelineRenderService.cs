@@ -682,7 +682,8 @@ internal static class TimelineRenderService
                 output.Append($",split=3[maskoriginal{layer}][maskcoverage{layer}][maskinput{layer}];[maskinput{layer}]null");
             output.Append(ClipEffectFilterBuilder.Preset(clip.Effects.EffectPreset));
             // Per-clip correction before compositing; preview and export share this path.
-            output.Append(ClipEffectFilterBuilder.ColourGrade(clip.Effects.Grade));
+            output.Append(ClipEffectFilterBuilder.ColourGrade(clip.Effects.Grade,
+                VideoColourManagement.Hdr(working) ? 10 : 8));
             // The new ordered stack runs after legacy style/base grade and
             // before transforms/compositing, preserving effect order.
             output.Append(StackEffectFilterBuilder.Video(clip.SoftwareEffectStack ?? clip.Effects.EffectStack,

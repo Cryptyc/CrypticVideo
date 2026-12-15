@@ -10,9 +10,9 @@ namespace CrypticVideo.Services;
 internal static class NativeGpuPrerender
 {
     internal const string OptInVariable = "CRYPTICVIDEO_EXPERIMENTAL_GPU_PRERENDER";
-    internal const string CachePolicyVersion = "gpu-preferred-png-sampled-sdr-v3";
+    internal const string CachePolicyVersion = "gpu-preferred-png-sampled-sdr-v3-advanced-grade-abi25";
     internal const string PlaybackOptInVariable = "CRYPTICVIDEO_EXPERIMENTAL_GPU_PRERENDER_PLAYBACK";
-    internal const string PlaybackPolicyVersion = "native-h264-playback-v1";
+    internal const string PlaybackPolicyVersion = "native-h264-playback-v1-advanced-grade-abi25";
     internal static bool PlaybackEnabled => Enabled &&
         string.Equals(Environment.GetEnvironmentVariable(PlaybackOptInVariable), "1", StringComparison.Ordinal);
     internal static bool Enabled => GpuWorkloadAdmission.Shared.NativeGpuAllowed &&

@@ -455,7 +455,7 @@ int wmain(int argc, wchar_t** argv) {
     GetEnvironmentVariableW(L"CV_GPU_CACHE_TEST_MODE",mode,32);
     const bool required=_wcsicmp(mode,L"optional")!=0;
     std::puts(required?"GPU cache qualification: REQUIRED":"GPU cache qualification: OPTIONAL (parity only if denied)");
-    if(cv_composite_abi()!=19) {
+    if(cv_composite_abi()!=25) {
         std::fputs("Phase 7 fidelity capture compositor ABI mismatch.\n",stderr);
         return 3;
     }
@@ -860,6 +860,48 @@ int wmain(int argc, wchar_t** argv) {
                         if(pass)for(size_t i=0;i<mid.size();i++)
                             if(std::abs(int(mid[i])-(int(lo[i])+int(hi[i]))*.5)>2) {pass=false;break;}
                         if(!pass){std::fputs("GPU endpoint animation blend failed.\n",stderr);result=50;}
+                    }
+                    if(result==0) {
+                        // HSL qualifier opcode: wrapped red -> green, then
+                        // green -> blue. Unselected quadrants and alpha stay
+                        // unchanged. Editing the descriptor must invalidate
+                        // a previously cached ordered effect result.
+                        LayerConstants p=neutral;
+                        p.advancedColour.w=1;
+                        p.ordered[0]={{32,0,350,20},{0,.2f,1,.05f},{0,1,120,1},{}};
+                        std::vector<unsigned char> filtered(bgra.size()), again(bgra.size());
+                        const auto capture=[&](std::vector<unsigned char>& pixels) {
+                            int active=0;
+                            return cv_composite_render(known,sourceTime,&p,0,&active)==0 &&
+                                active==1 && cv_composite_capture(known,0,pixels.data(),
+                                    static_cast<int>(pixels.size()))==0;
+                        };
+                        const auto pixel=[&](const std::vector<unsigned char>& pixels,int x,int y,int b,int g,int r) {
+                            const size_t i=(size_t(y)*960+x)*4;
+                            return std::abs(int(pixels[i])-b)<=4 && std::abs(int(pixels[i+1])-g)<=4 &&
+                                std::abs(int(pixels[i+2])-r)<=4 && pixels[i+3]==255;
+                        };
+                        bool pass=capture(filtered) && pixel(filtered,240,135,0,255,0) &&
+                            pixel(filtered,720,135,0,255,0) && pixel(filtered,240,405,255,0,0) &&
+                            pixel(filtered,720,405,0,255,255);
+                        p.ordered[1]={{32,0,120,20},{0,.2f,1,.05f},{0,1,120,1},{}};
+                        pass=pass && capture(again) && pixel(again,240,135,255,0,0) &&
+                            pixel(again,720,135,255,0,0) && pixel(again,720,405,0,255,255);
+                        p.ordered[1]={};
+                        pass=pass && capture(again) && again==filtered;
+                        // Sub-8-bit threshold regression: first pass lifts red
+                        // lightness from .5 to .501. The second qualifier
+                        // selects lightness > .5005, which an 8-bit-only
+                        // intermediate can round to the wrong side.
+                        p.ordered[0]={{32,.001f,0,20},{0,.2f,1,0},{0,1,0,1},{}};
+                        p.ordered[1]={{32,0,0,20},{0,.2f,1,0},{.5005f,1,120,1},{}};
+                        pass=pass && capture(again) && pixel(again,240,135,0,255,0);
+                        // Exercise all four fused descriptor positions.
+                        p.ordered[2]={{32,0,120,20},{0,.2f,1,0},{0,1,120,1},{}};
+                        p.ordered[3]={{32,0,240,20},{0,.2f,1,0},{0,1,120,1},{}};
+                        pass=pass && capture(again) && pixel(again,240,135,0,0,255);
+                        if(!pass) {std::fputs("Native HSL qualifier isolation/order/cache smoke failed.\n",stderr);result=51;}
+                        else std::puts("Native HSL qualifier isolation/order/cache smoke PASSED.");
                     }
                     if(result==0) {
                         // The exact same native GPU pixel shader must support

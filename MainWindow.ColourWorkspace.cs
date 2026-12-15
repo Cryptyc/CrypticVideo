@@ -27,7 +27,7 @@ public partial class MainWindow
         _workspaceResetCurves, _workspaceResetAdvanced, _workspaceResetGrade;
     private ComboBox? _workspaceCurveChannel;
     private ColorCurvesView? _workspaceCurve;
-    private readonly Dictionary<string, (Slider Slider, TextBlock Label)>
+    private readonly Dictionary<string, (Slider Slider, TextBlock Label, Func<ColorGrade, double> Read)>
         _workspaceGradeSliders = new();
     private readonly Dictionary<int, (ColorWheelView Wheel, Slider Level, TextBlock Value)>
         _workspaceWheels = new();
@@ -83,7 +83,9 @@ public partial class MainWindow
                 {
                     Curves = clip.Grade.Curves,
                     Wheels = clip.Grade.Wheels,
-                    CubeLutPath = clip.Grade.CubeLutPath
+                    CubeLutPath = clip.Grade.CubeLutPath,
+                    Secondary = clip.Grade.Secondary,
+                    AdditionalSecondaries = clip.Grade.AdditionalSecondaries
                 };
             ApplyWorkspaceGrade(clip, grade);
         };
@@ -243,6 +245,8 @@ public partial class MainWindow
             FontSize = 10
         });
 
+        body.Children.Add(BuildSecondaryColourPanel());
+
         body.Children.Add(SectionTitle("3D LUT · .CUBE"));
         _workspaceLutName = new TextBlock
         {
@@ -265,7 +269,7 @@ public partial class MainWindow
             Orientation = Orientation.Horizontal, Spacing = 6,
             Children = { import, _workspaceRemoveLut }
         });
-        var resetAdvanced = new Button { Content = "Reset curves, wheels and LUT" };
+        var resetAdvanced = new Button { Content = "Reset curves, wheels, secondary and LUT" };
         _workspaceResetAdvanced = resetAdvanced;
         resetAdvanced.Click += (_, _) =>
         {
@@ -273,7 +277,7 @@ public partial class MainWindow
             if (clip is not null)
                 ApplyWorkspaceGrade(clip, clip.Grade with
                 {
-                    Curves = null, Wheels = null, CubeLutPath = null
+                    Curves = null, Wheels = null, CubeLutPath = null, Secondary = null, AdditionalSecondaries = null
                 });
         };
         body.Children.Add(resetAdvanced);
@@ -362,7 +366,7 @@ public partial class MainWindow
             Foreground = Brush.Parse("#C4D4E9")
         });
         body.Children.Add(row);
-        _workspaceGradeSliders[title] = (slider, label);
+        _workspaceGradeSliders[title] = (slider, label, read);
         slider.ValueChanged += (_, _) =>
         {
             label.Text = slider.Value.ToString("0.00");
@@ -379,13 +383,16 @@ public partial class MainWindow
 
     private void SetWorkspaceGrade(Func<ColorGrade, ColorGrade> transform)
     {
-        if (_updatingEffects) return;
+        if (_updatingEffects || _syncSecondaryControls) return;
         var clip = ColorTarget();
         if (clip is null) return;
-        var next = transform(clip.Grade);
+        var previous = clip.Grade;
+        var next = transform(previous);
         if (next == clip.Grade) return;
         BeginEffectEdit();
         clip.Grade = next with { Look = ColorLook.Custom };
+        if (next.Secondary != previous.Secondary || next.AdditionalSecondaries != previous.AdditionalSecondaries)
+            SyncSecondaryColourPanel(clip.Grade, true);
         MarkDirty();
         QueueEffectRefresh(clip);
     }
@@ -451,20 +458,14 @@ public partial class MainWindow
             _workspaceGradeEnabled.IsEnabled = editable;
             _workspaceGradeEnabled.IsChecked = grade.Enabled;
         }
-        foreach (var (name, controls) in _workspaceGradeSliders)
+        foreach (var controls in _workspaceGradeSliders.Values)
         {
-            var value = name switch
-            {
-                "Exposure" => grade.Exposure, "Contrast" => grade.Contrast,
-                "Saturation" => grade.Saturation, "Vibrance" => grade.Vibrance,
-                "Gamma" => grade.Gamma, "Temperature" => grade.Temperature,
-                "Tint" => grade.Tint, "Shadows" => grade.Shadows,
-                "Highlights" => grade.Highlights, _ => 0
-            };
+            var value = controls.Read(grade);
             controls.Slider.IsEnabled = editable;
             controls.Slider.Value = value;
             controls.Label.Text = value.ToString("0.00");
         }
+        SyncSecondaryColourPanel(grade, editable);
         var wheels = grade.Wheels ?? new ThreeWayWheels();
         foreach (var (index, controls) in _workspaceWheels)
         {
@@ -497,6 +498,7 @@ public partial class MainWindow
             _workspaceResetAdvanced.IsEnabled = editable &&
                 (!(grade.Curves?.IsNeutral ?? true) ||
                  !(grade.Wheels?.IsNeutral ?? true) ||
+                 grade.Secondary is not null || grade.AdditionalSecondaries is not null ||
                  !string.IsNullOrEmpty(grade.CubeLutPath));
         if (_workspaceResetGrade is not null)
             _workspaceResetGrade.IsEnabled = editable &&

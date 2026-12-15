@@ -24,7 +24,7 @@ internal static class AdjustmentLayerFilterBuilder
             throw new ArgumentException("Adjustment intensity must be between zero and one.");
 
         var chain = ClipEffectFilterBuilder.Preset(clip.Effects.EffectPreset) +
-            ClipEffectFilterBuilder.ColourGrade(clip.Effects.Grade) +
+            ClipEffectFilterBuilder.ColourGrade(clip.Effects.Grade, bitDepth) +
             StackEffectFilterBuilder.Video(clip.SoftwareEffectStack ?? clip.Effects.EffectStack,
                 layer, clip.SoftwareEffectTimeOffset, bitDepth: bitDepth, pixelScale: pixelScale);
         // Avoid conversion of neutral layers; no visual effect is produced.

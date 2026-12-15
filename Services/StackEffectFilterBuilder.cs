@@ -106,7 +106,7 @@ internal static class StackEffectFilterBuilder
         StackEffectKind.Gamma => ",eq=gamma=" + N(a),
         StackEffectKind.Vibrance => Math.Abs(a) < 1e-6 ? "" :
             ",vibrance=intensity=" + N(a),
-        StackEffectKind.ColourLook => Look(effect.Grade!, a),
+        StackEffectKind.ColourLook => Look(effect.Grade!, a, bitDepth),
         _ => ExpandedVideoEffectFilters.Build(effect, a, name, timeOffset, bitDepth, pixelScale)
     };
 
@@ -125,7 +125,7 @@ internal static class StackEffectFilterBuilder
             ":bg=" + N(V(0, .534)) + ":bb=" + N(V(1, .131));
     }
 
-    private static string Look(ColorGrade grade, double strength)
+    private static string Look(ColorGrade grade, double strength, int bitDepth)
     {
         if (strength <= 0 || grade.IsNeutral) return "";
         // Blend towards neutral across the colour parameters, not the
@@ -143,7 +143,7 @@ internal static class StackEffectFilterBuilder
             Highlights = grade.Highlights * strength,
             Vibrance = grade.Vibrance * strength
         };
-        return ClipEffectFilterBuilder.ColourGrade(mixed);
+        return ClipEffectFilterBuilder.ColourGrade(SecondaryColourSlots.Scale(grade, mixed, strength), bitDepth);
     }
 
     public static string Audio(IEnumerable<StackEffect>? effects)

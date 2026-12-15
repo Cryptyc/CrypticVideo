@@ -199,6 +199,63 @@ internal static class GpuAdvancedContractTests
             orderedFrame.Effect0.X == 10 && orderedFrame.Effect1.X == 17 &&
             orderedFrame.Effect1.Z == 8 && orderedFrame.Effect2.X == 15 &&
             orderedFrame.Effect3.X == 18, "Ordered native effect passes preserve stack order and radius.");
+        var qualifierGrade = SecondaryColourSlots.With(new ColorGrade(Secondary:
+            new SecondaryColourCorrection(Hue: 350, HueShift: 120)), 2,
+            new SecondaryColourCorrection(Hue: 120, HueShift: 120));
+        var qualified = ordered with { Effects = ordered.Effects with { Grade = qualifierGrade } };
+        var qualifiedPlan = GpuCompositePlan.Build(Sequence(qualified), Array.Empty<MediaAsset>());
+        var qualifierFrame = qualifiedPlan.Evaluate(2).Layers[0];
+        Require(qualifierFrame.AdvancedColour.W == 1 &&
+            qualifierFrame.OrderedStack[0].Value.X == 32 &&
+            qualifierFrame.OrderedStack[1].Value.Z == 120 &&
+            qualifierFrame.OrderedStack[2].Value.X == 10,
+            "Native HSL qualifiers must precede the ordinary stack in slot order.");
+        var mixed = GpuCompositePlan.Build(Sequence(qualified with { Effects = qualified.Effects with {
+            Grade = qualifierGrade with { Exposure = .3 } }}), Array.Empty<MediaAsset>()).Evaluate(2).Layers[0];
+        Require(Math.Abs(mixed.Colour.Y-.3f)<1e-5 && mixed.OrderedStack[0].Value.X==32,
+            "Supported primary correction must precede native secondaries.");
+        var secondaryLook = StackEffectRules.Create(StackEffectKind.ColourLook, qualifierGrade) with { Amount = .5 };
+        var lookSecondaryFrame = GpuCompositePlan.Build(Sequence(qualified with { Effects = qualified.Effects with {
+            EffectStack = new[] { secondaryLook, StackEffectRules.Create(StackEffectKind.Vignette) } }}),
+            Array.Empty<MediaAsset>()).Evaluate(2).Layers[0];
+        Require(lookSecondaryFrame.OrderedStack[2].Value.X == 27 &&
+            lookSecondaryFrame.OrderedStack[3].Value.X == 32 &&
+            lookSecondaryFrame.OrderedStack[3].Second.Z == 60 &&
+            lookSecondaryFrame.OrderedStack[4].Value.X == 32 &&
+            lookSecondaryFrame.OrderedStack[5].Value.X == 10,
+            "Static Colour Look secondary slots must follow its own primary pass and scale with look strength.");
+        var curveDescriptor=NativeAdvancedGrade.Curves(new RgbCurves(MasterMid:.07,RedHigh:-.03,BlueLow:.02));
+        Require(curveDescriptor.Value.X==34 && Math.Abs(curveDescriptor.Value.Z-.07f)<1e-6 &&
+            Math.Abs(curveDescriptor.First.Z+.03f)<1e-6 && Math.Abs(curveDescriptor.Flags.Y-.02f)<1e-6,
+            "Native curve descriptor preserves master and all channels.");
+        var wheelDescriptor=NativeAdvancedGrade.Wheels(new ThreeWayWheels(Gain:new ColorWheelValue(X:.5)));
+        Require(wheelDescriptor.Value.X==33 && wheelDescriptor.Flags.Y>0 && wheelDescriptor.Flags.Z<0 &&
+            wheelDescriptor.Flags.W<0, "Native gain wheel preserves all channels.");
+        var advancedGrade=qualifierGrade with { Curves=new RgbCurves(MasterMid:.06),
+            Wheels=new ThreeWayWheels(Lift:new ColorWheelValue(Level:.1)) };
+        bool advancedPreviewRefused=false;
+        try { GpuCompositePlan.Build(Sequence(qualified with { Effects=qualified.Effects with { Grade=advancedGrade } }),
+            Array.Empty<MediaAsset>()); }
+        catch(NotSupportedException){advancedPreviewRefused=true;}
+        Require(advancedPreviewRefused,"Unqualified native advanced grading must not silently enter live preview.");
+        string lutFixture=Path.Combine(Path.GetTempPath(),"cv-lut-"+Guid.NewGuid().ToString("N")+".cube");
+        try
+        {
+            File.WriteAllText(lutFixture,"LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n");
+            var lut=NativeAdvancedGrade.StageLut(lutFixture);
+            var same=NativeAdvancedGrade.StageLut(lutFixture);
+            Require(lut.Value.X==35 && lut.Value.Y==2 && lut.First==same.First && lut.Second==same.Second,
+                "Native LUT content identity is stable.");
+            var stages=NativeAdvancedGrade.Stages(advancedGrade with { CubeLutPath=lutFixture },1,
+                new Dictionary<string,GpuOrderedEffect>{{lutFixture,lut}}).ToArray();
+            Require(stages.Select(s=>s.Value.X).SequenceEqual(new float[]{33,34,32,32,35}),
+                "Native advanced stages must preserve wheels, curves, secondary and LUT order.");
+            File.AppendAllText(lutFixture,"0 0 0\n");
+            bool badLut=false;
+            try{NativeAdvancedGrade.StageLut(lutFixture);}catch(NotSupportedException){badLut=true;}
+            Require(badLut,"Malformed native LUT must fail closed.");
+        }
+        finally {File.Delete(lutFixture);}
         var effectMasked=ordered with { Effects=ordered.Effects with {
             Masks=new[]{new ClipMask("fx", Application:MaskApplication.Effects)} }};
         Require(GpuCompositePlan.Build(Sequence(effectMasked),Array.Empty<MediaAsset>()).Layers[0].OrderedEffects,
@@ -480,6 +537,17 @@ internal static class GpuAdvancedContractTests
                 catch(NotSupportedException){gradeRefused=true;}
                 Require(gradeRefused,"Live HDR rejects unqualified grading");
                 Require(gradedPlan.Layers[0].OrderedEffects,"HDR delivery retains ordered grade and effect stages");
+                var secondaryHdr = new ColorGrade(Secondary: new SecondaryColourCorrection(HueShift: 120));
+                foreach (var effects in new[] { new ClipEffects(Grade: secondaryHdr),
+                    new ClipEffects(EffectStack: new[] { StackEffectRules.Create(StackEffectKind.ColourLook, secondaryHdr) }) })
+                {
+                    var candidate=Sequence(clip with {Effects=effects}) with {ColourSettings=sequence.ColourSettings};
+                    bool refused=false;
+                    try { GpuCompositePlan.Build(candidate,new[]{asset},nativeHdr:true,
+                        deliveryCanvas:true,deliveryWidth:1920,deliveryHeight:1080); }
+                    catch(NotSupportedException){refused=true;}
+                    Require(refused,"Unqualified base and stacked HDR secondaries must fail closed.");
+                }
                 var hdrAdjustment=adjustment with {Effects=new ClipEffects(
                     Grade:new ColorGrade(Enabled:true,Saturation:.75)),
                     Keyframes=Array.Empty<ClipKeyframe>(),VideoTransition=VideoTransitionKind.None,

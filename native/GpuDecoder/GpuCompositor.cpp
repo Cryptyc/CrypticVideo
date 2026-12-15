@@ -44,6 +44,9 @@
 #include <atomic>
 #include <limits>
 #include <new>
+#include <bcrypt.h>
+#include <filesystem>
+#include <fstream>
 using Microsoft::WRL::ComPtr;
 #include "GpuExportEncoder.h"
 #include "GpuScopes.h"
@@ -101,6 +104,7 @@ Texture2D BaseImage  : register(t0);
 Texture2D LayerImage : register(t1);
 Texture2D<float2> MaskImage : register(t2);
 Texture2D OriginalImage : register(t4);
+Texture3D<float4> GradeLut : register(t5);
 Buffer<float4> MaskBank : register(t3);
 SamplerState LinearSampler : register(s0);
 cbuffer Params : register(b0) {
@@ -444,6 +448,79 @@ float4 DiffusionSample(float2 uv,float2 axis,float sigma) {
     }
     return sum/total;
 }
+float QualifierRange(float x,float lo,float hi,float feather) {
+    if(feather<=0) return x>=lo && x<=hi ? 1.0 : 0.0;
+    return min(lo==0 ? 1.0 : saturate((x-lo+feather)/feather),
+               hi==1 ? 1.0 : saturate((hi-x+feather)/feather));
+}
+float3 QualifierSecondary(float3 rgb,float4 effect,float4 q,float4 correction) {
+    float hi=max(rgb.r,max(rgb.g,rgb.b)),lo=min(rgb.r,min(rgb.g,rgb.b));
+    float d=hi-lo,light=(hi+lo)*.5;
+    float sat=d>0 ? saturate(d/max(.000001,1-abs(2*light-1))) : 0;
+    float hue=0;
+    if(d>0) hue=fmod(360+60*(hi==rgb.r ? (rgb.g-rgb.b)/d :
+        hi==rgb.g ? 2+(rgb.b-rgb.r)/d : 4+(rgb.r-rgb.g)/d),360.0);
+    float distance=abs(hue-effect.z);
+    distance=min(distance,360-distance);
+    float weight=effect.w>=180 ? 1.0 : q.x<=0 ?
+        (distance<=effect.w ? 1.0 : 0.0) : saturate((effect.w+q.x-distance)/q.x);
+    weight*=QualifierRange(sat,q.y,q.z,q.w)*QualifierRange(light,correction.x,correction.y,q.w);
+    light=saturate(light+effect.y);
+    sat=saturate(sat*correction.w);
+    hue=fmod(hue+correction.z+360,360.0);
+    float3 k=fmod(float3(0,8,4)+hue/30,12.0);
+    float3 changed=light-sat*min(light,1-light)*clamp(min(k-3,9-k),-1,1);
+    return saturate(lerp(rgb,changed,weight));
+}
+// Natural cubic interpolation for the fixed five grading knots.
+float GradeCurve(float input,float3 offsets) {
+    float code=round(saturate(input)*65535);
+    if(code>=65535)return 1;
+    float3 second=float3(offsets.y-2*offsets.x,offsets.x+offsets.z-2*offsets.y,offsets.y-2*offsets.z);
+    float3 m=float3(dot(second,float3(15,-4,1)),dot(second,float3(-4,16,-4)),dot(second,float3(1,-4,15)))/56;
+    int segment=code>=49151?3:code>=32767?2:code>=16383?1:0;
+    float start=segment==3?49151:segment==2?32767:segment==1?16383:0;
+    float t=(code-start)*4/65535,a=1-t;
+    float y0=segment==0?0:segment==1?.25+offsets.x:segment==2?.5+offsets.y:.75+offsets.z;
+    float y1=segment==0?.25+offsets.x:segment==1?.5+offsets.y:segment==2?.75+offsets.z:1;
+    float m0=segment==0?0:segment==1?m.x:segment==2?m.y:m.z;
+    float m1=segment==0?m.x:segment==1?m.y:segment==2?m.z:0;
+    return floor(saturate(a*y0+t*y1+(a*a*a-a)*m0+(t*t*t-t)*m1)*65535)/65535;
+}
+float3 GradeWheels(float3 rgb,float3 lift,float3 mid,float3 gain) {
+    float l=max(rgb.r,max(rgb.g,rgb.b))+min(rgb.r,min(rgb.g,rgb.b));
+    float a=saturate((.333-l)*4+.5),b=saturate((l-.333)*4+.5)*saturate((1-l-.333)*4+.5),
+        c=saturate((l+.333-1)*4+.5);
+    return round(saturate(rgb+.7*(a*lift+b*mid+c*gain))*65535)/65535;
+}
+float3 GradeCube(float3 rgb) {
+    uint w,h,d; GradeLut.GetDimensions(w,h,d);
+    float3 p=saturate(rgb)*(w-1);
+    int3 lo=(int3)floor(p),hi=min(lo+1,int3(w-1,h-1,d-1));
+    float3 f=frac(p);
+    float3 c0=GradeLut.Load(int4(lo,0)).rgb, c7=GradeLut.Load(int4(hi,0)).rgb;
+    float3 ca,cb; float first,middle,last;
+    if(f.x>=f.y && f.y>=f.z) {
+        ca=GradeLut.Load(int4(hi.x,lo.y,lo.z,0)).rgb;cb=GradeLut.Load(int4(hi.x,hi.y,lo.z,0)).rgb;
+        first=f.x;middle=f.y;last=f.z;
+    } else if(f.x>=f.z && f.z>=f.y) {
+        ca=GradeLut.Load(int4(hi.x,lo.y,lo.z,0)).rgb;cb=GradeLut.Load(int4(hi.x,lo.y,hi.z,0)).rgb;
+        first=f.x;middle=f.z;last=f.y;
+    } else if(f.z>=f.x && f.x>=f.y) {
+        ca=GradeLut.Load(int4(lo.x,lo.y,hi.z,0)).rgb;cb=GradeLut.Load(int4(hi.x,lo.y,hi.z,0)).rgb;
+        first=f.z;middle=f.x;last=f.y;
+    } else if(f.y>=f.x && f.x>=f.z) {
+        ca=GradeLut.Load(int4(lo.x,hi.y,lo.z,0)).rgb;cb=GradeLut.Load(int4(hi.x,hi.y,lo.z,0)).rgb;
+        first=f.y;middle=f.x;last=f.z;
+    } else if(f.y>=f.z && f.z>=f.x) {
+        ca=GradeLut.Load(int4(lo.x,hi.y,lo.z,0)).rgb;cb=GradeLut.Load(int4(lo.x,hi.y,hi.z,0)).rgb;
+        first=f.y;middle=f.z;last=f.x;
+    } else {
+        ca=GradeLut.Load(int4(lo.x,lo.y,hi.z,0)).rgb;cb=GradeLut.Load(int4(lo.x,hi.y,hi.z,0)).rgb;
+        first=f.z;middle=f.y;last=f.x;
+    }
+    return floor(saturate(c0+(ca-c0)*first+(cb-ca)*middle+(c7-cb)*last)*65535)/65535;
+}
 float4 PSStack(VSOut i):SV_TARGET {
     float2 uv=i.uv;
     float2 texel=1.0/MaskControl.zw;
@@ -453,6 +530,22 @@ float4 PSStack(VSOut i):SV_TARGET {
     int kind=(int)effect.x;
     float amount=effect.y;
     float4 original=LayerImage.Sample(LinearSampler,uv);
+    if(Operation.w==33)return float4(GradeWheels(original.rgb,Polygon[1].xyz,Polygon[2].xyz,Polygon[3].yzw),original.a);
+    if(Operation.w==34) {
+        float3 rgb=float3(GradeCurve(original.r,Polygon[1].xyz),GradeCurve(original.g,Polygon[2].xyz),GradeCurve(original.b,Polygon[3].yzw));
+        return float4(GradeCurve(rgb.r,Polygon[0].yzw),GradeCurve(rgb.g,Polygon[0].yzw),GradeCurve(rgb.b,Polygon[0].yzw),original.a);
+    }
+    if(Operation.w==35)return float4(GradeCube(original.rgb),original.a);
+    if(Operation.w==32) {
+        float3 rgb=original.rgb;
+        // Match the 16-bit reference boundary after each ordered slot.
+        if(Operation.z>=1)rgb=round(QualifierSecondary(rgb,Polygon[0],Polygon[1],Polygon[2])*65535)/65535;
+        if(Operation.z>=2)rgb=round(QualifierSecondary(rgb,Polygon[3],Polygon[4],Polygon[5])*65535)/65535;
+        if(Operation.z>=3)rgb=round(QualifierSecondary(rgb,Polygon[6],Polygon[7],Effects[0])*65535)/65535;
+        if(Operation.z>=4)rgb=round(QualifierSecondary(rgb,Effects[1],Effects[2],Effects[3])*65535)/65535;
+        return float4(rgb,original.a);
+    }
+    if(kind==32)return float4(QualifierSecondary(original.rgb,effect,Polygon[0],Polygon[1]),original.a);
     if(kind==31)return lerp(BaseImage.Sample(LinearSampler,uv),original,amount);
     if(kind==30) {
         // Internal history accumulation: running weighted mean in FP16.
@@ -1501,6 +1594,14 @@ class Compositor {
     static constexpr uint64_t kEffectCacheBytes=64ull*1024*1024;
     static constexpr int kEffectCacheLimit=2;
     std::array<RenderTexture, 4> _effectScratch;
+    struct GradeLutEntry {
+        std::array<uint16_t,8> key{};
+        int size{};
+        uint64_t used{};
+        ComPtr<ID3D11ShaderResourceView> view;
+    };
+    std::array<GradeLutEntry,8> _gradeLuts;
+    uint64_t _gradeLutClock{};
     struct DeliveryScratch {
         std::array<RenderTexture,4> effects;
         RenderTexture mask,normalized;
@@ -1508,6 +1609,8 @@ class Compositor {
     };
     std::array<DeliveryScratch,kMaxStages> _deliveryScratch;
     static constexpr uint64_t kDeliveryScratchBytes=128ull*1024*1024;
+    static constexpr uint64_t kOrderedScratchBytes=256ull*1024*1024;
+    static constexpr DXGI_FORMAT kOrderedFormat=DXGI_FORMAT_R16G16B16A16_UNORM;
     std::array<RenderTexture, 2> _historyScratch;
     struct HistoryFrame {
         RenderTexture raster;
@@ -1802,7 +1905,7 @@ class Compositor {
         int required=params.spatialEffects.x>0?3:2;
         for(const auto& entry:params.ordered) {
             if(entry.value.x==0)continue;
-            if(entry.flags.x==1)required=4;
+            if(entry.flags.x==1 || entry.value.x==36)required=4;
             const auto op=entry.value.x;
             if(op==8 || op==17 || op==18 || op==23 || op==25)
                 required=std::max(required,3);
@@ -1833,7 +1936,7 @@ class Compositor {
                 // Reserve room for required effect/composite targets before
                 // admitting optional history cache storage.
                 uint64_t reserve=frameBytes;
-                for(const auto& scratch:_effectScratch)if(!scratch.texture)reserve+=frameBytes;
+                for(const auto& scratch:_effectScratch)if(!scratch.texture)reserve+=frameBytes*2;
                 for(const auto& scratch:_pingpong)if(!scratch.texture)reserve+=frameBytes*2;
                 CheckNewScratchBytes(reserve);
                 InitTarget(frame->raster,false);
@@ -2189,7 +2292,7 @@ class Compositor {
     void PlanEffects(const double* times,const LayerConstants* layers,
         bool scopeRequested,std::array<bool,kMaxStages>& wanted,
         std::array<bool,kMaxStages>& hits) {
-        const auto bytes=uint64_t(_width)*_height*4;
+        const auto bytes=uint64_t(_width)*_height*8;
         const auto reserve=PrefixReserve(layers,times,scopeRequested);
         if(_scrubAdmissionDisabled || _hdrProfile || _exportEncoder ||
             !_metrics.budgetBytes ||
@@ -2239,12 +2342,12 @@ class Compositor {
 
     void AllocateEffectCache(const double* times,const LayerConstants* layers,
         bool scopeRequested,int reuse,std::array<bool,kMaxStages>& wanted) {
-        const auto bytes=uint64_t(_width)*_height*4;
+        const auto bytes=uint64_t(_width)*_height*8;
         for(int i=reuse+1;i<Count();++i)if(wanted[i] && !_effectCache[i].raster.texture) {
             try {
                 CheckNewScratchBytes(bytes+PrefixReserve(layers,times,scopeRequested));
                 if(!_metrics.budgetBytes) {wanted[i]=false;continue;}
-                InitTarget(_effectCache[i].raster,false);
+                InitTarget(_effectCache[i].raster,false,kOrderedFormat);
             } catch(...) {
                 DropEffectCheckpoint(i);
                 wanted[i]=false;
@@ -2273,6 +2376,7 @@ class Compositor {
     }
     void DropEffectScratch() noexcept {
         DropDeliveryScratch();
+        for(auto& lut:_gradeLuts)lut=GradeLutEntry{};
         for(auto& surface:_effectScratch) {
             if(surface.texture) ++_textureEvictions;
             surface=RenderTexture{};
@@ -2523,6 +2627,114 @@ class Compositor {
         _context->OMSetRenderTargets(1,&target,nullptr);
     }
 
+    ID3D11ShaderResourceView* GradeLutView(const LayerConstants::OrderedEffect& entry) {
+        if(!std::isfinite(entry.value.y)||entry.value.y<2||entry.value.y>64||entry.value.y!=std::floor(entry.value.y))
+            throw std::runtime_error("Invalid native grade LUT size.");
+        int size=static_cast<int>(entry.value.y);
+        const float words[]={entry.first.x,entry.first.y,entry.first.z,entry.first.w,
+            entry.second.x,entry.second.y,entry.second.z,entry.second.w};
+        std::array<uint16_t,8> key{};
+        const wchar_t digits[]=L"0123456789ABCDEF";
+        std::wstring name;
+        for(int i=0;i<8;i++) {
+            if(!std::isfinite(words[i]) || words[i]<0 || words[i]>65535 || words[i]!=std::floor(words[i]))
+                throw std::runtime_error("Invalid native grade LUT digest.");
+            key[i]=static_cast<uint16_t>(words[i]);
+            for(int shift=12;shift>=0;shift-=4)name+=digits[(key[i]>>shift)&15];
+        }
+        if(size<2 || size>64 || entry.value.y!=size)throw std::runtime_error("Invalid native grade LUT size.");
+        for(auto& item:_gradeLuts)if(item.view && item.key==key && item.size==size) {
+            item.used=++_gradeLutClock;return item.view.Get();
+        }
+        std::array<wchar_t,32768> temp{};
+        DWORD length=GetTempPathW(static_cast<DWORD>(temp.size()),temp.data());
+        if(!length || length>=temp.size())throw std::runtime_error("Cannot resolve native LUT cache.");
+        const auto path=std::filesystem::path(temp.data())/L"CrypticVideo"/L"NativeGradeLuts"/(name+L".rgba32");
+        const size_t bytes=size_t(size)*size*size*sizeof(Float4);
+        std::vector<Float4> data(size_t(size)*size*size);
+        std::ifstream file(path,std::ios::binary);
+        if(!file.read(reinterpret_cast<char*>(data.data()),static_cast<std::streamsize>(bytes)) ||
+            file.peek()!=std::char_traits<char>::eof())
+            throw std::runtime_error("Missing or malformed native grade LUT resource.");
+        // Verify content, not only path/mtime. A stale or corrupted staged
+        // asset must fail closed before the native renderer uses it.
+        BCRYPT_ALG_HANDLE algorithm=nullptr;
+        if(BCryptOpenAlgorithmProvider(&algorithm,BCRYPT_SHA256_ALGORITHM,nullptr,0)<0)
+            throw std::runtime_error("Cannot verify native grade LUT identity.");
+        std::array<unsigned char,32> digest{};
+        const auto status=BCryptHash(algorithm,nullptr,0,reinterpret_cast<PUCHAR>(data.data()),
+            static_cast<ULONG>(bytes),digest.data(),static_cast<ULONG>(digest.size()));
+        BCryptCloseAlgorithmProvider(algorithm,0);
+        if(status<0)throw std::runtime_error("Native grade LUT digest failed.");
+        for(int i=0;i<8;i++)if(key[i]!=(uint16_t(digest[2*i])*256+digest[2*i+1]))
+            throw std::runtime_error("Native grade LUT content changed.");
+        for(const auto& v:data)if(!std::isfinite(v.x)||!std::isfinite(v.y)||!std::isfinite(v.z)||
+            v.x< -2||v.x>2||v.y< -2||v.y>2||v.z< -2||v.z>2||v.w!=1)
+            throw std::runtime_error("Invalid native grade LUT sample.");
+        auto* victim=&*std::min_element(_gradeLuts.begin(),_gradeLuts.end(),
+            [](const GradeLutEntry& a,const GradeLutEntry& b){return a.used<b.used;});
+        *victim=GradeLutEntry{};
+        CheckNewScratchBytes(bytes);
+        D3D11_TEXTURE3D_DESC description{};
+        description.Width=description.Height=description.Depth=static_cast<UINT>(size);
+        description.MipLevels=1;description.Format=DXGI_FORMAT_R32G32B32A32_FLOAT;
+        description.Usage=D3D11_USAGE_IMMUTABLE;description.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA initial{data.data(),static_cast<UINT>(size*sizeof(Float4)),static_cast<UINT>(size*size*sizeof(Float4))};
+        ComPtr<ID3D11Texture3D> texture;
+        Check(_device->CreateTexture3D(&description,&initial,&texture),"Cannot allocate native grade LUT");
+        Check(_device->CreateShaderResourceView(texture.Get(),nullptr,&victim->view),"Cannot create native grade LUT view");
+        victim->key=key;victim->size=size;victim->used=++_gradeLutClock;
+        return victim->view.Get();
+    }
+    void DrawAdvancedGradePass(ID3D11ShaderResourceView* input,const RenderTexture& output,
+        const LayerConstants::OrderedEffect& entry) {
+        std::array<Float4,22> header{};
+        header[9].w=entry.value.x;
+        header[10]=entry.value;header[11]=entry.first;header[12]=entry.second;header[13]=entry.flags;
+        D3D11_TEXTURE2D_DESC dimensions{};output.texture->GetDesc(&dimensions);
+        header[5].z=static_cast<float>(dimensions.Width);header[5].w=static_cast<float>(dimensions.Height);
+        auto* lut=entry.value.x==35?GradeLutView(entry):nullptr;
+        _context->PSSetShader(_stackPs.Get(),nullptr,0);
+        _context->UpdateSubresource(_constants.Get(),0,nullptr,header.data(),0,0);
+        _context->PSSetConstantBuffers(0,1,_constants.GetAddressOf());
+        _context->PSSetSamplers(0,1,_sampler.GetAddressOf());
+        _context->PSSetShaderResources(1,1,&input);
+        _context->PSSetShaderResources(5,1,&lut);
+        _context->OMSetRenderTargets(1,output.target.GetAddressOf(),nullptr);
+        _context->Draw(3,0);
+        ID3D11ShaderResourceView* empty=nullptr;
+        _context->PSSetShaderResources(1,1,&empty);_context->PSSetShaderResources(5,1,&empty);
+        ID3D11RenderTargetView* target=nullptr;_context->OMSetRenderTargets(1,&target,nullptr);
+    }
+
+    void DrawSecondaryPass(ID3D11ShaderResourceView* input,const RenderTexture& output,
+        const LayerConstants::OrderedEffect* entries,int count) {
+        std::array<Float4,22> header{};
+        D3D11_TEXTURE2D_DESC dimensions{};
+        output.texture->GetDesc(&dimensions);
+        header[5].z=static_cast<float>(dimensions.Width);
+        header[5].w=static_cast<float>(dimensions.Height);
+        header[9].z=static_cast<float>(count);
+        header[9].w=32;
+        for(int k=0;k<count;k++) {
+            header[10+3*k]=entries[k].value;
+            header[11+3*k]=entries[k].first;
+            header[12+3*k]=entries[k].second;
+        }
+        _context->PSSetShader(_stackPs.Get(),nullptr,0);
+        _context->UpdateSubresource(_constants.Get(),0,nullptr,header.data(),0,0);
+        _context->PSSetConstantBuffers(0,1,_constants.GetAddressOf());
+        _context->PSSetSamplers(0,1,_sampler.GetAddressOf());
+        ID3D11ShaderResourceView* inputs[]={nullptr,input};
+        _context->PSSetShaderResources(0,2,inputs);
+        _context->OMSetRenderTargets(1,output.target.GetAddressOf(),nullptr);
+        _context->Draw(3,0);
+        ID3D11ShaderResourceView* empty[]={nullptr,nullptr};
+        _context->PSSetShaderResources(0,2,empty);
+        ID3D11RenderTargetView* target=nullptr;
+        _context->OMSetRenderTargets(1,&target,nullptr);
+    }
+
     ID3D11ShaderResourceView* OrderedEffects(ID3D11ShaderResourceView* input,
         const LayerConstants& params,DeliveryScratch* deliveryScratch=nullptr,float pixelScale=0) {
         const bool delivery=deliveryScratch!=nullptr;
@@ -2543,11 +2755,42 @@ class Compositor {
         for(const auto& entry:params.ordered) {
             const auto& effect=entry.value;
             if(effect.x==0)continue;
-            if(effect.x<1 || effect.x>29 || !std::isfinite(effect.x) ||
+            if(effect.x<1 || (effect.x>29 && (effect.x<32 || effect.x>36)) || !std::isfinite(effect.x) ||
                 effect.x!=std::floor(effect.x) || !std::isfinite(effect.y) ||
                 !std::isfinite(effect.z) || !std::isfinite(effect.w) ||
                 (entry.flags.x!=0 && entry.flags.x!=1))
                 throw std::runtime_error("Unsupported ordered GPU effect.");
+            if(effect.x==32) {
+                if(_hdrProfile)throw std::runtime_error("Native HDR qualifiers need independent gamut/precision validation.");
+                auto in=[](float v,float lo,float hi){return std::isfinite(v) && v>=lo && v<=hi;};
+                const auto& q=entry.first; const auto& c=entry.second;
+                if(entry.flags.x!=0 || !in(effect.y,-.5f,.5f) || !in(effect.z,0,360) || !in(effect.w,1,180) ||
+                    !in(q.x,0,180) || !in(q.y,0,1) || !in(q.z,q.y,1) || !in(q.w,0,.5f) ||
+                    !in(c.x,0,1) || !in(c.y,c.x,1) || !in(c.z,-180,180) || !in(c.w,0,2))
+                    throw std::runtime_error("Invalid GPU secondary qualifier.");
+            }
+            if(effect.x>=33 && effect.x<=36) {
+                if(_hdrProfile || !delivery || entry.flags.x!=0)
+                    throw std::runtime_error("Advanced native grade is SDR delivery-only.");
+                if(effect.x==36) {
+                    if(effect.y<0||effect.y>1||effect.z<0||effect.z>8||effect.w<0||effect.w>8||
+                        effect.z!=std::floor(effect.z)||effect.w!=std::floor(effect.w))
+                        throw std::runtime_error("Invalid animated grade endpoints.");
+                    int start=static_cast<int>(&entry-params.ordered)+1;
+                    int end=start+static_cast<int>(effect.z+effect.w);
+                    if(end>32)throw std::runtime_error("Animated grade endpoints exceed descriptor budget.");
+                    for(int i=start;i<end;i++) {
+                        const auto& child=params.ordered[i];
+                        if(child.flags.x!=0 || (child.value.x!=27 && (child.value.x<32||child.value.x>35)))
+                            throw std::runtime_error("Invalid nested grade endpoint opcode.");
+                    }
+                } else if(effect.x!=35) {
+                    const float values[]={effect.y,effect.z,effect.w,entry.first.x,entry.first.y,entry.first.z,
+                        entry.second.x,entry.second.y,entry.second.z,entry.flags.y,entry.flags.z,entry.flags.w};
+                    for(float v:values)if(!std::isfinite(v)||std::abs(v)>1)
+                        throw std::runtime_error("Invalid native advanced grade parameter.");
+                }
+            }
             // Estimate a conservative upper bound before issuing any stack
             // draws. A 32-slot stack must not imply unbounded GPU time.
             const bool animated=entry.flags.x==1;
@@ -2578,16 +2821,16 @@ class Compositor {
             if(estimatedSamples>500000000ull)
                 throw std::runtime_error("Ordered GPU stack exceeds bounded shader work; use software rendering.");
         }
-        const uint64_t pixelBytes=_hdrProfile?8:4;
+        const uint64_t pixelBytes=8;
         const uint64_t bytes=uint64_t(effectWidth)*effectHeight*pixelBytes*required;
-        if(bytes>128ull*1024*1024)
+        if(bytes>(_hdrProfile?kDeliveryScratchBytes:kOrderedScratchBytes))
             throw std::runtime_error("Ordered GPU effect scratch exceeds the available budget.");
         uint64_t additional=0;
         for(int k=0;k<required;k++)
             if(!scratch[k].texture)additional+=uint64_t(effectWidth)*effectHeight*pixelBytes;
         CheckNewScratchBytes(additional);
         for(int k=0;k<required;k++)
-            if(!scratch[k].texture) InitTarget(scratch[k],false,_hdrProfile?DXGI_FORMAT_R16G16B16A16_FLOAT:DXGI_FORMAT_B8G8R8A8_UNORM,effectWidth,effectHeight);
+            if(!scratch[k].texture) InitTarget(scratch[k],false,_hdrProfile?DXGI_FORMAT_R16G16B16A16_FLOAT:kOrderedFormat,effectWidth,effectHeight);
         _effectScratchUsed=true;
         auto pass=[&](ID3D11ShaderResourceView* src,ID3D11ShaderResourceView* original,const RenderTexture& dst,const Float4& effect,float mode,const Float4& look,const Float4& extra) {
             DrawStackPass(src,original,dst,effect,mode,look,extra,delivery?effectWidth:0,delivery?effectHeight:0,delivery?scale:0);
@@ -2602,7 +2845,7 @@ class Compositor {
         };
         auto renderEffect=[&](ID3D11ShaderResourceView* src,const Float4& effect,
             const Float4& look,const Float4& extra,int slot,ID3D11ShaderResourceView* protectedView) -> ID3D11ShaderResourceView* {
-            if(effect.x==0 || (effect.x!=5 && std::abs(effect.y)<.000001f))return src;
+            if(effect.x==0 || (effect.x!=5 && effect.x!=32 && std::abs(effect.y)<.000001f))return src;
             if(effect.x==22) {
                 if(effect.y<0 || effect.y>4)throw std::runtime_error("Invalid GPU median radius.");
                 const int radius=std::max(1,static_cast<int>(std::floor(effect.y*scale+.5f)));
@@ -2650,6 +2893,54 @@ class Compositor {
         for(int slot=0;slot<32;slot++) {
             const auto& entry=params.ordered[slot];
             const auto& effect=entry.value;
+            if(effect.x==36) {
+                // Endpoint appearances must start from the identical input.
+                // Keep that input and the low result protected while rendering
+                // the high endpoint. Every child is a one-pass colour kernel.
+                auto* original=input;
+                auto endpoint=[&](int start,int count,ID3D11ShaderResourceView* protectedView) {
+                    auto* current=original;
+                    for(int k=start;k<start+count;k++) {
+                        const auto& child=params.ordered[k];
+                        const int target=freeSlot(current,original,protectedView);
+                        if(child.value.x==32)DrawSecondaryPass(current,scratch[target],&child,1);
+                        else if(child.value.x>=33 && child.value.x<=35)DrawAdvancedGradePass(current,scratch[target],child);
+                        else pass(current,nullptr,scratch[target],child.value,0,child.first,child.second);
+                        current=scratch[target].view.Get();
+                    }
+                    return current;
+                };
+                int lowCount=static_cast<int>(effect.z),highCount=static_cast<int>(effect.w);
+                if(effect.y<=0)input=endpoint(slot+1,lowCount,nullptr);
+                else if(effect.y>=1)input=endpoint(slot+1+lowCount,highCount,nullptr);
+                else {
+                    auto* low=endpoint(slot+1,lowCount,nullptr);
+                    auto* high=endpoint(slot+1+lowCount,highCount,low);
+                    if(low==high)input=low;
+                    else {
+                        int target=freeSlot(low,high);
+                        pass(high,low,scratch[target],Float4{31,effect.y,0,0},0,Float4{},Float4{});
+                        input=scratch[target].view.Get();
+                    }
+                }
+                slot+=lowCount+highCount;
+                continue;
+            }
+            if(effect.x>=33 && effect.x<=35) {
+                const int next=freeSlot(input,nullptr);
+                DrawAdvancedGradePass(input,scratch[next],entry);
+                input=scratch[next].view.Get();
+                continue;
+            }
+            if(effect.x==32) {
+                int count=1;
+                while(count<4 && slot+count<32 && params.ordered[slot+count].value.x==32)++count;
+                const int next=freeSlot(input,nullptr);
+                DrawSecondaryPass(input,scratch[next],&entry,count);
+                input=scratch[next].view.Get();
+                slot+=count-1;
+                continue;
+            }
             const Float4 look=effect.x==27?entry.first:Float4{};
             const Float4 extra=effect.x==27?entry.second:Float4{};
             if(entry.flags.x==0) {
@@ -2716,7 +3007,7 @@ class Compositor {
         for(auto& entry:_deliveryScratch) {
             if(entry.width==width && entry.height==height)workspace=&entry;
             const uint64_t bytes=uint64_t(entry.width)*entry.height*(_hdrProfile?8:4);
-            for(const auto& texture:entry.effects)if(texture.texture)resident+=bytes;
+            for(const auto& texture:entry.effects)if(texture.texture)resident+=uint64_t(entry.width)*entry.height*8;
             if(entry.mask.texture)resident+=bytes;
             if(entry.normalized.texture)resident+=bytes;
         }
@@ -2728,7 +3019,7 @@ class Compositor {
         const int required=ordered?OrderedScratchRequired(params):0;
         uint64_t missing=count && !workspace->mask.texture?bytes:0;
         if(normalize && !workspace->normalized.texture)missing+=bytes;
-        for(int k=0;k<required;k++)if(!workspace->effects[k].texture)missing+=bytes;
+        for(int k=0;k<required;k++)if(!workspace->effects[k].texture)missing+=uint64_t(width)*height*8;
         if(_hdrProfile && resident+missing>kDeliveryScratchBytes) {
             // Earlier layers have already drawn into the composite. Their
             // source-space workspaces are not inputs to the next layer.
@@ -2741,7 +3032,7 @@ class Compositor {
                 entry=DeliveryScratch{};
             }
         }
-        if(resident+missing>kDeliveryScratchBytes)
+        if(resident+missing>(_hdrProfile?kDeliveryScratchBytes:kOrderedScratchBytes))
             throw std::runtime_error("Delivery source effects exceed aggregate scratch memory.");
         CheckNewScratchBytes(missing);
         D3D11_VIEWPORT viewport{};
@@ -2861,7 +3152,7 @@ class Compositor {
                 layerView=OrderedEffects(source.adjustment?below.view.Get():layerView,params);
                 if(checkpoint && checkpoint->raster.texture) {
                     for(auto& target:_effectScratch)if(target.view.Get()==layerView) {
-                        // Both are private BGRA targets. Transfer ownership
+                        // Both are private 16-bit UNORM targets. Transfer ownership
                         // of the completed result and leave an equivalent
                         // spare for later stages: no additional GPU copy.
                         std::swap(target,checkpoint->raster);
@@ -3542,7 +3833,7 @@ public:
             (_scratchFormat==DXGI_FORMAT_R16G16B16A16_FLOAT?8:4);
         for(const auto& entry:_prefix)if(entry.raster.texture)stats.residentBytes+=bytes;
         for(const auto& entry:_effectCache)if(entry.raster.texture)
-            stats.effectResidentBytes+=uint64_t(_width)*_height*4;
+            stats.effectResidentBytes+=uint64_t(_width)*_height*8;
         return stats;
     }
     MaskCacheStats MaskStats() const noexcept {
@@ -3832,14 +4123,14 @@ public:
                 layers[i].advancedColour.w>.5f && layers[i].operation.y!=-2 && !(_hdrProfile && _deliveryMode) && !effectHits[i])
                 orderedRequired=std::max(orderedRequired,OrderedScratchRequired(layers[i]));
             if(orderedRequired) {
-                const uint64_t bytes=uint64_t(_width)*_height*4;
-                if(bytes*orderedRequired>128ull*1024*1024)
+                const uint64_t bytes=uint64_t(_width)*_height*8;
+                if(bytes*orderedRequired>kOrderedScratchBytes)
                     throw std::runtime_error("Ordered GPU effect scratch exceeds the available budget.");
                 uint64_t missing=0;
                 for(int i=0;i<orderedRequired;++i)if(!_effectScratch[i].texture)missing+=bytes;
                 CheckNewScratchBytes(missing);
                 for(int i=0;i<orderedRequired;++i)
-                    if(!_effectScratch[i].texture)InitTarget(_effectScratch[i],false);
+                    if(!_effectScratch[i].texture)InitTarget(_effectScratch[i],false,kOrderedFormat);
             }
             _metrics.decodeMs=std::chrono::duration<double,std::milli>(
                 std::chrono::steady_clock::now()-decodeStart).count();
@@ -4163,7 +4454,10 @@ __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
     // ABI 15 adds ordered raster effect opcodes and the AdvancedColour.w flag.
     // ABI 20 adds strict cached PTS (Additional.w == 2) and reclaimed-source handoff.
     // ABI 21 adds lightweight decoder-only reservations.
-    return 21;
+    // ABI 23 requires fused 16-bit ordered secondary passes.
+    // ABI 24 adds content-addressed advanced SDR grading stages.
+    // ABI 25 adds complete grade endpoint groups.
+    return 25;
 }
 static int OpenComposite(const wchar_t* const* paths,int count,int width,int height,int profile,void** result,bool transparent=false,const int* rasters=nullptr,
     const int* sourceProfiles=nullptr,int nominalPeak=1000,int sdrWhite=203) noexcept {

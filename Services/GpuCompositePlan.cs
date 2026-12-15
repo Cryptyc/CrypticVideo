@@ -15,7 +15,8 @@ internal sealed record GpuCompositeLayer(RenderClip Clip,
     ColorGrade BasicGrade, bool Grayscale, bool IsAdjustment = false,
     IReadOnlyList<int[]>? MaskPlans = null, ClipMask? CornerPin = null,
     bool OrderedEffects = false, bool ExactClock = false,
-    GpuDeliveryGeometry? DeliveryGeometry = null,int SourceWidth=0,int SourceHeight=0);
+    GpuDeliveryGeometry? DeliveryGeometry = null,int SourceWidth=0,int SourceHeight=0,
+    IReadOnlyDictionary<string,GpuOrderedEffect>? GradeLuts=null);
 
 // All rectangles are origin.xy / size.zw, normalized to their enclosing
 // raster. Dedicated source textures contain only the visible fitted image.
@@ -379,9 +380,21 @@ internal sealed class GpuCompositePlan
             if (temporalCount != 0 && (!clockEffects || adjustment || clip.IsStillImage ||
                 temporalCount != 1 || !StackEffectRules.IsTemporal(stack[0].Kind) || ++temporalStages > 1))
                 throw new NotSupportedException("Native temporal effects require one first-pass video effect in the timeline.");
+            // Advanced grading is experimental delivery-only until live
+            // pixel/clock qualification. Do not bypass this with a preview
+            // plan or admit unsupported HDR formats through the SDR shader.
+            bool experimentalGrade = NativeAdvancedGrade.Enabled && deliveryCanvas && !nativeHdr && !preparedByFfmpeg;
             if (stack.Any(e => e.Kind == StackEffectKind.ColourLook &&
-                (e.Grade is null || !SimpleGrade(e.Grade) || !e.Grade.Enabled)))
-                throw new NotSupportedException("Native Colour Look requires an enabled basic grade without LUTs, curves, wheels, shadows or highlights.");
+                (e.Grade is null || !SupportedGrade(e.Grade,experimentalGrade) || !e.Grade.Enabled ||
+                    (NativeAdvancedGrade.StageCount(e.Grade)>0 && UsesEndpointAnimation(e) && !experimentalGrade))))
+                throw new NotSupportedException("Native Colour Look requires supported grade stages; advanced animated looks require opt-in delivery.");
+            // A complex animated look contains a group header and both
+            // complete endpoint programs; count all descriptors before packing.
+            int stackedSecondaries = stack.Where(e => e.Kind == StackEffectKind.ColourLook)
+                .Sum(e => {
+                    int stages=NativeAdvancedGrade.StageCount(e.Grade!);
+                    return stages>0 && UsesEndpointAnimation(e) ? 2*(1+stages) : stages;
+                });
 
             var activeMasks = fx.Masks?.Where(m => m.Enabled).ToArray() ??
                 Array.Empty<ClipMask>();
@@ -460,7 +473,13 @@ internal sealed class GpuCompositePlan
             bool expandedKind = stack.Any(e => ExpandedSpatial(e.Kind) || NewRasterEffect(e.Kind) ||
                 e.Kind is StackEffectKind.Vignette or StackEffectKind.LensFlare);
             bool animatedEndpoints = stack.Any(UsesEndpointAnimation);
-            bool orderedEffects = stack.Length > 4 || animatedEndpoints || stack.Any(e => NewRasterEffect(e.Kind)) ||
+            var secondaryCount = NativeAdvancedGrade.StageCount(grade);
+            if ((secondaryCount != 0 || stackedSecondaries != 0) &&
+                (!ColorGrade.IsValid(grade) || nativeHdr || preparedByFfmpeg || !SupportedGrade(grade,experimentalGrade)))
+                throw new NotSupportedException("Native secondaries require original SDR, supported upstream primary grade and bounded stack.");
+            if (stack.Length + secondaryCount + stackedSecondaries > StackEffectRules.MaxPerClip)
+                throw new NotSupportedException("Expanded native colour-look descriptors exceed the ordered stack budget.");
+            bool orderedEffects = secondaryCount != 0 || stackedSecondaries != 0 || stack.Length > 4 || animatedEndpoints || stack.Any(e => NewRasterEffect(e.Kind)) ||
                 (expandedKind && (!grade.IsNeutral || fx.EffectPreset != ClipEffectPreset.None)) ||
                 legacySpatialConflict ||
                 (stack.Length > 1 && stack.Any(e => ExpandedSpatial(e.Kind))) ||
@@ -502,10 +521,20 @@ internal sealed class GpuCompositePlan
             if (!orderedEffects && (fx.EffectPreset is ClipEffectPreset.Blur or ClipEffectPreset.Sharpen) &&
                 stack.Any(e => e.Kind is StackEffectKind.Blur or StackEffectKind.Sharpen))
                 throw new NotSupportedException("Combined legacy and stack spatial effects require software parity.");
-            if (!SimpleGrade(grade))
+            if (!SupportedGrade(grade,experimentalGrade))
                 throw new NotSupportedException(
-                    "Complex LUTs, curves and three-way colour wheels " +
-                    "still require the colour-managed FFmpeg backend.");
+                    "Advanced LUTs, curves and three-way wheels require colour-managed software or opt-in parity-gated native delivery.");
+            Dictionary<string,GpuOrderedEffect>? gradeLuts=null;
+            if(experimentalGrade)
+            {
+                foreach(var look in stack.Where(e=>e.Kind==StackEffectKind.ColourLook).Select(e=>e.Grade!).Append(grade))
+                {
+                    if(!look.Enabled || string.IsNullOrEmpty(look.CubeLutPath))continue;
+                    gradeLuts??=new(StringComparer.OrdinalIgnoreCase);
+                    if(!gradeLuts.ContainsKey(look.CubeLutPath))
+                        gradeLuts.Add(look.CubeLutPath,NativeAdvancedGrade.StageLut(look.CubeLutPath));
+                }
+            }
 
             if (adjustment && letterboxed)
                 throw new NotSupportedException("Letterboxed adjustment layers require the software canvas.");
@@ -567,7 +596,7 @@ internal sealed class GpuCompositePlan
                 masks, grade,
                 fx.EffectPreset == ClipEffectPreset.Grayscale, adjustment,
                 masks.Select(m=>m.TessellationPlan(Math.Max(sequence.Settings.Width,sequence.Settings.Height))).ToArray(),pin,orderedEffects,clockEffects,geometry,
-                sourceAsset?.Width??0,sourceAsset?.Height??0));
+                sourceAsset?.Width??0,sourceAsset?.Height??0,gradeLuts));
         }
 
         if(nativeHdr && deliveryCanvas) ValidateHdrScratchBudget(list,deliveryWidth,deliveryHeight,working);
@@ -643,8 +672,20 @@ internal sealed class GpuCompositePlan
             StackEffectKind.Vibrance or StackEffectKind.Blur or StackEffectKind.Sharpen or
             StackEffectKind.Vignette or StackEffectKind.LensFlare;
 
+    internal static GpuOrderedEffect NativeSecondaryDescriptor(SecondaryColourCorrection q) => new()
+    {
+        Value = new Vector4(32, (float)q.LightnessShift, (float)(q.Hue % 360), (float)q.HueWidth),
+        First = new Vector4((float)q.HueFeather, (float)q.SaturationMin, (float)q.SaturationMax, (float)q.RangeFeather),
+        Second = new Vector4((float)q.LightnessMin, (float)q.LightnessMax, (float)q.HueShift, (float)q.SaturationScale)
+    };
+
     private static bool HdrGrade(ColorGrade grade) => SimpleGrade(grade) &&
+        !SecondaryColourSlots.Active(grade).Any() &&
         Math.Abs(grade.Temperature)<1e-6 && Math.Abs(grade.Tint)<1e-6 && Math.Abs(grade.Vibrance)<1e-6;
+
+    private static bool SupportedGrade(ColorGrade grade,bool experimental) => SimpleGrade(grade) ||
+        (experimental && ColorGrade.IsValid(grade) &&
+            Math.Abs(grade.Shadows)<1e-6 && Math.Abs(grade.Highlights)<1e-6);
 
     private static bool SimpleGrade(ColorGrade grade) =>
         !grade.Enabled || (
@@ -923,6 +964,10 @@ internal sealed class GpuCompositePlan
 
             var enabled = fx.EffectStack?.Where(e => e.Enabled).ToArray() ??
                 Array.Empty<StackEffect>();
+            int orderedIndex = 0;
+            if (l.OrderedEffects)
+                foreach (var stage in NativeAdvancedGrade.Stages(grade,1,l.GradeLuts))
+                    param.OrderedStack[orderedIndex++] = stage;
             for (var j = 0; j < enabled.Length; j++)
             {
                 var effect = enabled[j];
@@ -1023,7 +1068,34 @@ internal sealed class GpuCompositePlan
                     descriptor.Second=second;
                 }
                 descriptor.Value=effectValue;
-                if(l.OrderedEffects)param.OrderedStack[j]=descriptor;
+                if(l.OrderedEffects)
+                {
+                    if(kind==27 && endpointAnimation && NativeAdvancedGrade.StageCount(effect.Grade!)>0)
+                    {
+                        double low=descriptor.Flags.Y,high=descriptor.Flags.Z;
+                        float fraction=high>low?(float)Math.Clamp((amount-low)/(high-low),0,1):0;
+                        GpuOrderedEffect[] Endpoint(double strength)
+                        {
+                            if(strength<=0)return Array.Empty<GpuOrderedEffect>();
+                            var primary=descriptor;
+                            primary.Value=new Vector4(27,(float)strength,0,0);
+                            primary.Flags=Vector4.Zero;
+                            return new[]{primary}.Concat(NativeAdvancedGrade.Stages(effect.Grade!,strength,l.GradeLuts)).ToArray();
+                        }
+                        var lo=Endpoint(low);var hi=Endpoint(high);
+                        param.OrderedStack[orderedIndex++]=new GpuOrderedEffect {
+                            Value=new Vector4(36,fraction,lo.Length,hi.Length) };
+                        foreach(var stage in lo) param.OrderedStack[orderedIndex++]=stage;
+                        foreach(var stage in hi) param.OrderedStack[orderedIndex++]=stage;
+                    }
+                    else
+                    {
+                        param.OrderedStack[orderedIndex++]=descriptor;
+                        if (kind == 27 && !endpointAnimation && amount > 0)
+                            foreach (var stage in NativeAdvancedGrade.Stages(effect.Grade!,amount,l.GradeLuts))
+                                param.OrderedStack[orderedIndex++] = stage;
+                    }
+                }
                 switch (j)
                 {
                     case 0: param.Effect0 = effectValue; break;

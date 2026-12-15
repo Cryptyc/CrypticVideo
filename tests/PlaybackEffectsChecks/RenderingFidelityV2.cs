@@ -26,7 +26,7 @@ internal static class RenderingFidelityV2
     }
 
     private sealed record Scene(string Name, EditorProject Project, long[] Frames,
-        VideoColourSpace Output, bool Native, bool Audio);
+        VideoColourSpace Output, bool Native, bool Audio, bool NativeGradeDelivery = false);
     private sealed record Sample(long Frame, double Seconds, string ReferenceSha256,
         string PreviewSha256, string ReloadSha256, string DeliverySha256,
         RenderingFidelityService.Difference PreviewVsReference,
@@ -211,8 +211,37 @@ internal static class RenderingFidelityV2
         var hlgProject = Project(fps, VideoColourSpace.Rec2020Hlg, hlg, b);
         Add(hlgProject, hlg, 2, 0, 90);
         Add(hlgProject, b, 1, 30, 30).Opacity = .55;
+        // Real production graph, project round-trip and software delivery
+        // exercise secondaries independently of the small AVExpr fixtures.
+        var qualifier = SecondaryColourSlots.With(new ColorGrade(Secondary:
+            new SecondaryColourCorrection(Hue: 350, HueWidth: 45, HueFeather: 30, HueShift: 30)),
+            1, new SecondaryColourCorrection(Hue: 210, HueWidth: 40, HueFeather: 30, SaturationScale: .65));
+        var secondarySdr = Project(fps, sdr, a);
+        Add(secondarySdr, a, 2, 0, 90).Grade = qualifier;
+        var combinedSdr = Project(fps, sdr, a);
+        Add(combinedSdr, a, 2, 0, 90).Grade = qualifier with { Exposure = .1, Saturation = .92 };
+        var secondaryPq = Project(SequenceFrameRate.Fps24, VideoColourSpace.Rec2020Pq, pq);
+        Add(secondaryPq, pq, 2, 0, 72).Grade = qualifier;
+        var secondaryHlg = Project(fps, VideoColourSpace.Rec2020Hlg, hlg);
+        Add(secondaryHlg, hlg, 2, 0, 90).Grade = qualifier;
+        var advancedSdr = Project(fps, sdr, a);
+        var lutPath = Path.Combine(folder, "advanced-grade-fixture.cube");
+        await File.WriteAllTextAsync(lutPath,
+            "LUT_3D_SIZE 2\n0.02 0 0.03\n0.97 0 0.03\n0.02 0.96 0.03\n0.97 0.96 0.03\n" +
+            "0.02 0 0.95\n0.97 0 0.95\n0.02 0.96 0.95\n0.97 0.96 0.95\n", token);
+        var advancedClip = Add(advancedSdr, a, 2, 0, 90);
+        advancedClip.Grade = qualifier with { Curves = new RgbCurves(MasterMid: .025, RedHigh: -.02),
+            Wheels = new ThreeWayWheels(Lift: new ColorWheelValue(Level: .06)), CubeLutPath = lutPath };
+        advancedClip.EffectStack.Add(new StackEffect("animated-grade", StackEffectKind.ColourLook, .5,
+            Grade: qualifier with { Curves = new RgbCurves(BlueLow: .025) },
+            AmountKeys: new[] { new StackAmountKeyframe(0, 0), new StackAmountKeyframe(2, 1) }));
         return new[]
         {
+            new Scene("advanced-sdr-delivery", advancedSdr, samples, sdr, false, true, NativeGradeDelivery: true),
+            new Scene("secondary-sdr", secondarySdr, samples, sdr, true, true),
+            new Scene("secondary-sdr-primaries", combinedSdr, samples, sdr, true, true),
+            new Scene("secondary-pq", secondaryPq, new long[] { 0, 1, 23, 24, 47, 48, 71 }, VideoColourSpace.Rec2020Pq, false, false),
+            new Scene("secondary-hlg", secondaryHlg, samples, VideoColourSpace.Rec2020Hlg, false, false),
             new Scene("sdr-baseline-av", baseline, samples, sdr, true, true),
             new Scene("temporal-history", temporal, samples, sdr, false, true),
             new Scene("tracked-mask-wipe", mask, new long[] { 14, 15, 16, 22, 29, 60, 74, 75 }, sdr, false, false),
@@ -451,11 +480,13 @@ internal static class RenderingFidelityV2
     {
         var path = Path.Combine(folder, scene.Name);
         Directory.CreateDirectory(path);
+        bool nativeDeliveryRequired = scene.NativeGradeDelivery && requireNative && NativeAdvancedGrade.Enabled;
+        bool nativeRequired = (scene.Native && requireNative) || nativeDeliveryRequired;
         var report = new Dictionary<string, object?>
         {
             ["Scene"] = scene.Name, ["Status"] = "Failed", ["RequestedFrames"] = scene.Frames,
-            ["NativeRequired"] = scene.Native && requireNative,
-            ["NativeStatus"] = scene.Native ? "Not requested" : "Outside this scene's native acceptance scope",
+            ["NativeRequired"] = nativeRequired,
+            ["NativeStatus"] = scene.Native || scene.NativeGradeDelivery ? "Not requested" : "Outside this scene's native acceptance scope",
             ["Scope"] = "960x540 SDR monitor pixels and decoded MP4; HDR also compared per 10-bit Y/Cb/Cr plane. Not physical HDR, long-run drift or memory certification."
         };
         var samples = new List<Sample>();
@@ -594,6 +625,29 @@ internal static class RenderingFidelityV2
                         f.NativePreviewRegions?.Passed == true && f.SoftwareRegions?.Passed == true);
             }
 
+            if (nativeDeliveryRequired)
+            {
+                report["Stage"] = "advanced native delivery parity";
+                var nativeOutput = Path.Combine(path, "native-delivery.mp4");
+                var oldOptIn = Environment.GetEnvironmentVariable(NativeGpuExportService.OptInVariable);
+                try
+                {
+                    Environment.SetEnvironmentVariable(NativeGpuExportService.OptInVariable, "1");
+                    var nativeExport = await NativeGpuExportService.RenderAsync(snapshot,
+                        settings with { Destination = nativeOutput, Mode = ExportEncoderMode.HardwareOnly }, null, token);
+                    Require(nativeExport.UsedNativeGpuCompositing && !nativeExport.FellBack,
+                        "Advanced delivery did not actually use native GPU compositing");
+                    var nativeFrames = await ReadDeliveryAsync(nativeOutput, scene, snapshot, token);
+                    var nativeRegions = scene.Frames.Select((frame, i) =>
+                        RenderingFidelityRegions.Compare(reference[frame], nativeFrames[i], EncodedLimits)).ToArray();
+                    report["NativeExport"] = nativeExport;
+                    report["NativeDeliveryRegions"] = nativeRegions;
+                    nativePassed = nativeRegions.All(region => region.Passed);
+                    report["NativeStatus"] = nativePassed ? "Passed" : "Failed";
+                }
+                finally { Environment.SetEnvironmentVariable(NativeGpuExportService.OptInVariable, oldOptIn); }
+            }
+
             report["Stage"] = "identity";
             var unchanged = await RenderingFidelitySourceIdentity.InputsUnchangedAsync(snapshot, sourceHash, token);
             report["InputsUnchanged"] = unchanged;
@@ -601,7 +655,7 @@ internal static class RenderingFidelityV2
                 samples.All(s => s.ReloadExact && s.PreviewVsReference.Passed &&
                     s.DeliveryVsReference.Passed && s.PreviewVsDelivery.Passed &&
                     s.PreviewRegions.Passed && s.DeliveryRegions.Passed && s.PreviewDeliveryRegions.Passed);
-            report["Status"] = pass ? (scene.Native && requireNative ? "PassedNativeAndSoftware" : "PassedSoftware") : "Failed";
+            report["Status"] = pass ? (nativeRequired ? "PassedNativeAndSoftware" : "PassedSoftware") : "Failed";
             report["Stage"] = "complete";
             return pass;
         }

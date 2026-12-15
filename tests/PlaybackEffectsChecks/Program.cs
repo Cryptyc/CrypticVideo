@@ -10,6 +10,19 @@ if (NativeExportWorker.IsMode(args))
     return;
 }
 
+CrypticVideo.Tests.SecondaryColourChecks.Contracts();
+if (args.Length > 0 && args[0] == "--secondary-colour-smoke")
+{
+    try
+    {
+        if (args.Length != 2)
+            throw new ArgumentException("Usage: --secondary-colour-smoke <ffmpeg executable>");
+        await CrypticVideo.Tests.SecondaryColourChecks.PixelsAsync(args[1]);
+        Console.WriteLine("PASS HSL secondary colour pixel qualification");
+    }
+    catch (Exception ex) { Console.Error.WriteLine(ex); Environment.ExitCode = 1; }
+    return;
+}
 CrypticVideo.Tests.NativePrerenderSmoke.ContractChecks();
 CrypticVideo.Tests.NativePrerenderP1Checks.Contracts();
 if (args.Length > 0 && args[0] == "--native-prerender-p1-smoke")
@@ -5980,6 +5993,14 @@ if (args.Length > 0 && args[0] == "--fidelity-matrix")
         {
             Effects = new ClipEffects(Grade: new ColorGrade(
                 Exposure: .2, Contrast: 1.12, Saturation: .83))
+        })),
+        ("hsl-secondary-colour", Sequence(bottom with
+        {
+            Effects = new ClipEffects(Grade: SecondaryColourSlots.With(
+                new ColorGrade(Secondary: new SecondaryColourCorrection(Hue: 350, HueWidth: 45,
+                    HueFeather: 30, HueShift: 30)),
+                1, new SecondaryColourCorrection(Hue: 210, HueWidth: 40, HueFeather: 30,
+                    SaturationScale: .65)))
         })),
         ("stacked-colour", Sequence(bottom with
         {
