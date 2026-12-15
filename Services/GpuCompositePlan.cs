@@ -121,6 +121,15 @@ internal sealed class GpuCompositePlan
         NativeHdrProfile = nativeHdrProfile;
     }
 
+    internal static bool SupportsHdrSource(MediaColourInfo? info) =>
+        info is { FullRange: false, Rgb: false, Override: SourceColourOverride.Auto } &&
+        (info.Detected == SourceColourOverride.Rec709 && info.BitDepth == 8 ||
+         info.Detected is SourceColourOverride.Rec2020Pq or SourceColourOverride.Rec2020Hlg &&
+            info.BitDepth == 10);
+
+    internal int[] HdrSourceProfiles() => Layers.Select(layer =>
+        (int)(layer.Clip.ColourInfo?.Profile ?? throw new InvalidOperationException("Missing HDR source metadata."))).ToArray();
+
     // Monitoring and delivery use identical source-raster geometry and
     // transfer-encoded composition. Only the final output consumer differs.
     internal static GpuCompositePlan BuildHdrMonitor(RenderSequence sequence,
@@ -240,17 +249,20 @@ internal sealed class GpuCompositePlan
                     "by the Phase 5 HLSL backend. Use explicit FFmpeg preparation.");
 
             if (nativeHdr && (adjustment || clip.IsStillImage ||
-                clip.ColourInfo is not { BitDepth: 10, FullRange: false, Rgb: false, Override: SourceColourOverride.Auto } info ||
-                info.Profile != working || clip.BlendMode != ClipBlendMode.Normal ||
+                !SupportsHdrSource(clip.ColourInfo) ||
+                (!deliveryCanvas && clip.ColourInfo!.Profile != working) ||
+                clip.BlendMode != ClipBlendMode.Normal ||
                 fx.Grade is { Enabled: true, IsNeutral: false } ||
-                fx.EffectPreset != ClipEffectPreset.None ||
+                (fx.EffectPreset != ClipEffectPreset.None &&
+                    (!deliveryCanvas || fx.EffectPreset != ClipEffectPreset.Grayscale)) ||
                 fx.EffectStack?.Any(e => e.Enabled && !StackEffectRules.IsAudio(e.Kind)) == true ||
-                fx.Masks?.Any(m => m.Enabled) == true ||
+                fx.Masks?.Any(m => m.Enabled &&
+                    (!deliveryCanvas || m.Application != MaskApplication.Clip)) == true ||
                 clip.SoftwareEffectStack is not null || Math.Abs(clip.SoftwareEffectTimeOffset)>1e-8 ||
-                clip.VideoTransition is not (VideoTransitionKind.None or VideoTransitionKind.Dissolve) ||
+                (!deliveryCanvas && clip.VideoTransition is not (VideoTransitionKind.None or VideoTransitionKind.Dissolve)) ||
                 (clip.VideoTransition == VideoTransitionKind.None &&
                     (clip.VideoFadeIn != 0 || clip.VideoFadeOut != 0))))
-                throw new NotSupportedException("Native HDR currently supports matching original 10-bit tagged video, normal blend, transforms, opacity and dissolves only.");
+                throw new NotSupportedException("Native HDR supports explicitly tagged SDR/PQ/HLG video, normal blend, transforms, opacity, supported transitions and clip coverage masks; unsupported effects use FFmpeg.");
             if ((!nativeHdr && clip.ColourInfo is { Profile: not VideoColourSpace.Rec709 }) ||
                 ((!deliveryCanvas || !clip.IsStillImage) &&
                     (clip.ColourInfo?.FullRange == true || clip.ColourInfo?.Rgb == true)))
@@ -306,8 +318,9 @@ internal sealed class GpuCompositePlan
             var sourceAsset = adjustment ? null : media.FirstOrDefault(m => string.Equals(m.FilePath,
                 clip.SourcePath, StringComparison.OrdinalIgnoreCase));
             if (nativeHdr && (sourceAsset is not { HasVideo: true, IsMissing: false } ||
-                sourceAsset.ColourInfo is not { BitDepth: 10, FullRange: false, Rgb: false,
-                    Override: SourceColourOverride.Auto } assetColour || assetColour.Profile != working))
+                !SupportsHdrSource(sourceAsset.ColourInfo) ||
+                sourceAsset.ColourInfo!.Profile != clip.ColourInfo!.Profile ||
+                sourceAsset.ColourInfo.BitDepth != clip.ColourInfo.BitDepth))
                 throw new NotSupportedException("Native HDR requires matching original source colour metadata.");
             GpuDeliveryGeometry? geometry = null;
             if (deliveryCanvas && !adjustment)
