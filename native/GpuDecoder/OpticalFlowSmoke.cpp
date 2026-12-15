@@ -1,6 +1,10 @@
 // Deterministic D3D11 WARP regression test. Readback is test-only.
 #include "GpuOpticalFlow.h"
 #include <array>
+#include <dxgi1_4.h>
+#include <chrono>
+#include <cstdint>
+#include <string_view>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -10,7 +14,7 @@
 using Microsoft::WRL::ComPtr;
 namespace {
 using Pixel=std::array<float,4>;
-constexpr UINT W=65,H=49;
+constexpr UINT W=145,H=97;
 void Require(bool condition,const char* message) { if(!condition) throw std::runtime_error(message); }
 void Check(HRESULT hr,const char* message) { Require(SUCCEEDED(hr),message); }
 Pixel Pattern(int x,int y) {
@@ -71,8 +75,77 @@ void Near(Pixel actual,Pixel expected,float tolerance,const char* message) {
     for(unsigned i=0;i<4;i++) Require(std::isfinite(actual[i]) && std::abs(actual[i]-expected[i])<=tolerance,message);
 }
 }
-int main() {
+namespace {
+ComPtr<ID3D11ShaderResourceView> BenchmarkInput(ID3D11Device* d,UINT w,UINT h,int offset) {
+    std::vector<uint32_t> pixels(static_cast<size_t>(w)*h);
+    for(UINT y=0;y<h;y++)for(UINT x=0;x<w;x++) {
+        uint32_t v=static_cast<uint32_t>(Pattern(static_cast<int>(x)-offset,y)[0]*255+.5f);
+        pixels[static_cast<size_t>(y)*w+x]=0xff000000u|v*0x010101u;
+    }
+    D3D11_TEXTURE2D_DESC desc{};desc.Width=w;desc.Height=h;desc.MipLevels=desc.ArraySize=1;
+    desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;desc.SampleDesc.Count=1;
+    desc.Usage=D3D11_USAGE_IMMUTABLE;desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init{pixels.data(),w*4,0};
+    ComPtr<ID3D11Texture2D> texture;ComPtr<ID3D11ShaderResourceView> view;
+    Check(d->CreateTexture2D(&desc,&init,&texture),"benchmark fixture");
+    Check(d->CreateShaderResourceView(texture.Get(),nullptr,&view),"benchmark view");
+    return view;
+}
+void Benchmark() {
+    ComPtr<ID3D11Device> d;ComPtr<ID3D11DeviceContext> c;D3D_FEATURE_LEVEL feature=D3D_FEATURE_LEVEL_11_0;
+    Check(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,0,&feature,1,
+        D3D11_SDK_VERSION,&d,nullptr,&c),"hardware benchmark device");
+    ComPtr<IDXGIDevice> dxgi;ComPtr<IDXGIAdapter> adapter;ComPtr<IDXGIAdapter3> budget;
+    Check(d.As(&dxgi),"DXGI device");Check(dxgi->GetAdapter(&adapter),"benchmark adapter");
+    DXGI_ADAPTER_DESC desc{};Check(adapter->GetDesc(&desc),"adapter desc");
+    adapter.As(&budget);
+    std::cout<<"Optical flow hardware vendor="<<desc.VendorId<<" device="<<desc.DeviceId<<"\n";
+    for(UINT w:{1920u,3840u}) {
+        UINT h=w*9/16;
+        DXGI_QUERY_VIDEO_MEMORY_INFO before{},after{};
+        if(budget)budget->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&before);
+        const auto required=GpuOpticalFlow::RequiredBytes(w,h)+8ull*w*h+GpuOpticalFlow::ExposureBytes(w,h);
+        Require(!before.Budget || before.CurrentUsage+required<before.Budget*.9,"benchmark GPU memory budget");
+        auto a=BenchmarkInput(d.Get(),w,h,0),b=BenchmarkInput(d.Get(),w,h,8);
+        GpuOpticalFlow flow(d.Get(),w,h);
+        ComPtr<ID3D11Query> fence;D3D11_QUERY_DESC q{D3D11_QUERY_EVENT,0};
+        Check(d->CreateQuery(&q,&fence),"benchmark fence");
+        auto measure=[&](auto work) {
+            auto start=std::chrono::steady_clock::now();work();
+            c->End(fence.Get());c->Flush();
+            for(;;) {
+                HRESULT hr=c->GetData(fence.Get(),nullptr,0,D3D11_ASYNC_GETDATA_DONOTFLUSH);
+                if(hr==S_OK)break;
+                Require(hr==S_FALSE && std::chrono::steady_clock::now()-start<std::chrono::seconds(15),"benchmark timeout");
+                Sleep(1);
+            }
+            return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+        };
+        measure([&]{flow.Estimate(c.Get(),a.Get(),b.Get());flow.Synthesize(c.Get(),.5f);});
+        std::vector<double> estimation,synthesis,exposure;
+        for(int i=0;i<5;i++) {
+            estimation.push_back(measure([&]{flow.Estimate(c.Get(),a.Get(),b.Get());}));
+            synthesis.push_back(measure([&]{flow.Synthesize(c.Get(),.5f);}));
+            exposure.push_back(measure([&]{flow.BeginExposure(c.Get());
+                for(int j=0;j<9;j++){flow.Synthesize(c.Get(),j/8.f);flow.AccumulateExposure(c.Get(),flow.Output(),false,false);}
+                flow.FinishExposure(c.Get());}));
+        }
+        auto stats=[](std::vector<double> v) {std::sort(v.begin(),v.end());return std::array<double,2>{v[v.size()/2],v.back()};};
+        auto e=stats(estimation),s=stats(synthesis),x=stats(exposure);
+        if(budget)budget->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&after);
+        std::cout<<w<<"x"<<h<<" estimate_median_ms="<<e[0]<<" estimate_max_ms="<<e[1]
+            <<" synth_median_ms="<<s[0]<<" synth_max_ms="<<s[1]
+            <<" exposure_median_ms="<<x[0]<<" exposure_max_ms="<<x[1]
+            <<" planned_bytes="<<required<<" local_usage_before="<<before.CurrentUsage
+            <<" local_usage_after="<<after.CurrentUsage<<" local_budget="<<after.Budget<<"\n";
+    }
+    std::cout<<"PASS optical flow hardware benchmark completed (timings are measurements, not throughput qualification)\n";
+}
+}
+int main(int argc,char** argv) {
     try {
+        if(argc==2 && std::string_view(argv[1])=="--benchmark") {Benchmark();return 0;}
+        Require(argc==1,"usage: OpticalFlowSmoke [--benchmark]");
         ComPtr<ID3D11Device> device;
         ComPtr<ID3D11DeviceContext> context;
         D3D_FEATURE_LEVEL feature=D3D_FEATURE_LEVEL_11_0;
@@ -115,6 +188,24 @@ int main() {
             Near(Read(device.Get(),context.Get(),hdr.Output(),32,24),Pixel{expected,expected,expected,1},
                 .002f,"HDR linear-light shutter oracle");
         }
+        auto wide=Input(device.Get(),40);
+        flow.Estimate(context.Get(),a.Get(),wide.Get());
+        auto wideVector=Read(device.Get(),context.Get(),flow.Forward(),6,5);
+        Require(std::abs(wideVector[0]-40)<.01f && std::abs(wideVector[1])<.01f &&
+            wideVector[3]>.5f,"pyramid wide displacement");
+        auto c=Input(device.Get(),8);
+        flow.BeginExposure(context.Get());
+        flow.Estimate(context.Get(),a.Get(),b.Get());
+        flow.Synthesize(context.Get(),0);
+        flow.AccumulateExposure(context.Get(),flow.Output(),false,false);
+        flow.Synthesize(context.Get(),1);
+        flow.AccumulateExposure(context.Get(),flow.Output(),false,false);
+        flow.Estimate(context.Get(),b.Get(),c.Get());
+        flow.Synthesize(context.Get(),1);
+        flow.AccumulateExposure(context.Get(),flow.Output(),false,false);
+        flow.FinishExposure(context.Get());
+        float expected=(Pattern(48,40)[0]+Pattern(44,40)[0]+Pattern(40,40)[0])/3;
+        Near(Read(device.Get(),context.Get(),flow.Output(),48,40),Pixel{expected,expected,expected,1},.0001f,"multi-pair exposure");
         auto flat=Input(device.Get(),0,true);
         flow.Estimate(context.Get(),flat.Get(),flat.Get());
         Require(!flow.Output(),"old output published after new pair");
@@ -128,6 +219,11 @@ int main() {
         Near(Read(device.Get(),context.Get(),flow.Output(),32,24),Pixel{0,0,0,1},.0001f,"automatic cut first");
         flow.Synthesize(context.Get(),.75f,1);
         Near(Read(device.Get(),context.Get(),flow.Output(),32,24),Pixel{1,1,1,1},.0001f,"automatic cut second");
+        flow.BeginExposure(context.Get());
+        flow.Synthesize(context.Get(),0);flow.AccumulateExposure(context.Get(),flow.Output(),false,false);
+        flow.Synthesize(context.Get(),1);flow.AccumulateExposure(context.Get(),flow.Output(),true,false);
+        flow.FinishExposure(context.Get());
+        Near(Read(device.Get(),context.Get(),flow.Output(),32,24),Pixel{1,1,1,1},.0001f,"exposure resets across cut");
         rejected=false;
         try { flow.Synthesize(context.Get(),-1); } catch(const std::invalid_argument&) { rejected=true; }
         Require(rejected && !flow.Output(),"invalid synthesis published old output");
