@@ -1055,7 +1055,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
         bool nativePlayback = preferNative && descriptor.Width == 960 &&
             NativeGpuPrerender.PlaybackEnabled && !RequireNativePrerender;
         bool hdrInspection = descriptor.Width > 960 && NativeGpuPrerender.HdrEnabled &&
-            NativeGpuPrerender.HdrCandidate(descriptor.Slice) is not null && !RequireNativePrerender;
+            NativeGpuPrerender.CanCacheHdr(descriptor.Slice) && !RequireNativePrerender;
         var policy = hdrInspection ? "\n" + NativeGpuPrerender.HdrPolicyVersion + "|" +
             descriptor.Slice.ColourSettings : nativePlayback ? "\n" + NativeGpuPrerender.PlaybackPolicyVersion :
             preferNative ? "\n" + NativeGpuPrerender.CachePolicyVersion +
