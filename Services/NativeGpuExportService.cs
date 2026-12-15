@@ -11,6 +11,43 @@ namespace CrypticVideo.Services;
 /// audio mixer, container muxer and production fallback. Only completed,
 /// independently checked output is published.
 /// </summary>
+internal sealed class FlowParityWitnesses
+{
+    private readonly SortedSet<long> _mandatory=new();
+    private readonly long[] _first=Enumerable.Repeat(-1L,6).ToArray(),_last=Enumerable.Repeat(-1L,6).ToArray();
+    private byte _previous;
+    private long _index=-1;
+    internal void Observe(long index,byte flags)
+    {
+        if(index!=_index+1 || (flags&~63)!=0)throw new InvalidDataException("Invalid optical flow witness sequence.");
+        for(int bit=0;bit<6;bit++)if((flags&(1<<bit))!=0)
+        {
+            if(_first[bit]<0)_first[bit]=index;
+            _last[bit]=index;
+        }
+        // Every distinct detected cut/gap/EOF run gets both boundary sides.
+        // Repeated ordinary interpolation/exposure uses representative first/last
+        // witnesses, rather than rejecting all common alternating CFR phases.
+        if(((_previous^flags)&(2|4|32))!=0)
+        {
+            if(index>0)_mandatory.Add(index-1);
+            _mandatory.Add(index);
+        }
+        _previous=flags;_index=index;
+        if(_mandatory.Count>NativeGpuExportService.MaximumParitySamples)
+            throw new NotSupportedException("Rendered optical flow boundaries exceed parity budget.");
+    }
+    internal long[] Merge(IEnumerable<long> structural,long count)
+    {
+        if(_index!=count-1)throw new InvalidDataException("Incomplete optical flow witness stream.");
+        var all=new SortedSet<long>(structural);
+        foreach(long f in _first.Concat(_last).Concat(_mandatory))if(f>=0 && f<count)all.Add(f);
+        if(all.Count>NativeGpuExportService.MaximumParitySamples)
+            throw new NotSupportedException("Rendered optical flow witnesses exceed parity budget.");
+        return all.ToArray();
+    }
+}
+
 internal static class NativeGpuExportService
 {
     internal const string OptInVariable = "CRYPTICVIDEO_EXPERIMENTAL_NATIVE_GPU_EXPORT";
@@ -509,9 +546,14 @@ internal static class NativeGpuExportService
                 // The isolated worker owns its scheduled CPU/disk lease;
                 // never nest a managed resource lease around a child process.
                 string encoderName;
+                var renderedWitnesses=new FlowParityWitnesses();
                 using (RendererProfiler.Measure("Native export encode phase"))
                     encoderName = await NativeExportWorker.EncodeAsync(plan, videoSequence, settings,
-                        video, count, progress, token, maximumOutputBytes: maximumVideoBytes, firstFrame:firstFrame).ConfigureAwait(false);
+                        video, count, progress, token, maximumOutputBytes: maximumVideoBytes, firstFrame:firstFrame,witnesses:renderedWitnesses).ConfigureAwait(false);
+                samples=renderedWitnesses.Merge(samples,count);
+                if(maximumParityScratchBytes is {} actualReserved &&
+                    ParityScratchBytes(settings.Width,settings.Height,samples.Length,hdr)>actualReserved)
+                    throw new IOException("Rendered optical flow witnesses exceed reserved parity scratch.");
                 token.ThrowIfCancellationRequested();
                 progress?.Report(new RenderProgress(.88, "Mixing audio and muxing native video…"));
                 using (RendererProfiler.Measure("Native export audio mux phase"))
