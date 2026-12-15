@@ -20,11 +20,47 @@ internal sealed class GpuWorkloadAdmission
     // driver. Quarantine is process-lifetime; software work remains admitted.
     private string? _nativeQuarantineReason;
     internal string? NativeQuarantineReason => Volatile.Read(ref _nativeQuarantineReason);
-    internal bool NativeGpuAllowed => NativeQuarantineReason is null;
+    private readonly HashSet<Task> _activeRetirements = new();
+    internal bool NativeGpuAllowed
+    {
+        get { lock (_gate) return NativeQuarantineReason is null &&
+            _activeRetirements.All(t => t.IsCompletedSuccessfully); }
+    }
     internal void RequireNativeGpu()
     {
         if (NativeQuarantineReason is { } reason)
             throw new NotSupportedException("Native GPU work quarantined until editor restart: " + reason);
+        if (!NativeGpuAllowed)
+            throw new NotSupportedException("Previous native GPU session is still retiring.");
+    }
+
+    // Register before returning the bounded UI withdrawal. A healthy close
+    // permits GPU reuse; an unresponsive or faulted close releases only the
+    // scheduler barrier and permanently disables new native allocations.
+    internal void TrackActiveRetirement(Task drain, TimeSpan? limit = null)
+    {
+        lock (_gate)
+        {
+            if (drain.IsCompletedSuccessfully || !_activeRetirements.Add(drain)) return;
+            _previewPreparation?.CancelLocked();
+        }
+        _ = ObserveAsync();
+        async Task ObserveAsync()
+        {
+            string? reason = null;
+            try { await drain.WaitAsync(limit ?? TimeSpan.FromSeconds(12)).ConfigureAwait(false); }
+            catch (Exception ex) { reason = "Active GPU session retirement failed or timed out: " + ex.Message; }
+            lock (_gate)
+            {
+                if (reason is not null)
+                {
+                    Volatile.Write(ref _nativeQuarantineReason, NativeQuarantineReason ?? reason);
+                    _previewPreparation?.CancelLocked();
+                }
+                _activeRetirements.Remove(drain);
+            }
+            if (reason is not null) DiagnosticsLog.Write(reason);
+        }
     }
 
     private void QuarantineLocked(PreviewPreparation preparation, string reason)
@@ -201,7 +237,8 @@ internal sealed class GpuWorkloadAdmission
             token.ThrowIfCancellationRequested();
             lock (_gate)
             {
-                if (_previewPreparation is null) return;
+                if (_previewPreparation is null &&
+                    _activeRetirements.All(t => t.IsCompletedSuccessfully)) return;
             }
             await Task.Delay(100, token).ConfigureAwait(false);
         }
@@ -232,7 +269,7 @@ internal sealed class GpuWorkloadAdmission
                     for (var i = 0; i < index; i++)
                         higher |= _waiting[i] > 0;
                     if (_offlineActive is null && _previewPreparation is null && _exports == 0 &&
-                        !interactive && !memory && !higher)
+                        _activeRetirements.All(t => t.IsCompletedSuccessfully) && !interactive && !memory && !higher)
                     {
                         token.ThrowIfCancellationRequested();
                         var lease = new Lease(this, work);
