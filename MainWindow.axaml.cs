@@ -1031,12 +1031,16 @@ public partial class MainWindow : Window
             // owned floating windows, so the detached timeline's Closed
             // handler cannot reattach controls during owner teardown.
             _closing = true;
-            if (_nativeHdrMonitor is { } hdr)
+            if (_nativeHdrMonitor is not null || _embeddedHdr is not null || !_embeddedHdrRetirement.IsCompleted)
             {
                 e.Cancel=true;
                 if (_waitingForHdrShutdown) return;
                 _waitingForHdrShutdown=true;
-                try { await hdr.ShutdownAsync(); }
+                try
+                {
+                    await ShutdownEmbeddedHdrAsync();
+                    if (_nativeHdrMonitor is { } hdr) await hdr.ShutdownAsync();
+                }
                 finally { _waitingForHdrShutdown=false; }
                 _allowClose=true;
                 Close();
@@ -1603,6 +1607,7 @@ public partial class MainWindow : Window
             Margin = new Thickness(18)
         };
         var previewSurface = new Grid { Background = Brush.Parse("#080A0E") };
+        _hdrViewerSurface=previewSurface;
         previewSurface.Children.Add(_viewerImage);
         previewSurface.Children.Add(_previewPlaceholder);
         // Phase 1: opt-in native D3D11 texture surface, inserted above the
@@ -2468,7 +2473,7 @@ public partial class MainWindow : Window
             // Editing during playback can bump _revision before the old
             // decoder has emitted its last few buffered frames.
             var graphRevision = _revision;
-            _activeGpuFirstPlayback = HasEligibleGpuFirstPlan();
+            _activeGpuFirstPlayback = HasEligibleHdrFirstPlan() || HasEligibleGpuFirstPlan();
             var hybrid = _activeGpuFirstPlayback && _nativeCachePlayback?.UsesSoftwareFallback == true
                 ? _nativeCachePlayback : null;
             // Cancel an older graph-fingerprinting task *before* releasing
@@ -2516,7 +2521,8 @@ public partial class MainWindow : Window
             _previewBackendLabel = hybrid is not null
                 ? "Rolling GPU/software • audio master • software only in fallback spans"
                 : _activeGpuFirstPlayback
-                ? "GPU-first • D3D11VA/HLSL • audio master • no CPU video pipe"
+                ? HasEligibleHdrFirstPlan() ? "Native HDR10 • audio master • no CPU video pipe" :
+                    "GPU-first • D3D11VA/HLSL • audio master • no CPU video pipe"
                 : "Buffering FFmpeg composite preview • continuous audio clock";
             if (_viewerDetail is not null)
                 _viewerDetail.Text = _previewBackendLabel;
@@ -2674,8 +2680,10 @@ public partial class MainWindow : Window
         var audioLabel = sample.AudioBackend is null ? "" :
             $" • {sample.AudioBackend} {sample.EndpointLeadMs:0} ms endpoint lead / {sample.AudioQueueMs:0} ms PCM";
         _viewerDetail.Text = _activeGpuFirstPlayback
-            ? $"{_previewBackendLabel} • {_gpuCompositeSurface?.OutputSize.Width}×" +
-              $"{_gpuCompositeSurface?.OutputSize.Height} • dropped {sample.Dropped}/{observed} " +
+            ? $"{_previewBackendLabel} • " +
+              (HasEligibleHdrFirstPlan() ? "1920×1080" :
+                  $"{_gpuCompositeSurface?.OutputSize.Width}×{_gpuCompositeSurface?.OutputSize.Height}") +
+              $" • dropped {sample.Dropped}/{observed} " +
               $"({percentage:0.0}%) • late {sample.MaximumLatenessMs:0} ms" +
               nativeWorkloadLabel + audioLabel
             : $"{_previewBackendLabel} • {quality} • dropped " +
