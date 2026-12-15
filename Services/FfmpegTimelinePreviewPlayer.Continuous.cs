@@ -327,7 +327,17 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                             shownFrames++;
                         }
                     }
-                    else droppedFrames++;
+                    else
+                    {
+                        droppedFrames++;
+                        // Even a dropped software frame owns its interval.
+                        // Do not leave an old HDR surface or scopes visible
+                        // through a late/short software fallback region.
+                        if(rolling is not null && frame.Pixels.Length!=0 &&
+                            RollingSoftwareFrameSkipped is {} skipped)
+                            await skipped(generation,frame.TimelineTime);
+                        if(generation!=Generation)return;
+                    }
                     if (RendererProfiler.Enabled)
                         RendererProfiler.Observe("Playback lateness (ms)",
                             Math.Max(0, late * 1000));
