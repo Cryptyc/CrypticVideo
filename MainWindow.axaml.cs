@@ -2207,6 +2207,8 @@ public partial class MainWindow : Window
         ClearHighFidelityStill();
         _playingRequested = false;
         _activeGpuFirstPlayback = false;
+        _embeddedHdr?.SupersedePausedFrame(_project.PlayheadSeconds);
+        _nativeHdrMonitor?.SupersedePausedFrame(_project.PlayheadSeconds);
         // Do not let an earlier coalesced effects refresh restart playback
         // after the user explicitly pauses, seeks, or switches projects.
         _effectRefreshCancellation?.Cancel();
@@ -2858,6 +2860,8 @@ public partial class MainWindow : Window
         if (requestStarted == 0 || _pendingEdit is not null || _liveTimelineDirty)
             _scrubSnapshots.Clear();
         if (_playingRequested || _closing) return;
+        _embeddedHdr?.SupersedePausedFrame(_project.PlayheadSeconds);
+        _nativeHdrMonitor?.SupersedePausedFrame(_project.PlayheadSeconds);
         var started = requestStarted != 0 ? requestStarted : System.Diagnostics.Stopwatch.GetTimestamp();
         _reverseScrubWarmCancellation?.Cancel();
         NoteCacheSeek(_project.PlayheadSeconds);
