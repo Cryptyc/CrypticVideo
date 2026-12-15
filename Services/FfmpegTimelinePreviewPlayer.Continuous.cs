@@ -306,7 +306,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                             var native=GpuFrameDue;
                             // Convert the remaining audio-clock allowance to
                             // a monotonic deadline before dispatching to UI.
-                            var remaining=due+Math.Min(.095,2/rate.Value)-Elapsed();
+                            var remaining=due+Math.Min(.095,2/sequence.FramesPerSecond)-Elapsed();
                             var deadline=Stopwatch.GetTimestamp()+
                                 (long)(Math.Max(0,remaining)*Stopwatch.Frequency);
                             bool presented=timed is not null
