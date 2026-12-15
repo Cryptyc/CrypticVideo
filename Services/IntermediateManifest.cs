@@ -29,7 +29,7 @@ internal sealed record IntermediateManifest(string Key, int Frames, string Rate,
     internal bool Matches(BackgroundPreviewCache.Segment segment, string media, CancellationToken token) =>
         Key == segment.Key && Frames == segment.FrameCount && Rate == segment.Rate.Ffmpeg &&
         Width == segment.Width && Height == segment.Height &&
-        (segment.HdrNativeInspection ? Codec == "hevc-main10" : segment.NativePlayback ? Codec == "h264" : Codec is "ffv1" or "png") &&
+        (segment.HdrNativeInspection ? Codec is "hevc-main10" or "hevc-main10-software" : segment.NativePlayback ? Codec == "h264" : Codec is "ffv1" or "png") &&
         Bytes > 1024 && Bytes == new FileInfo(media).Length &&
         Hash == Digest(media, token);
 
