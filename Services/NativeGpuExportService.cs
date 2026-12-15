@@ -71,7 +71,7 @@ internal static class NativeGpuExportService
         sequence.Clips.Where(c=>!c.IsAudio).All(c=>
             IsFrameAligned(c.Start,sequence.FrameRate) && c.Duration>0 &&
             IsFrameAligned(c.Duration,sequence.FrameRate) &&
-            (c.IsStillImage || c.IsAdjustmentLayer || IsFrameAligned(c.SourceIn,sequence.FrameRate)));
+            (c.IsStillImage || c.IsAdjustmentLayer || (GpuOpticalFlowTiming.Enabled && GpuOpticalFlowTiming.WantsFlow(c)) || IsFrameAligned(c.SourceIn,sequence.FrameRate)));
 
     internal static bool HasExactVideoCadence(MediaAsset asset, SequenceFrameRate rate) =>
         asset.HasVideo && asset.RotationDegrees==0 && asset.VariableFrameCadence==false &&
@@ -167,7 +167,7 @@ internal static class NativeGpuExportService
                 }
                 if(StackEffectRules.IsTemporal(effect.Kind))
                 {
-                    int history=effect.Kind==StackEffectKind.MotionTrails?4:2;
+                    int history=effect.Kind==StackEffectKind.MotionTrails?4:effect.Kind==StackEffectKind.OpticalFlowMotionBlur?1:2;
                     for(int i=0;i<=history+1;i++)
                     {
                         long at=Frame(clip.Start)+i;
@@ -386,7 +386,9 @@ internal static class NativeGpuExportService
                         info.BitDepth != 8 || info.Profile != settings.OutputColour) ||
                     (info.BitDepth==10 ? asset.PixelFormat is not ("yuv420p10le" or "p010le") :
                         asset.PixelFormat is not ("yuv420p" or "nv12")) ||
-                    !HasExactVideoCadence(asset,sequence.FrameRate))
+                    (!HasExactVideoCadence(asset,sequence.FrameRate) && !(GpuOpticalFlowTiming.Enabled &&
+                        videoSequence.Clips.Where(c=>!c.IsAudio && !c.IsStillImage && !c.IsAdjustmentLayer &&
+                            string.Equals(c.SourcePath,source,StringComparison.OrdinalIgnoreCase)).All(GpuOpticalFlowTiming.WantsFlow))))
                     throw new NotSupportedException("Native export requires matching colour profile, bit depth, " +
                         "unrotated original video and sequence cadence. Other sources use FFmpeg.");
                 media.Add(asset);
