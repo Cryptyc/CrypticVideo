@@ -18,7 +18,7 @@ internal static class ExpandedVideoEffectsChecks
             StackEffectKind.Halation,
             StackEffectKind.AdaptiveSharpen, StackEffectKind.LensFlare,
             StackEffectKind.DropShadow, StackEffectKind.AnimatedFilmGrain,
-            StackEffectKind.MotionTrails, StackEffectKind.TemporalShutterBlur };
+            StackEffectKind.MotionTrails, StackEffectKind.TemporalShutterBlur, StackEffectKind.OpticalFlowMotionBlur };
 
     public static void Run()
     {
@@ -61,7 +61,7 @@ internal static class ExpandedVideoEffectsChecks
                     Require(!StackEffectRules.IsValid(bad, false), "unused parameter accepted " + kind);
                 }
             }
-            var chain = StackEffectFilterBuilder.Video(new[] { effect });
+            var chain = StackEffectFilterBuilder.Video(new[] { effect },motionFlowRate:SequenceFrameRate.Fps30);
             Require(chain.Length > 0 && chain.StartsWith(","), "missing filter " + kind);
             Require(StackEffectFilterBuilder.Video(new[] { effect with { Enabled = false } }) == "",
                 "bypass not neutral " + kind);
@@ -69,7 +69,7 @@ internal static class ExpandedVideoEffectsChecks
                 "zero amount not neutral " + kind);
             var animated = effect with { AmountKeys = new[] {
                 new StackAmountKeyframe(0, min), new StackAmountKeyframe(2, max) } };
-            var animatedGraph = StackEffectFilterBuilder.Video(new[] { animated, animated }, 5, 1);
+            var animatedGraph = StackEffectFilterBuilder.Video(new[] { animated, animated }, 5, 1,motionFlowRate:SequenceFrameRate.Fps30);
             Require(animatedGraph.Contains("fxLow5_0") && animatedGraph.Contains("fxLow5_1") &&
                 animatedGraph.Contains("T+1"), "duplicate animation lost order or time " + kind);
             if (StackEffectRules.CanApplyToSource(kind))
@@ -198,7 +198,7 @@ internal static class ExpandedVideoEffectsChecks
             foreach (var kind in Kinds)
             {
                 var effect = StackEffectRules.Create(kind);
-                var chain = StackEffectFilterBuilder.Video(new[] { effect }, 3, bitDepth: depth);
+                var chain = StackEffectFilterBuilder.Video(new[] { effect }, 3, bitDepth: depth,motionFlowRate:SequenceFrameRate.Fps30);
                 var actual = await HashFrames(ffmpeg, format, chain, alpha: alpha);
                 if ((kind != StackEffectKind.DropShadow || alpha) && actual.SequenceEqual(baseline))
                     throw new InvalidOperationException(kind + " produced no pixel changes in " + format);
