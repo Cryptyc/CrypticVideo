@@ -2,11 +2,11 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 
-// GPU-only SDR motion analysis. One instance per immediate context/raster;
+// GPU-only SDR/PQ/HLG motion analysis. One instance per immediate context/raster;
 // callers own synchronization, source texture lifetime and budget admission.
 // Source texture contents must not change until queued synthesis completes.
 // Compute slots are cleared, not restored; unbind inputs/outputs from other
-// stages and rebind downstream state explicitly. Opaque SDR sources only.
+// stages and rebind downstream state explicitly. Opaque sources only; HDR synthesis works in linear light.
 // Borrowed views remain valid until the instance is destroyed; their contents
 // change on the next Estimate/Synthesize. No CPU frame readback.
 class GpuOpticalFlow final {
@@ -16,10 +16,10 @@ public:
     static constexpr unsigned long long RequiredBytes(UINT w, UINT h) noexcept {
         return 16ull + 16ull*w*h + 32ull*((w+Tile-1)/Tile)*((h+Tile-1)/Tile);
     }
-    GpuOpticalFlow(ID3D11Device* device, UINT width, UINT height);
+    GpuOpticalFlow(ID3D11Device* device, UINT width, UINT height, UINT profile=0);
     GpuOpticalFlow(const GpuOpticalFlow&) = delete;
     GpuOpticalFlow& operator=(const GpuOpticalFlow&) = delete;
-    // Inputs: single-sample, single-mip, normalized SDR RGBA, same raster
+    // Inputs: single-sample, single-mip, normalized RGBA (profile 0=SDR, 1=PQ, 2=HLG), same raster
     // and device. Vector xy is displacement in full-resolution pixels;
     // z is mean absolute luma error and w is match confidence (0..1).
     void Estimate(ID3D11DeviceContext* context, ID3D11ShaderResourceView* first,
@@ -41,7 +41,7 @@ private:
     struct alignas(16) Constants {
         UINT width, height, gridWidth, gridHeight;
         float phase, shutter;
-        UINT cut, padding;
+        UINT cut, profile;
     };
     static_assert(sizeof(Constants)==32);
     void ValidateContext(ID3D11DeviceContext*) const;
@@ -50,7 +50,7 @@ private:
                   ID3D11ShaderResourceView* const*, const Constants&, UINT, UINT);
     Surface Allocate(UINT,UINT);
     Ptr<ID3D11Device> device_;
-    UINT width_, height_, gridWidth_, gridHeight_;
+    UINT width_, height_, gridWidth_, gridHeight_, profile_;
     Ptr<ID3D11ComputeShader> estimate_, classify_, synthesize_;
     Ptr<ID3D11Buffer> constants_;
     Ptr<ID3D11SamplerState> sampler_;
