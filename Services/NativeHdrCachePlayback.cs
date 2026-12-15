@@ -2,8 +2,8 @@ using CrypticVideo.Models;
 
 namespace CrypticVideo.Services;
 
-/// <summary>Leases verified, video-only Main10 tiles for a bounded complete
-/// sequence. Partial coverage remains live until HDR rolling handoffs are qualified.</summary>
+/// <summary>Leases verified video-only Main10 tiles. Frame-aligned requested
+/// ranges select cached plans; uncovered frames select the original live plan.</summary>
 internal sealed class NativeHdrCachePlayback : IDisposable
 {
     private readonly BackgroundPreviewCache _cache;
@@ -11,7 +11,18 @@ internal sealed class NativeHdrCachePlayback : IDisposable
     private readonly long _generation, _revision;
     private readonly List<FileStream> _files = new();
     private bool _disposed;
-    internal GpuCompositePlan Plan { get; private set; } = null!;
+    private sealed record Span(int First,int End,GpuCompositePlan Plan);
+    private readonly List<Span> _spans=new();
+    private SequenceFrameRate _rate=SequenceFrameRate.Fps30;
+    private GpuCompositePlan? _live;
+    internal GpuCompositePlan Plan => _live ?? _spans[0].Plan;
+    internal GpuCompositePlan PlanAt(double time)
+    {
+        var frame=SequenceTimecode.FrameAt(Math.Max(0,time),_rate);
+        foreach(var span in _spans)
+            if(frame>=span.First && frame<span.End)return span.Plan;
+        return _live ?? Plan; // only reachable at the exact terminal boundary
+    }
     internal bool IsCurrent => !_disposed && _cache.HdrInspectionCurrent(_generation, _revision, _tiles);
 
     private NativeHdrCachePlayback(BackgroundPreviewCache cache,
@@ -21,7 +32,8 @@ internal sealed class NativeHdrCachePlayback : IDisposable
     }
 
     internal static async Task<NativeHdrCachePlayback?> PrepareAsync(BackgroundPreviewCache cache,
-        RenderSequence original, int width, int height, CancellationToken token)
+        RenderSequence original, int width, int height, CancellationToken token,
+        IReadOnlyList<MediaAsset> originalMedia)
     {
         var tiles=cache.HdrInspectionTiles(original,out var generation,out var revision);
         if (tiles.Length==0) return null;
@@ -34,8 +46,9 @@ internal sealed class NativeHdrCachePlayback : IDisposable
                 token.ThrowIfCancellationRequested();
                 result._files.Add(new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read,1));
             }
-            var media=new List<MediaAsset>();
-            var clips=new List<RenderClip>();
+            result._rate=original.FrameRate;
+            var ranges=cache.ManualRanges.ToArray();
+            var total=SequenceTimecode.VideoFrameCount(original.DurationSeconds,original.FrameRate);
             var batch=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
             var profile=original.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709;
             foreach(var tile in tiles)
@@ -54,17 +67,31 @@ internal sealed class NativeHdrCachePlayback : IDisposable
                     !double.IsFinite(asset.DurationSeconds) ||
                     Math.Abs(asset.DurationSeconds-tile.FrameCount/tile.Fps)>1/tile.Fps)
                     throw new InvalidDataException("Unexpected HDR cache video format.");
-                media.Add(asset);
-                clips.Add(new RenderClip("Native HDR cached tile",tile.FilePath,2,
+                var clip=new RenderClip("Native HDR cached tile",tile.FilePath,2,
                     SequenceTimecode.SecondsAt(tile.StartFrame,tile.Rate),
                     SequenceTimecode.SecondsAt(tile.FrameCount,tile.Rate),0,
                     new ClipEffects(),false,false,"",Array.Empty<ClipKeyframe>(),
                     VideoTransitionKind.None,0,0,AudioTransitionKind.None,0,0,
-                    ColourInfo:asset.ColourInfo));
+                    ColourInfo:asset.ColourInfo);
+                var range=ranges.Single(r=>r.ContainsTile(tile.StartFrame/BackgroundPreviewCache.SegmentFrames,original.FrameRate));
+                var first=Math.Max(tile.StartFrame,range.FirstFrame);
+                var end=Math.Min(tile.StartFrame+tile.FrameCount,range.EndFrame);
+                if(first>=end)continue;
+                var sequence=new RenderSequence(new[]{clip},original.DurationSeconds,original.Settings,
+                    Tracks:TimelineTrack.Defaults(),ColourSettings:original.ColourSettings);
+                result._spans.Add(new Span(first,end,GpuCompositePlan.BuildHdrMonitor(sequence,new[]{asset},width,height)));
             }
-            var sequence=new RenderSequence(clips,original.DurationSeconds,original.Settings,
-                Tracks:TimelineTrack.Defaults(),ColourSettings:original.ColourSettings);
-            result.Plan=GpuCompositePlan.BuildHdrMonitor(sequence,media,width,height);
+            result._spans.Sort((a,b)=>a.First.CompareTo(b.First));
+            if(result._spans.Count==0)throw new NotSupportedException("No usable HDR tile intervals.");
+            var cursor=0;
+            bool complete=true;
+            foreach(var span in result._spans)
+            {
+                if(span.First!=cursor)complete=false;
+                cursor=span.End;
+            }
+            if(!complete || cursor!=total)
+                result._live=GpuCompositePlan.BuildHdrMonitor(original,originalMedia,width,height);
             token.ThrowIfCancellationRequested();
             if (!result.IsCurrent) throw new OperationCanceledException("HDR cache changed during preparation.");
             return result;
