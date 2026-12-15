@@ -124,6 +124,7 @@ internal sealed class NativeHdrMonitorView : Grid
                 _generation=int.MinValue;
                 Interlocked.Increment(ref _epoch);
                 _forceRefresh=true;
+                ResetScopeTracking();
             }
             // Same playhead is still revalidated periodically: moving the
             // window to an SDR monitor must not keep a stale HDR display.
@@ -149,6 +150,7 @@ internal sealed class NativeHdrMonitorView : Grid
             _generation=generation;
             Interlocked.Increment(ref _epoch);
             _forceRefresh=true;
+            ResetScopeTracking();
         }
         if (!_work.IsCompleted) return false;
         if (_last == time && !_forceRefresh) return true;
@@ -198,6 +200,15 @@ internal sealed class NativeHdrMonitorView : Grid
         finally { await ReleaseRendererAsync(); }
     }
 
+    private void ResetScopeTracking()
+    {
+        _waitingScope=false;
+        _lastScopeTime=double.NaN;
+        _lastScopeRequestAt=0;
+        _pendingScopeTime=double.NaN;
+        _scopes.Reset();
+    }
+
     private async Task CheckDisplayAsync()
     {
         try
@@ -205,11 +216,13 @@ internal sealed class NativeHdrMonitorView : Grid
             var renderer = _renderer;
             if (renderer is not null)
             {
+                var epoch=Interlocked.Read(ref _epoch);
                 var poll=_waitingScope;
                 var validate=_lastDisplayCheckAt==0 ||
                     Stopwatch.GetElapsedTime(_lastDisplayCheckAt)>=TimeSpan.FromMilliseconds(250);
                 if(validate) _lastDisplayCheckAt=Stopwatch.GetTimestamp();
                 var result=await Task.Run(() => (Changed:validate && renderer.ValidateHdrDisplay(), Sample:poll?renderer.ReadScopes():null));
+                if (_stopping || epoch!=Interlocked.Read(ref _epoch)) return;
                 var sample=result.Sample;
                 if (!_stopping && sample is not null)
                 {
@@ -239,6 +252,7 @@ internal sealed class NativeHdrMonitorView : Grid
                     var opened = NativeGpuCompositor.OpenHdrMonitor(_plan, RenderWidth, RenderHeight);
                     try
                     {
+                        opened.SetScrubCache(true);
                         opened.OpenHdrWindow(hwnd, _colour.HdrPeakNits,
                             _colour.ExportMaxCll, _colour.ExportMaxFall);
                         return opened;
