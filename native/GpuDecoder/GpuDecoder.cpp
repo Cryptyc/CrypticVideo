@@ -34,6 +34,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <utility>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -879,7 +880,10 @@ struct Decoder {
                 if(pairCallback && lowerPts>=0) {emitLower();return 0;}
                 return 1;
             }
-            if (reachedEof) return 1;
+            if (reachedEof) {
+                // EAGAIN after draining is not a certified EOF bracket.
+                return 1;
+            }
             const auto readStart=std::chrono::steady_clock::now();
             const int read = api.av_read_frame(input, packet);
             inputWaitMs+=std::chrono::duration<double,std::milli>(
