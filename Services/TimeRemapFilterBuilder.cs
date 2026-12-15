@@ -101,8 +101,12 @@ internal static class TimeRemapFilterBuilder
         var filter = new StringBuilder();
         // Reverse must start on the LAST frame within the selected range,
         // not a decoder padding frame just beyond its upper boundary.
-        var selectedSpan = timeMap.Reverse
-            ? Math.Max(1.0 / fpsValue, travel) : travel + sourcePad;
+        var opticalReverse=timeMap.Reverse && timeMap.FrameInterpolation==TimeRemapInterpolation.OpticalFlow;
+        // Optical reverse owns the inclusive source anchor, matching the
+        // native SourceAt map. Retain earlier frames for interpolation drain.
+        if(opticalReverse)start=Math.Max(0,start-sourcePad);
+        var selectedSpan = opticalReverse ? Math.Max(1.0/fpsValue,maximum-seek-start+1e-6) :
+            timeMap.Reverse ? Math.Max(1.0 / fpsValue, travel) : travel + sourcePad;
         filter.Append($"trim=start={N(start)}:duration={N(selectedSpan)},");
         if (timeMap.Reverse)
             filter.Append("setpts=PTS-STARTPTS,reverse,setpts=PTS-STARTPTS,");
