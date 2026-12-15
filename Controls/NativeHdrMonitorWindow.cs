@@ -60,7 +60,9 @@ internal sealed class NativeHdrMonitorView : Grid
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(16) };
     private readonly GpuCompositePlan _plan;
     private readonly Func<double,GpuCompositePlan>? _planAt;
-    private GpuCompositePlan? _openedPlan;
+    private GpuCompositePlan? _openedPlan, _requestedPlan;
+    private bool _referencePq;
+    private int _displayPeakOverride;
     internal int OutputWidth { get; }
     internal int OutputHeight { get; }
     private readonly ColourManagementSettings _colour;
@@ -108,7 +110,24 @@ internal sealed class NativeHdrMonitorView : Grid
         };
         if (!embedded)
         {
-            SetRow(picker, 1); Children.Add(picker);
+            var displayPicker=new ComboBox
+            {
+                ItemsSource=new[]{"Display-adaptive (DXGI)","Reference PQ (no application shoulder)",
+                    "Display target 400 nits","Display target 600 nits","Display target 1000 nits",
+                    "Display target 1600 nits","Display target 2000 nits"},
+                SelectedIndex=0
+            };
+            displayPicker.SelectionChanged+=(_,_) =>
+            {
+                _referencePq=displayPicker.SelectedIndex==1;
+                _displayPeakOverride=displayPicker.SelectedIndex switch
+                { 2=>400,3=>600,4=>1000,5=>1600,6=>2000,_=>0 };
+                Interlocked.Increment(ref _epoch);
+                _forceRefresh=true;
+            };
+            var options=new StackPanel {Orientation=Orientation.Horizontal,Spacing=8};
+            options.Children.Add(picker); options.Children.Add(displayPicker);
+            SetRow(options, 1); Children.Add(options);
             SetRow(_scopes, 2); Children.Add(_scopes);
             SetRow(_status, 3); Children.Add(_status);
         }
@@ -119,9 +138,10 @@ internal sealed class NativeHdrMonitorView : Grid
             if (_stopping) return;
             var next = _time();
             if (next is null) { _ = WithdrawAsync(null); return; }
-            if (!_work.IsCompleted || _host.Handle == IntPtr.Zero) return;
+            if (_host.Handle == IntPtr.Zero) return;
             if (_externalClock())
             {
+                if (!_work.IsCompleted) return;
                 // The audio-master callback owns video selection. This
                 // timer never renders a duplicate transport frame.
                 if (_waitingScope || _lastDisplayCheckAt==0 ||
@@ -140,6 +160,8 @@ internal sealed class NativeHdrMonitorView : Grid
             // window to an SDR monitor must not keep a stale HDR display.
             var fps=_plan.Graph.Snapshot.FrameRate.Value;
             var time=Math.Floor(Math.Max(0,next.Value)*fps+1e-6)/fps;
+            ObserveRequestedPlan(time);
+            if (!_work.IsCompleted) return;
             if (_last == time && _renderer is not null && !_forceRefresh)
             {
                 if (_waitingScope || _lastDisplayCheckAt==0 ||
@@ -162,10 +184,21 @@ internal sealed class NativeHdrMonitorView : Grid
             _forceRefresh=true;
             ResetScopeTracking();
         }
+        ObserveRequestedPlan(time);
         if (!_work.IsCompleted) return false;
         if (_last == time && !_forceRefresh) return true;
         _work=RenderAsync(time,_host.Handle,Interlocked.Read(ref _epoch));
         return true;
+    }
+
+    private void ObserveRequestedPlan(double time)
+    {
+        var plan=_planAt?.Invoke(time) ?? _plan;
+        if(ReferenceEquals(plan,_requestedPlan))return;
+        _requestedPlan=plan;
+        Interlocked.Increment(ref _epoch);
+        _forceRefresh=true;
+        ResetScopeTracking();
     }
 
     internal void Invalidate()
@@ -287,6 +320,8 @@ internal sealed class NativeHdrMonitorView : Grid
                 _openedPlan=plan;
                 if (_stopping || epoch!=Interlocked.Read(ref _epoch)) return;
             }
+            var referencePq=_referencePq;
+            var displayPeakOverride=_displayPeakOverride;
             var (times, layers) = plan.Evaluate(time);
             var pendingTime=_pendingScopeTime;
             var pollPrevious=_waitingScope;
@@ -296,6 +331,7 @@ internal sealed class NativeHdrMonitorView : Grid
             var result = await Task.Run(() =>
             {
                 var prior=pollPrevious?renderer.ReadScopes():null;
+                renderer.SetHdrDisplayPolicy(referencePq,displayPeakOverride);
                 renderer.RequestScopes(requestScopes);
                 if (renderer.Render(times, layers, 0, out _) == NativeGpuCompositor.FrameStatus.Busy)
                     return (Presented: false, Sample: (ColorScopeSample?)null, Prior:prior);
@@ -304,6 +340,10 @@ internal sealed class NativeHdrMonitorView : Grid
                     renderer.DiscardFrame(0);
                     return (Presented:false,Sample:(ColorScopeSample?)null,Prior:prior);
                 }
+                var metrics=renderer.ReadMetrics();
+                if(metrics.HasGpuTiming)RendererProfiler.Observe("HDR native GPU frame ms",metrics.GpuMs);
+                if(metrics.DecodeMs>=0)RendererProfiler.Observe("HDR native decode ms",metrics.DecodeMs);
+                if(metrics.MemoryRatio is { } ratio)RendererProfiler.Observe("HDR native VRAM budget ratio",ratio);
                 if(!renderer.PresentHdr(0)) return (Presented:false,Sample:(ColorScopeSample?)null,Prior:prior);
                 return (Presented: true, Sample: requestScopes?renderer.ReadScopes():null,Prior:prior);
             });
@@ -333,7 +373,7 @@ internal sealed class NativeHdrMonitorView : Grid
         catch (Exception ex) { await FailAsync(ex); }
     }
 
-    private void UpdateStatus() => _status.Text = $"HDR10 PQ output · {_plan.NativeHdrProfile} composition · {OutputWidth}×{OutputHeight} · {_last:0.000}s · display-adaptive highlights · " +
+    private void UpdateStatus() => _status.Text = $"HDR10 PQ output · {_plan.NativeHdrProfile} composition · {OutputWidth}×{OutputHeight} · {_last:0.000}s · {(_referencePq?"reference PQ":_displayPeakOverride>0?$"target {_displayPeakOverride} nits":"display-adaptive highlights")} · " +
         (double.IsFinite(_lastScopeTime)?$"Pre-display scopes {_lastScopeTime:0.000}s · ":"Waiting for pre-display scopes · ") +
         "Rec.2020 luminance, PQ-spaced nits · confidence monitor · scopes up to 10 Hz";
 
