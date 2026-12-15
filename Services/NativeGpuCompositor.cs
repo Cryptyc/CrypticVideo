@@ -217,7 +217,7 @@ internal sealed class NativeGpuCompositor : IDisposable
             throw new ArgumentException("Invalid native HDR source colour contract.", nameof(hdrSourceProfiles));
         if (deliveryRasters is not null && ((transparent && (hdrSourceProfiles is null || paths.Count!=1)) || deliveryRasters.Length != paths.Count * 2))
             throw new ArgumentException("Invalid delivery raster table.", nameof(deliveryRasters));
-        GpuWorkloadAdmission.Shared.RequireNativeGpu();
+        using var nativeFrame=GpuWorkloadAdmission.Shared.EnterNativeFrame();
         if (!NativeGpuDecoder.IsInstalled)
             throw new NotSupportedException(
                 "The optional native FFmpeg 9 D3D11VA library is not installed. " +
@@ -287,6 +287,7 @@ internal sealed class NativeGpuCompositor : IDisposable
             slot is < 0 or >= MaximumSurfaces)
             throw new ArgumentException(
                 "Invalid Phase 5 compositing stage count, parameters or output slot.");
+        using var nativeFrame=GpuWorkloadAdmission.Shared.EnterNativeFrame();
         using var times = new PinnedArray<double>(sourceTimes);
         using var constants = new PinnedArray<GpuLayerConstants>(layers);
         var status = _api.Render(_handle, times.Pointer, constants.Pointer,
