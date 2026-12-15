@@ -2,8 +2,8 @@ using System.Runtime.InteropServices;
 
 namespace CrypticVideo.Services;
 
-/// <summary>Optional GPU seed for the existing CPU-verified translation tracker.
-/// One native device/session per bounded tracking pass; no frame history retained.</summary>
+/// <summary>Optional GPU seed for CPU-verified translation, similarity and planar tracking.
+/// One native device/session per bounded pass; the latest pair's fields are reused for all features.</summary>
 internal sealed class NativeOpticalFlowTracker : IDisposable
 {
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
