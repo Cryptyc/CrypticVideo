@@ -164,6 +164,8 @@ internal static class NativeGpuPrerender
         string destination,long budget,long scratch,CancellationToken token)
     {
         var script=destination+".filter";
+        await using var reverse=await OpticalReversePreparation.PrepareAsync(sequence,token).ConfigureAwait(false);
+        sequence=reverse.Sequence;
         try
         {
             await File.WriteAllTextAsync(script,TimelineRenderService.BuildFilterGraph(sequence,settings,includeAudio:false),token)
