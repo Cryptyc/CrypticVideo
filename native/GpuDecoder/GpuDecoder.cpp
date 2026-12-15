@@ -955,6 +955,34 @@ bool __cdecl cv_gpu_prepare_reuse(void* handle) noexcept {
 bool __cdecl cv_gpu_prepare_handoff(void* handle) noexcept {
     return handle && reinterpret_cast<Decoder*>(handle)->PrepareReuse(true);
 }
+// Decode on the decoder's own device, then return its single output slot
+// to key zero. No compositor device, texture import or shader is needed.
+int __cdecl cv_gpu_prepare_boundary(void* handle,double seconds,int strict) noexcept {
+    if(!handle)return -1;
+    if(seconds<0)return 0;
+    double pts{};int depth{};
+    const auto status=strict?cv_gpu_decode_export(handle,seconds,0,&pts,&depth):
+        cv_gpu_decode(handle,seconds,0,&pts,&depth);
+    if(status!=0)return status;
+    auto* decoder=reinterpret_cast<Decoder*>(handle);
+    auto& slot=decoder->output[0];
+    if(!slot.mutex || slot.mutex->AcquireSync(1,50)!=S_OK) {
+        decoder->fatal=true;return -1;
+    }
+    if(slot.mutex->ReleaseSync(0)!=S_OK || (strict && depth!=8)) {
+        decoder->fatal=true;return -1;
+    }
+    return 0;
+}
+bool __cdecl cv_gpu_decoder_adapter(void* handle,LUID* luid) noexcept {
+    if(!handle || !luid)return false;
+    auto* decoder=reinterpret_cast<Decoder*>(handle);
+    ComPtr<IDXGIDevice> dxgi;ComPtr<IDXGIAdapter> adapter;
+    DXGI_ADAPTER_DESC desc{};
+    if(!decoder->device || FAILED(decoder->device.As(&dxgi)) ||
+       FAILED(dxgi->GetAdapter(&adapter)) || FAILED(adapter->GetDesc(&desc)))return false;
+    *luid=desc.AdapterLuid;return true;
+}
 __declspec(dllexport) void __cdecl cv_gpu_close(void* decoder) noexcept {
     delete reinterpret_cast<Decoder*>(decoder);
 }
