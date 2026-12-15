@@ -14,7 +14,7 @@ internal sealed class GpuWorkloadAdmission
     private readonly object _gate = new();
     private readonly int[] _waiting = new int[4];
     private Lease? _offlineActive;
-    private int _exports;
+    private int _exports,_nativeFrames;
     private PreviewPreparation? _previewPreparation;
     // Native ownership cannot be recovered by forcibly closing a stalled
     // driver. Quarantine is process-lifetime; software work remains admitted.
@@ -35,6 +35,23 @@ internal sealed class GpuWorkloadAdmission
             _lastPreview=Stopwatch.GetTimestamp();_hasPreview=true;
             if(_offlineActive?.Kind==Work.Tracking)PreemptLowerLocked(Work.ExplicitRender);
             return NativeGpuAllowed;
+        }
+    }
+    internal IDisposable EnterNativeFrame()
+    {
+        lock(_gate)
+        {
+            RequireNativeGpu();_nativeFrames++;
+            return new NativeFrameLease(this);
+        }
+    }
+    private sealed class NativeFrameLease(GpuWorkloadAdmission owner):IDisposable
+    {
+        private GpuWorkloadAdmission? _owner=owner;
+        public void Dispose()
+        {
+            if(Interlocked.Exchange(ref _owner,null) is {} current)
+                lock(current._gate)current._nativeFrames--;
         }
     }
     internal void RequireNativeGpu()
@@ -261,7 +278,7 @@ internal sealed class GpuWorkloadAdmission
     {
         lock(_gate)
         {
-            if(!NativeGpuAllowed || _offlineActive is not null || _exports!=0 || _previewPreparation is not null ||
+            if(!NativeGpuAllowed || _offlineActive is not null || _exports!=0 || _nativeFrames!=0 || _previewPreparation is not null ||
                 _waiting.Any(x=>x>0) || (_hasPreview && Stopwatch.GetElapsedTime(_lastPreview)<TimeSpan.FromMilliseconds(500)) ||
                 (_hasPressure && Stopwatch.GetElapsedTime(_lastPressure)<TimeSpan.FromSeconds(3)))return null;
             return _offlineActive=new Lease(this,Work.Tracking);
