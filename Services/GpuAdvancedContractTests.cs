@@ -439,6 +439,28 @@ internal static class GpuAdvancedContractTests
                 var native=GpuCompositePlan.Build(sequence,new[]{asset},nativeHdr:true);
                 Require(native.NativeHdrProfile==profile && native.Layers.Count==1,
                     "explicit matching HDR plan admitted");
+                var monitor = GpuCompositePlan.BuildHdrMonitor(sequence, new[]{asset}, 1920, 1080);
+                var delivery = GpuCompositePlan.Build(sequence, new[]{asset}, nativeHdr:true,
+                    deliveryCanvas:true, deliveryWidth:1920, deliveryHeight:1080);
+                Require(monitor.NativeHdrProfile==profile && monitor.ExactFramePlayback &&
+                    monitor.Layers[0].DeliveryGeometry is not null &&
+                    Equals(monitor.Layers[0].DeliveryGeometry, delivery.Layers[0].DeliveryGeometry),
+                    "HDR monitor uses the delivery source raster");
+                var frame = monitor.Evaluate(0);
+                var output = delivery.EvaluateExport(0, sequence.FrameRate);
+                Require(frame.Times.SequenceEqual(output.Times) &&
+                    frame.Layers[0].Operation.Y == output.Layers[0].Operation.Y &&
+                    frame.Layers[0].Operation.Y == -2,
+                    "HDR monitor evaluates the same frame and raster operation as delivery");
+                bool mismatchRejected=false;
+                try { GpuCompositePlan.BuildHdrMonitor(sequence, new[]{new MediaAsset {
+                    FilePath=hdrPath, HasVideo=true, Width=1920, Height=1080,
+                    ColourInfo=new MediaColourInfo(), DurationSeconds=4,
+                    FramesPerSecond=sequence.FrameRate.Value,
+                    NominalFramesPerSecond=sequence.FrameRate.Value, VariableFrameCadence=false
+                }}, 1920,1080); }
+                catch(NotSupportedException){mismatchRejected=true;}
+                Require(mismatchRejected,"HDR monitor rejects mismatched source metadata");
                 var wrongClock = sequence with
                 {
                     Clips = new[] { clip with { StableVideoClock = true } }
