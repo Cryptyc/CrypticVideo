@@ -3923,7 +3923,7 @@ __declspec(dllexport) int __cdecl cv_composite_export_open_hdr(
     catch(const std::exception& ex) {compositor->SetError(ex);return -1;}
     catch(...) {return -1;}
 }
-__declspec(dllexport) unsigned int __cdecl cv_composite_export_abi() noexcept { return 2; }
+__declspec(dllexport) unsigned int __cdecl cv_composite_export_abi() noexcept { return 3; }
 __declspec(dllexport) int __cdecl cv_composite_export_open(
     void* handle,const wchar_t* path,int hevc,int rateNum,int rateDen,int kbps) noexcept {
     if(!handle) return -1;

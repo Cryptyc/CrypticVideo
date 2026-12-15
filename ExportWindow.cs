@@ -599,7 +599,7 @@ internal sealed class ExportWindow : Window
                 result.CompatibilityCodec ? "MPEG-4 compatibility encoding" :
                 "software/system encoding";
             detail += result.UsedNativeGpuCompositing
-                ? ", native D3D11/HLSL GPU compositing (NV12/NVENC)"
+                ? ", native D3D11/HLSL GPU compositing"
                 : result.UsedGpuCompositing
                     ? ", CUDA GPU layer compositing" : ", CPU layer compositing";
             _progressText.Text = $"Export complete: {destination} " +

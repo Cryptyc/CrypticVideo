@@ -46,8 +46,12 @@ internal static class NativeExportSmoke
                     settings with { Codec = codec, Destination = output },
                     progress, CancellationToken.None);
                 if (!result.UsedNativeGpuCompositing || !result.UsedGpu || result.FellBack ||
-                    !File.Exists(output))
+                    !File.Exists(output) ||
+                    !new[] { codec == ExportVideoCodec.Hevc ? "hevc_nvenc" : "h264_nvenc",
+                        codec == ExportVideoCodec.Hevc ? "hevc_qsv" : "h264_qsv",
+                        codec == ExportVideoCodec.Hevc ? "hevc_amf" : "h264_amf" }.Contains(result.Encoder))
                     throw new InvalidOperationException($"{codec} did not complete the native GPU path.");
+                Console.WriteLine($"Native {codec}: {result.Encoder}");
             }
 
             var software = await TimelineRenderService.RenderAsync(sequence,

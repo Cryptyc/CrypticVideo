@@ -6,7 +6,7 @@ using CrypticVideo.Models;
 namespace CrypticVideo.Services;
 
 /// <summary>
-/// Experimental Windows D3D11/HLSL -> NV12 -> NVENC exporter. The native
+/// Experimental Windows D3D11/HLSL -> NV12/P010 hardware exporter. The native
 /// video loop never reads back pixels. FFmpeg remains the authoritative
 /// audio mixer, container muxer and production fallback. Only completed,
 /// independently checked output is published.
@@ -31,7 +31,7 @@ internal static class NativeGpuExportService
         var hdr = VideoColourManagement.Hdr(working);
         if (hdr && (!string.Equals(Environment.GetEnvironmentVariable(HdrOptInVariable), "1", StringComparison.Ordinal) ||
             settings.Codec != ExportVideoCodec.Hevc || settings.OutputColour != working)) return false;
-        if (background || settings.AudioLayout != AudioDeliveryLayout.Stereo || settings.Format != ProfessionalExportFormat.Mp4 ||
+        if (background || !Enum.IsDefined(settings.AudioLayout) || settings.Format != ProfessionalExportFormat.Mp4 ||
             settings.Mode is not (ExportEncoderMode.Automatic or ExportEncoderMode.HardwareOnly) ||
             settings.Codec is not (ExportVideoCodec.H264 or ExportVideoCodec.Hevc) ||
             settings.OutputColour != working || settings.SdrPreview ||
@@ -265,7 +265,7 @@ internal static class NativeGpuExportService
                 var count = FrameCount(sequence);
                 // The isolated worker owns its scheduled CPU/disk lease;
                 // never nest a managed resource lease around a child process.
-                await NativeExportWorker.EncodeAsync(plan, sequence, settings,
+                var encoderName = await NativeExportWorker.EncodeAsync(plan, sequence, settings,
                     video, count, progress, token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 progress?.Report(new RenderProgress(.88, "Mixing audio and muxing native video…"));
@@ -283,7 +283,7 @@ internal static class NativeGpuExportService
                 File.Move(output, destination, overwrite: true);
                 progress?.Report(new RenderProgress(1, "Native GPU export complete."));
                 return new ExportResult(
-                    settings.Codec == ExportVideoCodec.Hevc ? "hevc_nvenc" : "h264_nvenc",
+                    encoderName,
                     UsedGpu: true, FellBack: false, CompatibilityCodec: false,
                     UsedGpuCompositing: true) { UsedNativeGpuCompositing = true };
             }
@@ -332,7 +332,7 @@ internal static class NativeGpuExportService
         if (hasAudio)
             Add(info, "-/filter_complex", script, "-map", $"{videoInput}:v:0", "-map", "[aout]",
                 "-c:a", "aac", "-b:a", settings.AudioBitrateKbps.ToString(CultureInfo.InvariantCulture) + "k",
-                "-ar", "48000", "-ac", "2");
+                "-ar", "48000", "-ac", settings.AudioChannels.ToString(CultureInfo.InvariantCulture));
         else Add(info, "-map", "0:v:0", "-an");
         Add(info, "-c:v", "copy");
         if (settings.Codec == ExportVideoCodec.Hevc) Add(info, "-tag:v", "hvc1");
@@ -377,7 +377,7 @@ internal static class NativeGpuExportService
     {
         var info = Tool("ffprobe");
         Add(info, "-v", "error", "-show_entries",
-            "stream=codec_name,codec_type,width,height,pix_fmt,profile,chroma_location,avg_frame_rate,nb_frames,start_time,duration,color_range,color_space,color_transfer,color_primaries,sample_rate,channels",
+            "stream=codec_name,codec_type,width,height,pix_fmt,profile,chroma_location,avg_frame_rate,nb_frames,start_time,duration,color_range,color_space,color_transfer,color_primaries,sample_rate,channels,channel_layout",
             "-of", "json", output);
         var json = await RunTextAsync(info, "Native delivery metadata validation", token,
             TimeSpan.FromSeconds(45)).ConfigureAwait(false);
@@ -442,7 +442,10 @@ internal static class NativeGpuExportService
             Value(v, "color_primaries") != VideoColourManagement.PrimariesTag(settings.OutputColour))
             throw new InvalidOperationException("Native delivery failed frame/timebase/colour validation.");
         if (hasAudio && (Value(audios[0], "codec_name") != "aac" ||
-            Integer(audios[0], "sample_rate") != 48000 || Integer(audios[0], "channels") != 2 ||
+            Integer(audios[0], "sample_rate") != 48000 ||
+            Integer(audios[0], "channels") != settings.AudioChannels ||
+            (settings.AudioLayout == AudioDeliveryLayout.Surround51 &&
+                Value(audios[0], "channel_layout") != "5.1") ||
             !double.IsFinite(Real(audios[0], "start_time")) ||
             Math.Abs(Real(audios[0], "start_time")) > .001 ||
             !double.IsFinite(Real(audios[0], "duration")) ||

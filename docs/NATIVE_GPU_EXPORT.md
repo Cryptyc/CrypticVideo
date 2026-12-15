@@ -1,4 +1,16 @@
-# PR 9 — Native GPU export (experimental Windows path)
+# PR 8 — Native GPU export 2.0 (experimental Windows path)
+
+The previous NVIDIA-only native delivery path is extended to select the encoder on the compositor's actual DXGI adapter: NVIDIA NVENC, AMD AMF, or Intel Quick Sync. H.264 and HEVC use same-device D3D11 video processor conversion; Quick Sync derives a device and frame context from D3D11 and requests direct hardware mapping. No CPU video-frame transfer is introduced in the encoding loop. The worker reports the selected backend only after successful encoder initialization. Older export ABI 2 libraries fall back (preview ABI is unchanged).
+
+MP4 stereo and 5.1 AAC delivery use the existing audio graph. The final stream-copy mux and independent metadata gate check channel count and surround layout. Native HDR remains separately opted in, subject to driver support and existing metadata/parity gates. Unsupported combinations fall back to the established FFmpeg coordinator. No default opt-in change.
+
+## Validation status
+
+Code changes are experimental until Windows managed/native builds and hardware tests pass on NVIDIA, AMD and Intel. Test both codecs, 1080p/4K, fractional frame rates, 5.1 channel identity, SDR/PQ/HLG, cancellation, stale DLLs and hybrid systems. The existing native smoke must report a real backend and reject fallback. Measure total wall time including parity validation, video engine activity, CPU transfers and VRAM before claiming speed improvements. Direct mapping may fail on older Intel runtimes; the existing fallback remains authoritative.
+
+## Original architecture and acceptance matrix
+
+### Original NVIDIA implementation
 
 ## What this changes
 
@@ -40,7 +52,7 @@ $env:CRYPTICVIDEO_EXPERIMENTAL_NATIVE_GPU_EXPORT = "1"
 dotnet run --project CrypticVideo.csproj -c Debug --no-build
 ```
 
-Unset the variable to return to the unchanged production default. Choose Automatic or Hardware only for an eligible MP4. A successful native export reports **native D3D11/HLSL GPU compositing (NV12/NVENC)**. A successful ordinary export after rejection is a fallback, not evidence that native worked.
+Unset the variable to return to the unchanged production default. Choose Automatic or Hardware only for an eligible MP4. A successful native export reports **native D3D11/HLSL GPU compositing** and the actual encoder name. A successful ordinary export after rejection is a fallback, not evidence that native worked.
 
 The strict opt-in hardware smoke mode accepts a moving 1080p30 H.264 Rec.709 SDR clip with audio (at least three seconds). Make the optional gpu-native folder available beside the test executable and configure CRYPTICVIDEO_FFMPEG_DIR to the app's FFmpeg executable folder if needed. For example, generate a fixture with:
 

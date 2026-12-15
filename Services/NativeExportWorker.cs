@@ -10,13 +10,30 @@ namespace CrypticVideo.Services;
 internal static class NativeExportWorker
 {
     internal const string Argument = "--native-export-worker";
-    private const int Magic = 0x43564541; // CVEA: extended ordered-effect descriptors
+    private const int Magic = 0x43564542; // CVEB: encoder identity handshake
     private const int PrerenderMagic = 0x43565052; // CVPR: lossless SDR composite
-    private const int PlaybackMagic = 0x43565042; // CVPB: bounded opaque H264 cache
+    private const int PlaybackMagic = 0x43565043; // CVPC: bounded opaque H264 cache with encoder identity
     private const int AlphaMagic = 0x43564150; // CVAP: transparent clip intermediate
     internal const int MaximumClipFrames = 18000;
     private const byte Ack = 0xAC;
     private static readonly TimeSpan OperationLimit = TimeSpan.FromSeconds(45);
+
+    internal static byte EncoderForVendor(uint vendor) => vendor switch
+    {
+        0x10de => 1, // NVIDIA
+        0x8086 => 2, // Intel
+        0x1002 => 3, // AMD
+        _ => throw new NotSupportedException("No native encoder for compositor adapter.")
+    };
+
+    internal static string EncoderName(byte backend, bool hevc) =>
+        (hevc ? "hevc_" : "h264_") + (backend switch
+        {
+            1 => "nvenc",
+            2 => "qsv",
+            3 => "amf",
+            _ => throw new InvalidDataException("Invalid native encoder identity.")
+        });
 
     internal static bool IsMode(string[] args) =>
         args.Length == 1 && args[0] == Argument;
@@ -76,7 +93,7 @@ internal static class NativeExportWorker
         return result;
     }
 
-    internal static async Task EncodeAsync(GpuCompositePlan plan, RenderSequence sequence,
+    internal static async Task<string> EncodeAsync(GpuCompositePlan plan, RenderSequence sequence,
         ExportSettings settings, string path, long count,
         IProgress<RenderProgress>? progress, CancellationToken token,
         long? prerenderMaximumBytes = null, bool transparent = false, bool gpuPlayback = false)
@@ -85,7 +102,7 @@ internal static class NativeExportWorker
         // admission latch. Check before launching it here in the parent.
         GpuWorkloadAdmission.Shared.RequireNativeGpu();
         using var measure = RendererProfiler.Measure(prerenderMaximumBytes.HasValue ?
-            "Native D3D11/PNG lossless pre-render wall" : "Native D3D11/NVENC export wall");
+            "Native D3D11/PNG lossless pre-render wall" : "Native D3D11 hardware export wall");
         await using var child = await ChildProcess.StartScheduledAsync(CreateStartInfo(),
             prerenderMaximumBytes.HasValue ? "Isolated native GPU pre-render" : "Isolated native GPU export",
             token, GlobalResourceManager.Priority.Normal,
@@ -95,12 +112,14 @@ internal static class NativeExportWorker
         var output = process.StandardOutput.BaseStream;
         try
         {
-            await ExchangeAsync(Header(plan.SourcePaths, settings.Width, settings.Height, path,
+            bool encoderHandshake = !prerenderMaximumBytes.HasValue || gpuPlayback;
+            var backend = await ExchangeAsync(Header(plan.SourcePaths, settings.Width, settings.Height, path,
                 settings.Codec == ExportVideoCodec.Hevc, sequence.FrameRate.Numerator,
                 sequence.FrameRate.Denominator, settings.VideoBitrateKbps, count,
                 (int)plan.NativeHdrProfile, sequence.ColourSettings?.ExportMaxCll ?? 0,
                 sequence.ColourSettings?.ExportMaxFall ?? 0, prerenderMaximumBytes, transparent, gpuPlayback),
-                input, output, process, child.ExecutionToken).ConfigureAwait(false);
+                input, output, process, child.ExecutionToken, encoderHandshake).ConfigureAwait(false);
+            var encoderName = encoderHandshake ? EncoderName(backend, settings.Codec == ExportVideoCodec.Hevc) : "png";
             var report = Stopwatch.StartNew();
             for (long index = 0; index < count; index++)
             {
@@ -137,6 +156,7 @@ internal static class NativeExportWorker
             if (process.ExitCode != 0)
                 throw new InvalidOperationException(ChildProcess.Failure(
                     $"Native GPU worker exited with {process.ExitCode}", errors));
+            return encoderName;
         }
         catch (IOException ex)
         {
@@ -156,8 +176,8 @@ internal static class NativeExportWorker
         // coordinator deletes its temporary files or starts any fallback.
     }
 
-    private static async Task ExchangeAsync(byte[] request, Stream input,
-        Stream output, Process process, CancellationToken token)
+    private static async Task<byte> ExchangeAsync(byte[] request, Stream input,
+        Stream output, Process process, CancellationToken token, bool encoderHandshake = false)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(OperationLimit);
@@ -168,7 +188,7 @@ internal static class NativeExportWorker
         {
             await input.WriteAsync(request, deadline.Token).ConfigureAwait(false);
             await input.FlushAsync(deadline.Token).ConfigureAwait(false);
-            await ReadAckAsync(output, deadline.Token).ConfigureAwait(false);
+            return await ReadAckAsync(output, deadline.Token, encoderHandshake).ConfigureAwait(false);
         }
         catch (Exception ex) when ((ex is IOException or OperationCanceledException) &&
             deadline.IsCancellationRequested && !token.IsCancellationRequested)
@@ -177,11 +197,14 @@ internal static class NativeExportWorker
         }
     }
 
-    private static async Task ReadAckAsync(Stream output, CancellationToken token)
+    private static async Task<byte> ReadAckAsync(Stream output, CancellationToken token,
+        bool encoderHandshake = false)
     {
         var buffer = new byte[1];
         await output.ReadExactlyAsync(buffer, token).ConfigureAwait(false);
-        if (buffer[0] != Ack) throw new IOException("Invalid native worker acknowledgement.");
+        if (encoderHandshake ? buffer[0] is < 1 or > 3 : buffer[0] != Ack)
+            throw new IOException("Invalid native worker acknowledgement.");
+        return buffer[0];
     }
 
     // Worker is a headless entry point, before Avalonia/normal application
@@ -248,9 +271,12 @@ internal static class NativeExportWorker
             var renderer = NativeGpuCompositor.OpenPaths(paths, width, height,hdrProfile);
             try
             {
+                var adapter = renderer.ReadAdapterIdentity() ??
+                    throw new NotSupportedException("Native compositor adapter identity unavailable.");
+                var backend = EncoderForVendor(adapter.VendorId);
                 renderer.BeginExport(path, hevc, numerator, denominator, bitrate,hdrProfile,cll,fall);
                 void Ready() { output.WriteByte(Ack); output.Flush(); }
-                Ready();
+                output.WriteByte(backend); output.Flush();
                 var times = new double[stages];
                 var layers = new GpuLayerConstants[stages];
                 for (long index = 0; index < count; index++)

@@ -1483,6 +1483,19 @@ Check("native GPU export admission preserves software, HDR, professional and fra
         NativeGpuExportService.SupportsSettings(sequence, candidate, background: false);
     Expect(Eligible(settings), "compatible SDR export rejected");
     Expect(Eligible(settings with { Codec = ExportVideoCodec.Hevc }), "HEVC rejected");
+    Expect(Eligible(settings with { AudioLayout = AudioDeliveryLayout.Surround51 }), "5.1 delivery rejected");
+    foreach (var (vendor, name) in new[] { (0x10deu, "nvenc"), (0x8086u, "qsv"), (0x1002u, "amf") })
+    {
+        var backend = NativeExportWorker.EncoderForVendor(vendor);
+        Expect(NativeExportWorker.EncoderName(backend, false) == "h264_" + name, "H.264 backend misreported");
+        Expect(NativeExportWorker.EncoderName(backend, true) == "hevc_" + name, "HEVC backend misreported");
+    }
+    try
+    {
+        NativeExportWorker.EncoderForVendor(0x1414);
+        throw new InvalidOperationException("Unknown adapter was accepted.");
+    }
+    catch (NotSupportedException) { }
     Expect(!Eligible(settings with { Mode = ExportEncoderMode.SoftwareOnly }), "software overridden");
     Expect(!Eligible(settings with { Mode = ExportEncoderMode.Manual }), "manual encoder overridden");
     Expect(!Eligible(settings with { TwoPass = true }), "two-pass overridden");
@@ -1563,6 +1576,15 @@ Check("native delivery validator fails closed on wrong timing, colour, streams o
         "color_primaries":"bt709"},{"codec_type":"audio","codec_name":"aac","sample_rate":"48000","channels":2,"start_time":"0.000000","duration":"10.010000"}]}
         """;
     NativeGpuExportService.ValidateMetadata(valid, settings, rate, 300, true);
+    var surroundSettings = settings with { AudioLayout = AudioDeliveryLayout.Surround51 };
+    NativeGpuExportService.ValidateMetadata(valid.Replace("\"channels\":2", "\"channels\":6,\"channel_layout\":\"5.1\""),
+        surroundSettings, rate, 300, true);
+    try
+    {
+        NativeGpuExportService.ValidateMetadata(valid, surroundSettings, rate, 300, true);
+        throw new Exception("Stereo accepted as 5.1");
+    }
+    catch (InvalidOperationException) { }
     void Reject(string bad, bool audio = true)
     {
         try { NativeGpuExportService.ValidateMetadata(bad, settings, rate, 300, audio); }
