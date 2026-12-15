@@ -1,25 +1,30 @@
-# PR 14 — GPU optical flow (native foundation)
+# PR 14 — GPU optical flow (experimental native integration)
 
 ## Implemented
-- A reusable D3D11 feature-level 11 compute engine for opaque normalized SDR inputs. Motion is estimated on an 8-pixel grid in both directions, with a bounded ±24-pixel integer search, local refinement, photometric error and confidence. The field can be consumed on-device by future tracking kernels.
-- Motion-compensated inverse warps use forward/backward consistency and confidence weighting; unreliable regions choose the nearest input. Phase 0/1 select exact endpoints. Explicit cuts select the nearest input and disable shutter accumulation. Five motion-compensated samples provide a bounded shutter integration mode.
-- Persistent per-instance textures and constant buffer, no production CPU readback. Source SRVs must remain immutable until queued work finishes. The caller must own the immediate context, ensure no incompatible bindings, synchronize shared textures and account for allocations before construction.
-- Output and vector SRVs are borrowed and overwritten on reuse. Failed requests invalidate the relevant published output. Inputs must be same-device, single-mip, non-MSAA and same-size SDR RGBA; output and fields are RGBA32F. Dimensions are limited to 4096×2160; RequiredBytes reports raw texture allocation, excluding driver overhead and source copies.
-- Native build registration, shader compilation smoke, and WARP pixel regression executable integrated into the existing Windows integration script. No workflow changes.
+- D3D11 feature-level 11 compute engine: bidirectional 8-pixel vector grid, bounded ±24-pixel coarse low-pass search, local and subpixel refinement, photometric confidence and forward/backward consistency. GPU-only whole-pair cut classification and confidence-weighted motion-compensated synthesis. Explicit cuts choose the nearest original and bypass shutter accumulation.
+- Five-sample motion-compensated shutter kernel. HDR PQ and HLG decode before spatial interpolation and temporal accumulation, then encode to the original signal transfer. SDR retains its existing signal-space interpolation. Opaque video only; no alpha reconstruction.
+- Exact matching-CFR source frame scheduling from the existing integrated clip time map, including forward, reverse, variable speed and freeze timing; trim/slice phase is preserved. Both requested PTS are independently checked by the native decoder. Non-CFR, unknown duration, unsupported source range, unsupported effects, multiple retimed stages and oversized raster configurations reject native admission.
+- ABI 26 carries exact rational period and phase in reserved slot 31 while retaining the 60,640-byte descriptor size. One retimed source stage may own private copies of two immutable decoded textures, fenced before releasing each keyed decoder texture. The native compositor consumes the reconstructed SRV. Cached fields are reusable only for the same certified source identity and frame pair. Source reclamation, pressure, inactive stages and rebind/close drop the relevant workspace. Scratch accounting reserves the field/output plus two frame copies.
+- Native preview, delivery and render-in-place candidate integration, including supported HDR dedicated source rasters; existing export and tile pixel-parity gates remain mandatory. Parity sample selection includes retime keys and fractional interpolation phases. Native cache policies include the flow algorithm version.
+- Optional GPU translation-tracking seed from existing grayscale analysis frames. A small GPU field readback supplies a confidence- and consistency-checked prediction. The existing CPU matcher verifies both directions; rejected seeds retry the original CPU search. Similarity and planar contour tracking remain unchanged.
+- Tests: shader compilation, deterministic WARP vector/endpoint/midpoint/shutter/cut/invalid-input and HDR linear-light pixel oracle, managed CFR rational schedule and trim/reverse tests, native decoder-to-compositor repeat/seek/idle-trim/endpoint parity. No CI workflow added.
+
+## Enable for experimental qualification
+On Windows, rebuild the native DLL and managed app (ABI 26), then launch with:
+```powershell
+$env:CRYPTICVIDEO_EXPERIMENTAL_GPU_OPTICAL_FLOW = "1"
+```
+Choose Optical Flow in the existing Time Remap inspector. The existing native export and render-in-place opt-ins must also be enabled for those workflows. Rejected plans and parity failures retain the established FFmpeg motion interpolation route. The default (unset environment variable) preserves existing project output and CPU tracking. Native shader output is not assumed to be identical to FFmpeg minterpolate; export and cache candidates must pass the existing independent validation.
 
 ## Validation
-Run the normal native Windows build with -SmokeTest, then:
+Run the native Windows build with -SmokeTest and the existing Windows integration suite:
 ```powershell
-.\CrypticVideo.ShaderCompileSmoke.exe <repository>\native\GpuDecoder
-.\CrypticVideo.OpticalFlowSmoke.exe
+.\scripts\Test-WindowsIntegration.ps1
 ```
-The WARP suite tests a deterministic four-pixel translation, forward/backward fields, exact endpoints on an odd-sized raster, a midpoint pixel, five-sample shutter integration, explicit cut handling, flat regions and invalidation. Real hardware timing, compilation and GPU execution are not verified by this change.
+The shader smoke and WARP regression are integrated into the suite. Its tagged CFR video fixture exercises the real decoder/compositor path. Also test forward/reverse ramps, trim and split, cancellation/device loss, source replacement, 540p/1080p/4K timings and peak GPU memory, PQ/HLG preview/export, and fallback parity. None of the Windows build, HLSL compilation, GPU/WARP execution or physical device tests were run in the Linux editing environment.
 
-## Remaining production integration (merge blockers)
-- Exact source PTS bracketing (including VFR, trim, reverse, speed ramps, freeze and EOF), immutable decoded source-pair lifetime with keyed mutex/fence ownership and device recovery.
-- Connect the engine to typed graph planning and native compositor/export/render-in-place. Include source identity, exact pair PTS and phase in cache keys; integrate allocation accounting, budget and cancellation. Preserve audio and existing FFmpeg fallback; do not claim a native path before it is selected.
-- Automatic scene-cut detection, robust multi-scale/subpixel estimation, improved occlusion handling, HDR/scene-linear colour and alpha treatment. Current block field is not a production-quality dense optical flow algorithm and has limited capture range.
-- Expose a real optical-flow motion blur effect with consistent software fallback and use flow to seed tracking with confidence/rejection; neither UI feature is wired by this foundation.
-- Windows build, native shader and WARP smoke execution, end-to-end retime/seek/export parity, and real-device 1080p/4K profiling.
-
-Existing projects and the Optical Flow remap option continue to use the existing FFmpeg implementation. This draft is not ready to merge.
+## Remaining merge blockers
+- True VFR timestamp bracketing and source-EOF policy for fractional samples beyond the last certified CFR frame; those cases deliberately fall back. The existing software reverse/freeze filter semantics need end-to-end parity confirmation.
+- User-facing standalone optical-flow motion blur effect, its complete multi-frame exposure scheduling, and equivalent software fallback. The shutter synthesis kernel is implemented and tested in the smoke suite but is not wired to a persisted effect or production timeline control.
+- Full dense multiscale/pyramidal flow and wider motion range, improved occlusion confidence and nonrigid/planar GPU-assisted tracking. The current coarse/fine block grid is bounded, not dense neural optical flow.
+- Windows build, shader compilation, WARP, native device and end-to-end quality/performance qualification, including verifying HDR and native export acceptance. Keep draft until these gates pass.
