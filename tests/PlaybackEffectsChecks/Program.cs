@@ -4,6 +4,11 @@ using System.Text.Json;
 using CrypticVideo.Models;
 using CrypticVideo.Services;
 
+if (NativeOpticalFlowTracker.IsMode(args))
+{
+    Environment.ExitCode=NativeOpticalFlowTracker.Run();
+    return;
+}
 if (NativeExportWorker.IsMode(args))
 {
     Environment.ExitCode = NativeExportWorker.Run();
