@@ -161,13 +161,14 @@ internal static class NativeExportWorker
             var encoderName = encoderHandshake ? EncoderName(backend, settings.Codec) :
                 (int)plan.NativeHdrProfile!=0 ? "ffv1" : "png";
             var report = Stopwatch.StartNew();
+            var witnessPacket=new byte[FlowParityWitnesses.WireBytes];
             for (long index = 0; index < count; index++)
             {
                 child.ThrowIfStopped();
                 var (times, layers) = plan.EvaluateExport(index+firstFrame, sequence.FrameRate);
-                byte flags=await ExchangeAsync(Frame(times, layers), input, output, process,
-                    child.ExecutionToken, frameWitness:true).ConfigureAwait(false);
-                witnesses?.Observe(index,flags);
+                await ExchangeAsync(Frame(times, layers), input, output, process,
+                    child.ExecutionToken, frameWitness:witnessPacket).ConfigureAwait(false);
+                witnesses?.Observe(index,witnessPacket);
                 if (maximumOutputBytes is { } maximum && File.Exists(path) && new FileInfo(path).Length > maximum)
                     throw new IOException("Native encoder exceeded its output allowance.");
                 if (report.ElapsedMilliseconds >= 250 || index + 1 == count)
@@ -222,7 +223,7 @@ internal static class NativeExportWorker
     }
 
     private static async Task<byte> ExchangeAsync(byte[] request, Stream input,
-        Stream output, Process process, CancellationToken token, bool encoderHandshake = false,bool frameWitness=false)
+        Stream output, Process process, CancellationToken token, bool encoderHandshake = false,byte[]? frameWitness=null)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(OperationLimit);
@@ -234,17 +235,21 @@ internal static class NativeExportWorker
             await input.WriteAsync(request, deadline.Token).ConfigureAwait(false);
             await input.FlushAsync(deadline.Token).ConfigureAwait(false);
             byte ack=await ReadAckAsync(output, deadline.Token, encoderHandshake).ConfigureAwait(false);
-            if(!frameWitness)return ack;
-            var flags=new byte[1];
-            await output.ReadExactlyAsync(flags,deadline.Token).ConfigureAwait(false);
-            if((flags[0]&~63)!=0)throw new IOException("Invalid native optical flow witnesses.");
-            return flags[0];
+            if(frameWitness is not null)await output.ReadExactlyAsync(frameWitness,deadline.Token).ConfigureAwait(false);
+            return ack;
         }
         catch (Exception ex) when ((ex is IOException or OperationCanceledException) &&
             deadline.IsCancellationRequested && !token.IsCancellationRequested)
         {
             throw new TimeoutException("Native GPU worker stalled on a frame or initialisation.");
         }
+    }
+
+    private static void WriteFrameAck(Stream output,NativeGpuCompositor renderer)
+    {
+        var packet=new byte[FlowParityWitnesses.WireBytes];
+        renderer.ReadFlowWitnesses(packet);
+        output.WriteByte(Ack);output.Write(packet);output.Flush();
     }
 
     private static async Task<byte> ReadAckAsync(Stream output, CancellationToken token,
@@ -392,7 +397,7 @@ internal static class NativeExportWorker
                     }
                     renderer.EncodeExportFrame(0, index);
                     CheckPlaybackSize();
-                    output.WriteByte(Ack);output.WriteByte(renderer.ReadFlowWitnessFlags());output.Flush();
+                    WriteFrameAck(output,renderer);
                 }
                 if (input.ReadByte() != -1)
                     throw new InvalidDataException("Unexpected data after native export frame count.");
@@ -462,7 +467,7 @@ internal static class NativeExportWorker
                 encoder.StandardInput.BaseStream.Write(rgba);
                 if(File.Exists(destination) && new FileInfo(destination).Length>maximum)
                     throw new IOException("HDR alpha intermediate exceeded disk allowance.");
-                output.WriteByte(Ack);output.WriteByte(renderer.ReadFlowWitnessFlags());output.Flush();
+                WriteFrameAck(output,renderer);
             }
             if(input.ReadByte()!=-1)throw new InvalidDataException("Unexpected HDR alpha frame data.");
             encoder.StandardInput.Close();
@@ -541,7 +546,7 @@ internal static class NativeExportWorker
                         throw new IOException("GPU lossless packet exceeds intermediate disk allowance.");
                     encodedBytes += bytes;
                     pixels.Write(packet, 0, bytes);
-                    output.WriteByte(Ack);output.WriteByte(renderer.ReadFlowWitnessFlags());output.Flush();
+                    WriteFrameAck(output,renderer);
                 }
                 if (input.ReadByte() != -1)
                     throw new InvalidDataException("Unexpected data after pre-render frame count.");
