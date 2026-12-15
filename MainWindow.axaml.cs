@@ -1032,7 +1032,8 @@ public partial class MainWindow : Window
             // handler cannot reattach controls during owner teardown.
             _closing = true;
             _embeddedHdrPreparation?.Cancel();
-            if (_nativeHdrMonitor is not null || _embeddedHdr is not null || !_embeddedHdrRetirement.IsCompleted)
+            if (_nativeHdrMonitor is not null || _embeddedHdr is not null || !_embeddedHdrRetirement.IsCompleted ||
+                !_embeddedHdrPreparationTask.IsCompleted)
             {
                 e.Cancel=true;
                 if (_waitingForHdrShutdown) return;
