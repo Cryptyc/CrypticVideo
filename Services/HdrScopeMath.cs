@@ -91,9 +91,13 @@ internal static class HdrScopeMath
     {
         if(!double.IsFinite(signal) || sdrWhite is <80 or >300)
             throw new ArgumentOutOfRangeException();
-        double nits=sdrWhite*Math.Pow(Math.Clamp(signal,0,1),2.4);
+        return ReferenceSignalFromNits(sdrWhite*Math.Pow(Math.Clamp(signal,0,1),2.4),hlg);
+    }
+
+    internal static double ReferenceSignalFromNits(double nits,bool hlg)
+    {
         if(!hlg)return NitsToPq(nits);
-        double scene=Math.Pow(nits/1000,1/1.2);
+        double scene=Math.Pow(Math.Max(0,nits)/1000,1/1.2);
         return scene<=1d/12?Math.Sqrt(3*scene):.17883277*Math.Log(12*scene-.28466892)+.55991073;
     }
 
