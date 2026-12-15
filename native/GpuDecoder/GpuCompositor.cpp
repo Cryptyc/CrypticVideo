@@ -75,6 +75,21 @@ namespace {
 thread_local std::wstring gOpenFailure;
 constexpr int kPoolSize = 3;
 constexpr int kMaxStages = 12;
+// Exact stage-local condition identities. At most two events per each
+// of eighteen exposure samples; repeated pair identities are deduplicated.
+struct FlowWitnessEvent { double lower,upper; uint32_t kind,padding; };
+struct FlowWitnessStage {
+    uint32_t flags{},count{};
+    std::array<FlowWitnessEvent,36> events{};
+    void Record(uint32_t kind,double lower,double upper) {
+        flags|=kind;
+        for(uint32_t k=0;k<count;k++)
+            if(events[k].kind==kind && events[k].lower==lower && events[k].upper==upper)return;
+        if(count>=events.size())throw std::runtime_error("Optical flow event budget exceeded.");
+        events[count++]={lower,upper,kind,0};
+    }
+};
+static_assert(sizeof(FlowWitnessEvent)==24 && sizeof(FlowWitnessStage)==872,"Flow witness wire layout");
 constexpr int kMaxDecoders = 4;
 constexpr DWORD kGpuTimeoutMs = 250;
 
@@ -1586,7 +1601,7 @@ class Compositor {
     ComPtr<ID3D11Query> _disjoint, _timestampBegin, _timestampEnd;
     ComPtr<IDXGIAdapter3> _adapter;
     FrameMetrics _metrics;
-    uint32_t _flowWitnessFlags=0;
+    std::array<FlowWitnessStage,kMaxStages> _flowWitnesses{};
     double _inputWaitMs{-1};
     ComPtr<ID3D11Texture2D> _staging;
     std::vector<std::unique_ptr<Source>> _sources;
@@ -3918,7 +3933,7 @@ public:
         return 0;
     }
     FrameMetrics Metrics() const noexcept {return _metrics;}
-    uint32_t FlowWitnessFlags() const noexcept {return _flowWitnessFlags;}
+    void FlowWitnesses(void* output) const noexcept {std::memcpy(output,_flowWitnesses.data(),sizeof(_flowWitnesses));}
     double InputWaitMs() const noexcept {return _inputWaitMs;}
     int Count() const {return static_cast<int>(_sources.size());}
     void* SharedHandle(int slot) const {
@@ -3955,7 +3970,7 @@ public:
         _scopeRequested=false;
         _scopeSnapshotReady=false;
         if(scopeRequested) _scopes.Invalidate();
-        _metrics=FrameMetrics{};_flowWitnessFlags=0;
+        _metrics=FrameMetrics{};_flowWitnesses={};
         const auto flowFrameDeadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(180);
         _inputWaitMs=-1;
         if(!_poolHealthy) throw std::runtime_error("GPU compositor is no longer reusable.");
@@ -4213,8 +4228,9 @@ public:
                                 }
                                 return OrderedEffects(image,*prefix);
                             };
-                            const bool collectWitnesses=!!_exportEncoder || !!_pngEncoder;
-                            if(collectWitnesses && freeze)_flowWitnessFlags|=8;
+                            const bool collectWitnesses=!!_exportEncoder || !!_pngEncoder || _transparent;
+                            auto& witness=_flowWitnesses[i];
+                            if(collectWitnesses && freeze)witness.flags|=8;
                             auto renderExposure=[&](bool alternate) {
                             double previousSample=-1,previousUpper=-1,previousLower=-1;
                             // Trailing shutter covers up to two sequence frame periods,
@@ -4234,7 +4250,7 @@ public:
                                 std::abs(offsets[0])>1e-8);
                             const bool accumulate=integrate || !!prefix;
                             const int samples=integrate?9:1;
-                            if(collectWitnesses && integrate)_flowWitnessFlags|=16;
+                            if(collectWitnesses && integrate)witness.flags|=16;
                             if(accumulate) {
                                 if(!source.flow->HasExposureStorage())
                                     CheckNewScratchBytes(GpuOpticalFlow::ExposureBytes(flowWidth,flowHeight));
@@ -4294,14 +4310,14 @@ public:
                                 source.flowSingle=cachedSecond<0;
                                 ID3D11ShaderResourceView* image=source.flowViews[0].Get();
                                 bool crossedCut=false,readCut=false;
-                                if(collectWitnesses && source.flowSingle && at>cachedFirst+1e-6)_flowWitnessFlags|=4;
+                                if(collectWitnesses && source.flowSingle && at>cachedFirst+1e-6)witness.Record(4,cachedFirst,-1);
                                 if(!source.flowSingle) {
                                     phase=static_cast<float>(std::clamp((at-cachedFirst)/(cachedSecond-cachedFirst),0.0,1.0));
                                     submitted=true;
                                     if(collectWitnesses) {
-                                        if(!freeze && phase>1e-5f && phase<1-1e-5f)_flowWitnessFlags|=1;
+                                        if(!freeze && phase>1e-5f && phase<1-1e-5f)witness.flags|=1;
                                         if(!source.flowCutKnown) {source.flow->QueueCutReadback(_context.Get());readCut=true;}
-                                        else if(source.flowCut)_flowWitnessFlags|=2;
+                                        else if(source.flowCut)witness.Record(2,cachedFirst,cachedSecond);
                                     }
                                     // Freeze selects the first presentation at or after its source anchor.
                                     source.flow->Synthesize(_context.Get(),freeze && phase>0?1.f:phase);
@@ -4320,7 +4336,7 @@ public:
                                     const bool gap=sample>0 && (backwards?
                                         (cachedSecond>=0 && cachedSecond<previousLower-1e-7):cachedFirst>previousUpper+1e-7);
                                     submitted=true;
-                                    if(collectWitnesses && gap)_flowWitnessFlags|=32;
+                                    if(collectWitnesses && gap)witness.Record(32,previousUpper,cachedFirst);
                                     source.flow->AccumulateExposure(_context.Get(),image,crossedCut,gap);
                                 }
                                 previousSample=at;
@@ -4331,7 +4347,7 @@ public:
                                     submitted=false;fenceAttempted=false;fenceComplete=false;
                                     if(readCut) {
                                         source.flowCut=source.flow->ReadCutAfterFence(_context.Get());source.flowCutKnown=true;
-                                        if(source.flowCut)_flowWitnessFlags|=2;
+                                        if(source.flowCut)witness.Record(2,cachedFirst,cachedSecond);
                                     }
                                 }
                             }
@@ -4793,7 +4809,7 @@ __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
     // ABI 28 gives source reconstruction its own timing, controls and sample offsets.
     // ABI 29 requires rendered optical flow condition telemetry.
     // ABI 30 adds bounded per-sample upstream descriptor overrides.
-    return 30;
+    return 31;
 }
 static int OpenComposite(const wchar_t* const* paths,int count,int width,int height,int profile,void** result,bool transparent=false,const int* rasters=nullptr,
     const int* sourceProfiles=nullptr,int nominalPeak=1000,int sdrWhite=203) noexcept {
@@ -4944,8 +4960,9 @@ __declspec(dllexport) int __cdecl cv_composite_adapter_info(
     return handle ? reinterpret_cast<Compositor*>(handle)->AdapterInfo(name,capacity,
         vendor,device,driverVersion) : -1;
 }
-__declspec(dllexport) uint32_t __cdecl cv_composite_flow_witness_flags(void* handle) noexcept {
-    return handle?reinterpret_cast<Compositor*>(handle)->FlowWitnessFlags():0;
+__declspec(dllexport) int __cdecl cv_composite_flow_witnesses(void* handle,void* output,int bytes) noexcept {
+    if(!handle || !output || bytes!=int(sizeof(FlowWitnessStage)*kMaxStages))return -1;
+    reinterpret_cast<Compositor*>(handle)->FlowWitnesses(output);return 0;
 }
 __declspec(dllexport) int __cdecl cv_composite_metrics(
     void* handle,FrameMetrics* metrics) noexcept {
