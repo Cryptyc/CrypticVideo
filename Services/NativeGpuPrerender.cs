@@ -98,7 +98,7 @@ internal static class NativeGpuPrerender
             }
             var plan = GpuCompositePlan.Build(candidate, assets);
             var bitrate = Math.Clamp((int)(segment.Width * (long)segment.Height * 30 / 1000), 8000, 120000);
-            var settings = new ExportSettings(destination, gpuEncode ? "h264_nvenc" : "png",
+            var settings = new ExportSettings(destination, gpuEncode ? "auto" : "png",
                 segment.Width, segment.Height, bitrate);
             await NativeExportWorker.EncodeAsync(plan, candidate, settings, destination,
                 segment.FrameCount, null, token, maximum, transparent, gpuEncode).ConfigureAwait(false);

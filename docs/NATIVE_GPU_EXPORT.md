@@ -6,7 +6,7 @@ MP4 stereo and 5.1 AAC delivery use the existing audio graph. The final stream-c
 
 ## Validation status
 
-Code changes are experimental until Windows managed/native builds and hardware tests pass on NVIDIA, AMD and Intel. Test both codecs, 1080p/4K, fractional frame rates, 5.1 channel identity, SDR/PQ/HLG, cancellation, stale DLLs and hybrid systems. The existing native smoke must report a real backend and reject fallback. Measure total wall time including parity validation, video engine activity, CPU transfers and VRAM before claiming speed improvements. Direct mapping may fail on older Intel runtimes; the existing fallback remains authoritative.
+Code changes are experimental until Windows managed/native builds and hardware tests pass on NVIDIA, AMD and Intel. Test both codecs, 1080p/4K, fractional frame rates, 5.1 channel identity, SDR/PQ/HLG, cancellation, stale DLLs and hybrid systems. The native smoke tests stereo and 5.1 for both codecs, reports the real backend and rejects fallback. Set `CRYPTICVIDEO_NATIVE_EXPORT_EXPECT_BACKEND` to `nvenc`, `qsv` or `amf` on each hardware test machine to assert the intended adapter. Measure total wall time including parity validation, video engine activity, CPU transfers and VRAM before claiming speed improvements. Direct mapping may fail on older Intel runtimes; the existing fallback remains authoritative.
 
 ## Original architecture and acceptance matrix
 

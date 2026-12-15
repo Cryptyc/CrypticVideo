@@ -39,11 +39,17 @@ internal static class NativeExportSmoke
                 Console.WriteLine($"{value.Fraction:P0} {value.Detail}"));
             var settings = new ExportSettings(Path.Combine(directory, "h264.mp4"),
                 "auto", 1920, 1080, 12000, Mode: ExportEncoderMode.Automatic);
+            // Set this on each physical vendor test machine to prevent
+            // hybrid hardware from falsely satisfying another vendor's test.
+            var expectedBackend = Environment.GetEnvironmentVariable("CRYPTICVIDEO_NATIVE_EXPORT_EXPECT_BACKEND");
+            if (expectedBackend is not (null or "nvenc" or "qsv" or "amf"))
+                throw new ArgumentException("Expected backend must be nvenc, qsv or amf.");
             foreach (var codec in new[] { ExportVideoCodec.H264, ExportVideoCodec.Hevc })
+            foreach (var layout in new[] { AudioDeliveryLayout.Stereo, AudioDeliveryLayout.Surround51 })
             {
-                var output = Path.Combine(directory, codec + ".mp4");
+                var output = Path.Combine(directory, codec + "-" + layout + ".mp4");
                 var result = await TimelineRenderService.RenderAsync(sequence,
-                    settings with { Codec = codec, Destination = output },
+                    settings with { Codec = codec, Destination = output, AudioLayout = layout },
                     progress, CancellationToken.None);
                 if (!result.UsedNativeGpuCompositing || !result.UsedGpu || result.FellBack ||
                     !File.Exists(output) ||
@@ -51,7 +57,10 @@ internal static class NativeExportSmoke
                         codec == ExportVideoCodec.Hevc ? "hevc_qsv" : "h264_qsv",
                         codec == ExportVideoCodec.Hevc ? "hevc_amf" : "h264_amf" }.Contains(result.Encoder))
                     throw new InvalidOperationException($"{codec} did not complete the native GPU path.");
-                Console.WriteLine($"Native {codec}: {result.Encoder}");
+                if (expectedBackend is not null &&
+                    result.Encoder != (codec == ExportVideoCodec.Hevc ? "hevc_" : "h264_") + expectedBackend)
+                    throw new InvalidOperationException($"Expected {expectedBackend}, got {result.Encoder}.");
+                Console.WriteLine($"Native {codec}/{layout}: {result.Encoder}");
             }
 
             var software = await TimelineRenderService.RenderAsync(sequence,

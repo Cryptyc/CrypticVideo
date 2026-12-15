@@ -237,7 +237,7 @@ public:
             context->VideoProcessorSetStreamDestRect(processor.Get(), 0, TRUE, &rect);
             context->VideoProcessorSetOutputTargetRect(processor.Get(), TRUE, &rect);
 
-            // FFmpeg and NVENC receive the compositor's actual device, not
+            // FFmpeg and the hardware encoder receive the compositor's actual device, not
             // a separately selected adapter or a CPU-uploaded AVFrame.
             hwDevice = api.av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
             if (!hwDevice) throw std::runtime_error("Cannot allocate D3D11 export device context.");
@@ -251,9 +251,11 @@ public:
             auto* frames = reinterpret_cast<AVHWFramesContext*>(hwFrames->data);
             frames->format = AV_PIX_FMT_D3D11;
             frames->sw_format = profile?AV_PIX_FMT_P010LE:AV_PIX_FMT_NV12;
-            frames->width = w;
-            frames->height = h;
-            // Independent NV12 surfaces: NVENC can retain references until
+            // QSV surface allocation requires aligned coded dimensions;
+            // the video processor target rect and codec crop remain w x h.
+            frames->width = qsv ? (w + 31) & ~31 : w;
+            frames->height = qsv ? (h + 31) & ~31 : h;
+            // Independent encoder surfaces: encoders can retain references until
             // packets drain without preventing the compositor slot recycling.
             frames->initial_pool_size = 0;
             auto* d3dFrames = static_cast<AVD3D11VAFramesContext*>(frames->hwctx);
@@ -355,6 +357,8 @@ public:
     void Submit(int64_t index) {
         if (finished || index != submitted)
             throw std::runtime_error("Non-contiguous native export frame index.");
+        frame->width = width;
+        frame->height = height;
         frame->pts = index;
         frame->duration = 1;
         frame->color_range = AVCOL_RANGE_MPEG;
