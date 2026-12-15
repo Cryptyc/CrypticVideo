@@ -139,7 +139,7 @@ public partial class MainWindow
             Content = "Native HDR monitor", Classes = { "ghost" },
             Padding = new Avalonia.Thickness(9, 5), FontSize = 11
         };
-        ToolTip.SetTip(nativeHdr, "Experimental independent HDR10 monitor. Requires Windows HDR and matching original 10-bit tagged PQ/HLG video. Unsupported edits retain the SDR viewer.");
+        ToolTip.SetTip(nativeHdr, "Delivery-compatible native HDR10 confidence monitor. Requires Windows HDR and matching original 10-bit tagged PQ/HLG video with frame-aligned edits. Unsupported edits retain the SDR viewer.");
         nativeHdr.Click += (_, _) =>
         {
             try
@@ -151,7 +151,8 @@ public partial class MainWindow
                 var proxies = _proxies.Revision;
                 // Confidence monitoring must not inherit the main viewer's effect bypass/proxy substitution.
                 var snapshot = TimelineRenderService.Capture(project);
-                var plan = GpuCompositePlan.Build(snapshot, project.Media.ToArray(), nativeHdr: true);
+                var plan = GpuCompositePlan.BuildHdrMonitor(snapshot, project.Media.ToArray(),
+                    NativeHdrMonitorWindow.RenderWidth, NativeHdrMonitorWindow.RenderHeight);
                 var window = new NativeHdrMonitorWindow(plan, project.ColourSettings, () =>
                     !_closing && ReferenceEquals(project, _project) &&
                     sequence == project.ActiveSequenceId && revision == _revision &&
