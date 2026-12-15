@@ -1031,6 +1031,7 @@ public partial class MainWindow : Window
             // owned floating windows, so the detached timeline's Closed
             // handler cannot reattach controls during owner teardown.
             _closing = true;
+            _embeddedHdrPreparation?.Cancel();
             if (_nativeHdrMonitor is not null || _embeddedHdr is not null || !_embeddedHdrRetirement.IsCompleted)
             {
                 e.Cancel=true;
