@@ -419,7 +419,8 @@ void GpuOpticalFlow::ValidateInput(ID3D11ShaderResourceView* v) const {
        texture.Get()==backward_.texture.Get() ||
        (view.Format!=DXGI_FORMAT_B8G8R8A8_UNORM && view.Format!=DXGI_FORMAT_R8G8B8A8_UNORM &&
         !(profile_ && view.Format==DXGI_FORMAT_R10G10B10A2_UNORM) &&
-        view.Format!=DXGI_FORMAT_R16G16B16A16_FLOAT && view.Format!=DXGI_FORMAT_R32G32B32A32_FLOAT))
+        view.Format!=DXGI_FORMAT_R16G16B16A16_FLOAT && view.Format!=DXGI_FORMAT_R16G16B16A16_UNORM &&
+        view.Format!=DXGI_FORMAT_R32G32B32A32_FLOAT))
         throw std::invalid_argument("Optical flow source raster/format mismatch or alias.");
 }
 void GpuOpticalFlow::Dispatch(ID3D11DeviceContext* c,ID3D11ComputeShader* shader,Surface& dest,
