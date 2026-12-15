@@ -103,6 +103,10 @@ public partial class MainWindow
                 width:width,height:height);
             cached=null;
             _embeddedHdr=view;
+            view.PresentationModeChanged+=()=>
+            {
+                if(ReferenceEquals(_embeddedHdr,view))RefreshProfessionalViewerTools();
+            };
             view.ScopesInvalidated+=() =>
             {
                 if (!ReferenceEquals(_embeddedHdr,view)) return;
