@@ -523,6 +523,29 @@ internal static class GpuAdvancedContractTests
                     persistent.Evaluate(1).Times[0]<0 && persistent.Evaluate(1).Times[1]>=0 &&
                     persistent.Evaluate(2).Times[0]>=0 && persistent.Evaluate(2).Times[1]<0,
                     "Persistent HDR cached/live frame selection uses exact half-open intervals");
+                var cachedOnly=GpuCompositePlan.CombineHdrCache(null,new[]{cachedPlan});
+                var schedule=NativeHdrCachePlayback.BuildSchedule(120,new[]{(30,60),(90,120)},cachedOnly,false);
+                Require(schedule.Length==4 && schedule[0].First==0 && schedule[0].End==30 &&
+                    schedule[0].Plan is null && ReferenceEquals(schedule[1].Plan,cachedOnly) &&
+                    schedule[1].First==30 && schedule[1].End==60 &&
+                    schedule[2].First==60 && schedule[2].End==90 && schedule[2].Plan is null &&
+                    schedule[3].First==90 && schedule[3].End==120 &&
+                    ReferenceEquals(schedule[3].Plan,cachedOnly),
+                    "Partial complex HDR cache spans cover only exact intervals; software owns every gap");
+                var liveSchedule=NativeHdrCachePlayback.BuildSchedule(120,new[]{(30,60)},persistent,true);
+                Require(liveSchedule.All(s=>ReferenceEquals(s.Plan,persistent)) &&
+                    !liveSchedule[0].Cached && liveSchedule[1].Cached && !liveSchedule[2].Cached,
+                    "Eligible live HDR and cached spans share one persistent renderer");
+                var budget=NativeGpuPrerender.HdrTileBudget(2L*1024*1024*1024,3840,2160,180);
+                Require(budget.Scratch==3840L*2160*3*NativeGpuExportService.MaximumParitySamples &&
+                    budget.Payload*2+budget.Scratch<=2L*1024*1024*1024,
+                    "HDR tile staging allowance includes both encoded payloads and parity spool");
+                bool diskRefused=false;
+                try {NativeGpuPrerender.HdrTileBudget(budget.Scratch,3840,2160,180);}
+                catch(IOException){diskRefused=true;}
+                Require(diskRefused,"HDR tile cannot start without parity and payload allowance");
+                Require(NativeGpuExportService.ParityScratchBytes(960,540,3,true)==0,
+                    "Small parity proofs retain their memory-only path");
                 var resized=persistent.ResizeHdrMonitor(960,540);
                 Require(resized.Evaluate(1).Times.SequenceEqual(persistent.Evaluate(1).Times) &&
                     resized.Layers.All(l=>l.DeliveryGeometry?.RasterWidth==960),
