@@ -69,7 +69,9 @@ internal sealed class NativeHdrMonitorView : Grid
     private readonly Func<bool> _externalClock;
     private readonly IDisposable? _cacheLease;
     private int _generation = int.MinValue;
-    private long _epoch;
+    private long _epoch, _requestSerial;
+    private double _latestRequested=double.NaN;
+    private GpuWorkloadAdmission.PreviewPreparation? _startupPreparation;
     internal bool IsReady { get; private set; }
     internal bool IsCurrent => !_stopping && _time() is not null;
     internal event Action? Ready;
@@ -159,6 +161,7 @@ internal sealed class NativeHdrMonitorView : Grid
             // window to an SDR monitor must not keep a stale HDR display.
             var fps=_plan.Graph.Snapshot.FrameRate.Value;
             var time=Math.Floor(Math.Max(0,next.Value)*fps+1e-6)/fps;
+            ObserveRequest(time,paused:true);
             if (!_work.IsCompleted) return;
             if (_last == time && _renderer is not null && !_forceRefresh)
             {
@@ -167,11 +170,35 @@ internal sealed class NativeHdrMonitorView : Grid
                     _work = CheckDisplayAsync();
                 return;
             }
-            _work = RenderAsync(time, _host.Handle, Interlocked.Read(ref _epoch));
+            _work = RenderAsync(time, _host.Handle, Interlocked.Read(ref _epoch),Interlocked.Read(ref _requestSerial));
         };
     }
 
-    internal async Task<bool> RequestTimeAsync(double time, int generation)
+    private void ObserveRequest(double time,bool paused)
+    {
+        if(_latestRequested!=time)
+        {
+            _latestRequested=time;
+            Interlocked.Increment(ref _requestSerial);
+            if(paused)
+            {
+                Interlocked.Increment(ref _epoch);
+                ResetScopeTracking();
+            }
+        }
+        ExpireScopes(time);
+    }
+
+    private void ExpireScopes(double time)
+    {
+        if(double.IsFinite(_lastScopeTime) && Math.Abs(time-_lastScopeTime)>.25)
+            ClearPublishedScopes();
+        if(_waitingScope && (Math.Abs(time-_pendingScopeTime)>.25 ||
+            Stopwatch.GetElapsedTime(_lastScopeRequestAt)>TimeSpan.FromMilliseconds(500)))
+            ResetScopeTracking();
+    }
+
+    internal async Task<bool> RequestTimeAsync(double time, int generation,long deadline)
     {
         if (_stopping || !IsReady || _time() is null || _host.Handle == IntPtr.Zero)
             return false;
@@ -182,13 +209,16 @@ internal sealed class NativeHdrMonitorView : Grid
             _forceRefresh=true;
             ResetScopeTracking();
         }
-        if (!_work.IsCompleted) return false;
+        ObserveRequest(time,paused:false);
+        if (!_work.IsCompleted || Stopwatch.GetTimestamp()>=deadline) return false;
         if (_last == time && !_forceRefresh) return true;
         var epoch=Interlocked.Read(ref _epoch);
-        _work=RenderAsync(time,_host.Handle,epoch,Stopwatch.GetTimestamp());
+        var serial=Interlocked.Read(ref _requestSerial);
+        _work=RenderAsync(time,_host.Handle,epoch,serial,deadline);
         await _work;
         return !_stopping && IsReady && _generation==generation &&
-            epoch==Interlocked.Read(ref _epoch) && _last==time && !_forceRefresh;
+            epoch==Interlocked.Read(ref _epoch) && serial==Interlocked.Read(ref _requestSerial) &&
+            _last==time && !_forceRefresh;
     }
 
     internal void Invalidate()
@@ -218,6 +248,7 @@ internal sealed class NativeHdrMonitorView : Grid
         IsReady=false;
         Interlocked.Increment(ref _epoch);
         _timer.Stop();
+        _startupPreparation?.RequestWithdrawal();
         // Yield before observing _work: failure may have originated inside
         // that same task. The failure callback must not await its own task.
         await Task.Yield();
@@ -284,65 +315,115 @@ internal sealed class NativeHdrMonitorView : Grid
         catch (Exception ex) { await FailAsync(ex); }
     }
 
-    private async Task RenderAsync(double time, IntPtr hwnd, long epoch,long deadlineStarted=0)
+    private async Task RenderAsync(double time, IntPtr hwnd, long epoch,long serial,long deadline=0)
     {
         try
         {
             var plan=_plan;
             var renderer = _renderer;
+            bool Valid()=>epoch==Interlocked.Read(ref _epoch) &&
+                serial==Interlocked.Read(ref _requestSerial) &&
+                (deadline==0 || Stopwatch.GetTimestamp()<deadline);
             if (renderer is null)
             {
+                // Both monitor hosts use the shared interactive preparation
+                // reservation. Never open a decoder during an offline job.
+                var reservation=GpuWorkloadAdmission.Shared.TryBeginPreviewPreparation();
+                if(reservation is null)return;
+                _startupPreparation=reservation;
+                var cancellation=reservation.Token;
                 var requestedWidth=OutputWidth;
                 var requestedHeight=OutputHeight;
-                var opened=await Task.Run(() =>
+                var initialReference=_referencePq;
+                var initialPeak=_displayPeakOverride;
+                try
                 {
-                    // Only startup may downshift. Never recreate the
-                    // swapchain at a cached/live playback boundary.
-                    var candidate=plan;
-                    var width=requestedWidth;
-                    var height=requestedHeight;
-                    NativeGpuCompositor native;
-                    while(true)
+                    var opened=await Task.Run(() =>
                     {
-                        try {native=NativeGpuCompositor.OpenHdrMonitor(candidate,width,height);break;}
-                        catch(NotSupportedException) when(width>960)
+                        var width=requestedWidth;
+                        var height=requestedHeight;
+                        while(true)
                         {
-                            width=width>1920?1920:960;
-                            height=width*9/16;
-                            candidate=plan.ResizeHdrMonitor(width,height);
-                        }
-                    }
-                    try
-                    {
-                        // Prime each cached source offscreen before first
-                        // presentation. No future tile is opened on the
-                        // deadline path unless device pressure evicts it.
-                        foreach(var warmTime in candidate.HdrCacheWarmTimes())
-                        {
-                            if(epoch!=Interlocked.Read(ref _epoch))break;
-                            var (warmTimes,warmLayers)=candidate.Evaluate(warmTime);
-                            var started=Stopwatch.GetTimestamp();
-                            while(true)
+                            cancellation.ThrowIfCancellationRequested();
+                            NativeGpuCompositor? native=null;
+                            try
                             {
-                                if(epoch!=Interlocked.Read(ref _epoch))break;
-                                if(native.Render(warmTimes,warmLayers,0,out _)==NativeGpuCompositor.FrameStatus.Presented)
-                                {native.DiscardFrame(0);break;}
-                                if(Stopwatch.GetElapsedTime(started)>TimeSpan.FromSeconds(1))break;
-                                Thread.Sleep(5);
+                                var candidate=width==requestedWidth?plan:plan.ResizeHdrMonitor(width,height);
+                                native=NativeGpuCompositor.OpenHdrMonitor(candidate,width,height);
+                                void PrepareFrame(double at)
+                                {
+                                    var (times,layers)=candidate.Evaluate(at);
+                                    var started=Stopwatch.GetTimestamp();
+                                    while(true)
+                                    {
+                                        cancellation.ThrowIfCancellationRequested();
+                                        if(native.Render(times,layers,0,out _)==NativeGpuCompositor.FrameStatus.Presented)return;
+                                        if(Stopwatch.GetElapsedTime(started)>TimeSpan.FromSeconds(1))
+                                            throw new TimeoutException("HDR startup frame is busy.");
+                                        Thread.Sleep(5);
+                                    }
+                                }
+                                foreach(var warmTime in candidate.HdrCacheWarmTimes())
+                                {
+                                    PrepareFrame(warmTime);
+                                    native.DiscardFrame(0);
+                                }
+                                native.SetScrubCache(true);
+                                native.OpenHdrWindow(hwnd,_colour.HdrPeakNits,_colour.ExportMaxCll,_colour.ExportMaxFall);
+                                native.SetHdrDisplayPolicy(initialReference,initialPeak);
+                                PrepareFrame(time);
+                                bool presented=native.PresentHdrChecked(0,()=>!cancellation.IsCancellationRequested && Valid()?1:0);
+                                cancellation.ThrowIfCancellationRequested();
+                                var result=(Renderer:native,Plan:candidate,Width:width,Height:height,Presented:presented);
+                                native=null; // ownership transfers only after transaction succeeds
+                                return result;
+                            }
+                            catch(Exception ex) when(width>960 && !cancellation.IsCancellationRequested &&
+                                IsStartupAllocationFailure(ex))
+                            {
+                                width=width>1920?1920:960;
+                                height=width*9/16;
+                            }
+                            finally
+                            {
+                                if(native is not null)
+                                {
+                                    try {native.DisposeUnpooled();}
+                                    catch(Exception ex)
+                                    {
+                                        reservation.Quarantine("HDR startup retirement failed: "+ex.Message);
+                                        throw;
+                                    }
+                                }
                             }
                         }
-                        native.SetScrubCache(true);
-                        native.OpenHdrWindow(hwnd,_colour.HdrPeakNits,_colour.ExportMaxCll,_colour.ExportMaxFall);
-                        return (Renderer:native,Plan:candidate,Width:width,Height:height);
+                    });
+                    _renderer=opened.Renderer;
+                    _plan=opened.Plan;
+                    OutputWidth=opened.Width;
+                    OutputHeight=opened.Height;
+                    // Cancellation may arrive after the worker transfers the
+                    // renderer. Close before releasing the reservation.
+                    if(cancellation.IsCancellationRequested || _stopping)
+                    {
+                        await reservation.RetireAsync(ReleaseRendererAsync);
+                        return;
                     }
-                    catch {native.DisposeUnpooled();throw;}
-                });
-                renderer=opened.Renderer;
-                _renderer=renderer;
-                _plan=plan=opened.Plan;
-                OutputWidth=opened.Width;
-                OutputHeight=opened.Height;
-                if (_stopping || epoch!=Interlocked.Read(ref _epoch)) return;
+                    if(opened.Presented && Valid())
+                    {
+                        _last=time;
+                        _forceRefresh=true; // obtain the first scope sample
+                        IsReady=true;
+                        Ready?.Invoke();
+                        UpdateStatus();
+                    }
+                    return;
+                }
+                finally
+                {
+                    _startupPreparation=null;
+                    reservation.Dispose();
+                }
             }
             var referencePq=_referencePq;
             var displayPeakOverride=_displayPeakOverride;
@@ -359,8 +440,7 @@ internal sealed class NativeHdrMonitorView : Grid
                 renderer.RequestScopes(requestScopes);
                 if (renderer.Render(times, layers, 0, out _) == NativeGpuCompositor.FrameStatus.Busy)
                     return (Presented: false, Sample: (ColorScopeSample?)null, Prior:prior);
-                if (epoch != Interlocked.Read(ref _epoch) ||
-                    (deadlineStarted!=0 && Stopwatch.GetElapsedTime(deadlineStarted).TotalSeconds>2/plan.Graph.Snapshot.FramesPerSecond))
+                if (!Valid())
                 {
                     renderer.DiscardFrame(0);
                     return (Presented:false,Sample:(ColorScopeSample?)null,Prior:prior);
@@ -369,11 +449,20 @@ internal sealed class NativeHdrMonitorView : Grid
                 if(metrics.HasGpuTiming)RendererProfiler.Observe("HDR native GPU frame ms",metrics.GpuMs);
                 if(metrics.DecodeMs>=0)RendererProfiler.Observe("HDR native decode ms",metrics.DecodeMs);
                 if(metrics.MemoryRatio is { } ratio)RendererProfiler.Observe("HDR native VRAM budget ratio",ratio);
-                if(!renderer.PresentHdr(0)) return (Presented:false,Sample:(ColorScopeSample?)null,Prior:prior);
+                if(!renderer.PresentHdrChecked(0,()=>Valid()?1:0)) return (Presented:false,Sample:(ColorScopeSample?)null,Prior:prior);
                 return (Presented: true, Sample: requestScopes?renderer.ReadScopes():null,Prior:prior);
             });
-            if (_stopping || _time() is null || epoch != Interlocked.Read(ref _epoch)) return;
+            if (_stopping || _time() is null || epoch != Interlocked.Read(ref _epoch) ||
+                serial!=Interlocked.Read(ref _requestSerial))return;
             if(requestScopes || result.Prior is not null) _waitingScope=false;
+            if(!result.Presented)
+            {
+                // No scope readback is authorised for a dropped frame.
+                ExpireScopes(time);
+                if(requestScopes || result.Prior is not null)ResetScopeTracking();
+                UpdateStatus();
+                return;
+            }
             if (result.Presented)
             {
                 _last = time;
@@ -397,6 +486,14 @@ internal sealed class NativeHdrMonitorView : Grid
         }
         catch (Exception ex) { await FailAsync(ex); }
     }
+
+    private static bool IsStartupAllocationFailure(Exception ex) =>
+        ex is NotSupportedException or OutOfMemoryException ||
+        ex is InvalidOperationException && (ex.Message.Contains("allocat",StringComparison.OrdinalIgnoreCase) ||
+            ex.Message.Contains("memory",StringComparison.OrdinalIgnoreCase) ||
+            ex.Message.Contains("budget",StringComparison.OrdinalIgnoreCase) ||
+            ex.Message.Contains("scratch",StringComparison.OrdinalIgnoreCase) ||
+            ex.Message.Contains("swapchain",StringComparison.OrdinalIgnoreCase));
 
     private void UpdateStatus() => _status.Text = $"HDR10 PQ output · {_plan.NativeHdrProfile} composition · {OutputWidth}×{OutputHeight} · {_last:0.000}s · {(_referencePq?"reference PQ":_displayPeakOverride>0?$"target {_displayPeakOverride} nits":"display-adaptive highlights")} · " +
         (double.IsFinite(_lastScopeTime)?$"Pre-display scopes {_lastScopeTime:0.000}s · ":"Waiting for pre-display scopes · ") +
