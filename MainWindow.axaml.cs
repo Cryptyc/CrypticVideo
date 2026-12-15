@@ -368,6 +368,10 @@ public partial class MainWindow : Window
     // detached event handlers watching the previous project's collections.
     private void AttachProjectEvents(EditorProject project)
     {
+        // Subscribe the indexes before synchronous view observers so a
+        // collection callback cannot read the previous spatial/asset snapshot.
+        _ = TimelineClipIndex.For(project);
+        _ = TimelineMediaLookup.For(project.Media);
         project.Clips.CollectionChanged += ProjectClipsChanged;
         project.Media.CollectionChanged += ProjectMediaChanged;
     }

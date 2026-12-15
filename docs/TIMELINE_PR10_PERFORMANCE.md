@@ -2,9 +2,9 @@
 
 ## Implementation
 - Independent retained Avalonia lane controls with targeted ordinary move/trim invalidation; separate ruler, marker/drop and playhead layers. Background cache progress redraws only the ruler, keyboard seeks redraw the playhead, and pointer scrubbing has begin/update/end transport ownership with throttled inspector synchronization.
-- Spatial snapshots rebuild only for touched lanes. Collection order/identity/link reconciliation remains linear per observed structural batch.
-- Shared timeline/caption media demand is collected before deferred admission. Global priority is the best of all active consumers, with bitmap, waveform-chunk and pending budgets; oversubscribed demand is retried without a repaint. Two active decoder slots retire only after workers stop. Sequence reset, lane visibility and caption detachment release demand.
-- Source monitor preserves verified timestamps and exact frame pixels; explicit mark buttons use the verified timestamp for the current request. Directional VFR probes expand on both sides with bounded deadlines and no fabricated frames. Continuous drag remains sampled, settled requests refine without blanking same-source images; bounded persistent verified windows release idle pipes.
+- Spatial snapshots rebuild only for touched lanes. Collection order/identity/link reconciliation remains linear per observed structural batch. Index observers are registered before synchronous view refresh callbacks.
+- Shared timeline/caption media demand is collected before deferred admission. Global priority is the best of all active consumers and ranks individual chunks, with bitmap, waveform-chunk and pending budgets; oversubscribed demand is retried without a repaint. Two active decoder slots retire only after workers stop. Sequence reset, lane visibility and caption detachment release demand.
+- Source monitor preserves verified timestamps and exact frame pixels; explicit mark buttons require the verified timestamp for the current video request (offline/audio and typed time marks remain available). Directional VFR probes expand on both sides with bounded deadlines and no fabricated frames. Continuous drag remains sampled, settled requests refine without blanking same-source images; bounded persistent verified windows release idle pipes.
 - Diagnostics distinguish software cache hits/misses, native submission, ruler/lane recording and pointer dispatch.
 
 ## Regression and benchmarking (Windows)

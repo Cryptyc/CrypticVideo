@@ -2252,6 +2252,31 @@ Check("timeline compaction only rebuilds touched lanes and extent follows live e
     Expect(index.EndTime() == 9999, "removed clip retained stale extent");
 });
 
+Check("synchronous collection view observers see updated index and media identities", () =>
+{
+    var project = new EditorProject();
+    var index = TimelineClipIndex.For(project);
+    index.EndTime();
+    _ = TimelineMediaLookup.For(project.Media);
+    double observed = -1;
+    project.Clips.CollectionChanged += (_, _) => observed = index.EndTime();
+    var clip = new TimelineClip { TrackIndex = 0, Start = 12, Duration = 2 };
+    project.Clips.Add(clip);
+    Expect(observed == 14, "view observer saw stale insert extent");
+    project.Clips[0] = new TimelineClip { TrackIndex = 0, Start = 2, Duration = 1 };
+    Expect(observed == 3, "same-count replacement left stale extent");
+    project.Clips.Clear();
+    Expect(observed == 0, "view observer saw stale removal extent");
+    var media = new MediaAsset { FilePath = "fake.wav", HasAudio = true };
+    bool observedMedia = false;
+    project.Media.CollectionChanged += (_, _) =>
+        observedMedia = TimelineMediaLookup.For(project.Media).ContainsKey(media.Id);
+    project.Media.Add(media);
+    Expect(observedMedia, "view observer missed media insertion");
+    project.Media.Remove(media);
+    Expect(!observedMedia, "view observer retained removed media");
+});
+
 Check("structural timeline edits preserve unaffected lane snapshots", () =>
 {
     var project = new EditorProject();
