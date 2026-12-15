@@ -310,7 +310,7 @@ internal sealed class GpuCompositePlan
 
             var fx = clip.Effects;
             bool flow = clip.TimeRemap.Enabled;
-            if (flow && (nativeHdr || preparedByFfmpeg || adjustment || clip.IsStillImage || clockEffects ||
+            if (flow && (!GpuOpticalFlowTiming.Enabled || nativeHdr || preparedByFfmpeg || adjustment || clip.IsStillImage || clockEffects ||
                 clip.TimeRemap.FrameInterpolation != TimeRemapInterpolation.OpticalFlow ||
                 !ClipTimeRemap.IsValid(clip.TimeRemap) || ++flowStages > 1))
                 throw new NotSupportedException("Native optical flow requires one original SDR time-remapped video stage.");
