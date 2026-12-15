@@ -84,12 +84,13 @@ internal static class NativeGpuExportService
     // Cover the entire timeline, both sides of each edit boundary and
     // animated effect/transition points. Never silently truncate coverage
     // when the bounded validation budget cannot represent the timeline.
-    internal static long[] ParityFrames(RenderSequence sequence)
+    internal static long[] ParityFrames(RenderSequence sequence, int outputWidth = 0, int outputHeight = 0)
     {
         var count = FrameCount(sequence);
         var rate = sequence.FrameRate;
         if (count <= 0 || !rate.IsValid) throw new ArgumentOutOfRangeException(nameof(sequence));
         var samples = new SortedSet<long>();
+        var optionalMaskSamples = new List<(long Frame, long Span)>();
         void Add(long frame)
         {
             if (frame >= 0 && frame < count)
@@ -146,37 +147,154 @@ internal static class NativeGpuExportService
                     }
                 }
             }
-            // Visibility, effects and corner pin masks have independent
-            // clocks. Check every authored/tracking key plus representative
-            // generated polygon poses; do not silently miss a short pulse.
-            foreach(var mask in clip.Effects.Masks??Array.Empty<ClipMask>())
+            // Dense tracking is piecewise linear between its saved keys.
+            // Keep authored boundaries, then split at the largest residual
+            // against endpoint interpolation. The tolerance is expressed in
+            // delivery pixels, not a fixed percentage of the number of keys.
+            foreach (var mask in clip.Effects.Masks??Array.Empty<ClipMask>())
             {
-                if(!mask.Enabled)continue;
+                if (!mask.Enabled) continue;
+                double shutter = mask.HasMotionBlur ? mask.MotionBlurSeconds / 2 : 0;
+                double first = clip.MaskLocalStart - shutter;
+                double last = clip.MaskLocalStart + clip.Duration + shutter;
+                int rasterBound = clip.Fit == CanvasFit.Fill ? 8192 :
+                    Math.Max(Math.Max(sequence.Settings.Width, sequence.Settings.Height),
+                        Math.Max(outputWidth, outputHeight));
+                double tolerance = 2d / Math.Max(1,rasterBound);
                 void MaskAround(double time)
                 {
+                    if(time < first || time > last)return;
                     var local = time - clip.MaskLocalStart;
-                    var shutter = mask.HasMotionBlur ? mask.MotionBlurSeconds / 2 : 0;
-                    if(local < -shutter || local > clip.Duration + shutter)return;
                     Around(clip.Start + Math.Clamp(local,0,clip.Duration));
                     if(shutter>0)
                     {
                         Around(clip.Start + Math.Clamp(local-shutter,0,clip.Duration));
                         Around(clip.Start + Math.Clamp(local+shutter,0,clip.Duration));
                     }
+                    if(samples.Count>MaximumParitySamples)
+                        throw new NotSupportedException("Mask motion exceeds the bounded native parity budget.");
                 }
-                foreach(var point in mask.Track??Array.Empty<MaskTrackPoint>()) MaskAround(point.Time);
-                var keys = mask.PolygonKeys??Array.Empty<MaskPolygonKey>();
-                foreach(var key in keys.Where(k=>!k.Generated))MaskAround(key.Time);
-                var baked=keys.Where(k=>k.Generated && k.Time>=clip.MaskLocalStart &&
-                    k.Time<=clip.MaskLocalStart+clip.Duration).ToArray();
-                if(baked.Length>0)
-                    foreach(var index in new[]{0,baked.Length/2,baked.Length-1}.Distinct())
-                        MaskAround(baked[index].Time);
+                void Dense(double[] times, Func<double,double[]> pose, IEnumerable<double> required,
+                    Func<double[],double[],double[],double,double>? measure = null)
+                {
+                    if(times.Length==0)return;
+                    // Include clipped endpoints, so a trimmed dense track
+                    // with no authored point exactly at its boundary is
+                    // still compared against the actual interpolated pose.
+                    double start = Math.Max(first,times[0]), end = Math.Min(last,times[^1]);
+                    if(start>end)return;
+                    var candidates = times.Where(t=>t>=start && t<=end)
+                        .Append(start).Append(end).Distinct().OrderBy(t=>t).ToArray();
+                    var poses = candidates.Select(pose).ToArray();
+                    if(poses.Any(v=>v.Any(x=>!double.IsFinite(x)) || v.Length!=poses[0].Length))
+                        throw new NotSupportedException("Invalid mask motion for native parity.");
+                    var chosen = new SortedSet<int>{0,candidates.Length-1};
+                    foreach(var t in required)
+                    {
+                        int index=Array.BinarySearch(candidates,t);
+                        if(index>=0)chosen.Add(index);
+                    }
+                    foreach(int index in chosen)MaskAround(candidates[index]);
+                    var pending = new Stack<(int Left,int Right)>();
+                    var anchors=chosen.ToArray();
+                    for(int i=1;i<anchors.Length;i++)pending.Push((anchors[i-1],anchors[i]));
+                    while(pending.Count>0)
+                    {
+                        var (left,right)=pending.Pop();
+                        if(right-left<2)continue;
+                        double worst=tolerance;
+                        int split=-1;
+                        for(int i=left+1;i<right;i++)
+                        {
+                            double u=(candidates[i]-candidates[left])/(candidates[right]-candidates[left]);
+                            double error=0;
+                            if(measure is not null)error=measure(poses[left],poses[right],poses[i],u);
+                            else for(int k=0;k<poses[i].Length;k++)
+                                error=Math.Max(error,Math.Abs(poses[i][k]-
+                                    (poses[left][k]+(poses[right][k]-poses[left][k])*u)));
+                            if(!double.IsFinite(error))error=double.PositiveInfinity;
+                            if(error>worst){worst=error;split=i;}
+                        }
+                        if(split<0)continue;
+                        chosen.Add(split);
+                        MaskAround(candidates[split]);
+                        pending.Push((left,split)); pending.Push((split,right));
+                    }
+                    // A perfectly linear path is not evidence of pixel
+                    // parity. Add representative interior poses when
+                    // there is room, without displacing mandatory edits.
+                    anchors=chosen.ToArray();
+                    for(int i=1;i<anchors.Length;i++)
+                    {
+                        double begin=Math.Max(0,candidates[anchors[i-1]]-clip.MaskLocalStart);
+                        double finish=Math.Min(clip.Duration,candidates[anchors[i]]-clip.MaskLocalStart);
+                        long span=Frame(finish-begin);
+                        if(span>=6)
+                            optionalMaskSamples.Add((Frame(clip.Start+(begin+finish)*.5),span));
+                    }
+                }
+
+                var track=mask.Track??Array.Empty<MaskTrackPoint>();
+                if(track.Count<=4)
+                {
+                    foreach(var point in track)MaskAround(point.Time);
+                }
+                else
+                {
+                    Dense(track.Select(k=>k.Time).ToArray(),t=>{
+                        var centre=mask.CenterAt(t);return new[]{centre.X,centre.Y};
+                    },Array.Empty<double>());
+                }
+                var keys=mask.PolygonKeys??Array.Empty<MaskPolygonKey>();
+                var authored=keys.Where(k=>!k.Generated).Select(k=>k.Time).ToArray();
+                foreach(double time in authored)MaskAround(time);
+                if(keys.Any(k=>k.Generated))
+                {
+                    if(mask.Application==MaskApplication.CornerPin)
+                    {
+                        // Compare inverse projective maps rather than just
+                        // their display contours. Coefficients interpolate
+                        // linearly; the projected UV error does not.
+                        Dense(keys.Select(k=>k.Time).ToArray(),t=>{
+                            var h=CornerPinFilter.MapAt(mask,t);
+                            return new[]{h.A,h.B,h.C,h.D,h.E,h.F,h.G,h.H};
+                        },authored,ProjectiveResidual);
+                    }
+                    else Dense(keys.Select(k=>k.Time).ToArray(),t=>
+                        mask.UntrackedVerticesAt(t).SelectMany(v=>new[]{
+                            v.X,v.Y,v.X+v.InX,v.Y+v.InY,v.X+v.OutX,v.Y+v.OutY,v.EdgeFeather??mask.Feather
+                        }).ToArray(),authored);
+                }
             }
         }
         if (samples.Count > MaximumParitySamples)
             throw new NotSupportedException("Native export cannot cover all edit boundaries within its bounded parity budget.");
+        foreach(var candidate in optionalMaskSamples.OrderByDescending(s=>s.Span).ThenBy(s=>s.Frame))
+        {
+            if(samples.Count>=MaximumParitySamples)break;
+            Add(candidate.Frame);
+        }
         return samples.ToArray();
+    }
+
+    private static double ProjectiveResidual(double[] a,double[] b,double[] actual,double t)
+    {
+        double L(int k)=>a[k]+(b[k]-a[k])*t;
+        var predicted=new PlanarHomography(L(0),L(1),L(2),L(3),L(4),L(5),L(6),L(7));
+        var real=new PlanarHomography(actual[0],actual[1],actual[2],actual[3],
+            actual[4],actual[5],actual[6],actual[7]);
+        double worst=0;
+        // Measure displacement of nine points on the warped overlay,
+        // avoiding a singularity outside its visible quad.
+        for(int y=0;y<=2;y++)
+        for(int x=0;x<=2;x++)
+        {
+            if(!real.TryInversePoint(x*.5,y*.5,out var r) ||
+               !predicted.TryInversePoint(x*.5,y*.5,out var p))
+                return double.PositiveInfinity;
+            worst=Math.Max(worst,Math.Max(Math.Abs(r.X-p.X),Math.Abs(r.Y-p.Y)));
+        }
+        return worst;
     }
 
     // Hold read-only Windows sharing leases until publication so a source
@@ -217,7 +335,7 @@ internal static class NativeGpuExportService
         try
         {
             progress?.Report(new RenderProgress(0, "Checking native GPU export sources…"));
-            var samples = ParityFrames(sequence);
+            var samples = ParityFrames(sequence, settings.Width, settings.Height);
             var hdr = VideoColourManagement.Hdr(settings.OutputColour);
             using var sourceLease = new SourceReadLease(sequence, token);
             // Probe originals rather than using UI media/proxy metadata or

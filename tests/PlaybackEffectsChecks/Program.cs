@@ -1612,6 +1612,26 @@ Check("native GPU export admission preserves software, HDR, professional and fra
         Effects = new ClipEffects(Masks: new[] { maskPulse }) } } });
     Expect(new long[]{42,43,44,45,46,47}.All(maskSamples.Contains),
         "native delivery proof omitted visibility/effects mask tracking keys");
+    // Hundreds of smooth tracking points no longer exhaust the proof
+    // budget, but one brief non-linear excursion must remain sampled.
+    var dense = maskPulse with { Track = Enumerable.Range(0,120)
+        .Select(i=>new MaskTrackPoint(SequenceTimecode.SecondsAt(i,rate),
+            .2+.005*i+(i==47?.12:0),.5)).ToArray() };
+    var denseScene=sequence with { Clips = new[]{clip with {
+        Effects=new ClipEffects(Masks:new[]{dense}) } } };
+    var denseSamples=NativeGpuExportService.ParityFrames(denseScene,3840,2160);
+    Expect(denseSamples.Length<=NativeGpuExportService.MaximumParitySamples &&
+        new long[]{46,47,48}.All(denseSamples.Contains),
+        "Dense tracking proof lost a brief excursion or exceeded its budget");
+    Expect(denseSamples.SequenceEqual(NativeGpuExportService.ParityFrames(denseScene,3840,2160)),
+        "Adaptive mask parity is nondeterministic");
+    var jagged=dense with { Track=Enumerable.Range(0,120)
+        .Select(i=>new MaskTrackPoint(SequenceTimecode.SecondsAt(i,rate), i%2==0?.2:.8,.5)).ToArray() };
+    bool denseRejected=false;
+    try { NativeGpuExportService.ParityFrames(denseScene with { Clips=new[]{clip with {
+        Effects=new ClipEffects(Masks:new[]{jagged}) } } }); }
+    catch(NotSupportedException){denseRejected=true;}
+    Expect(denseRejected,"Unrepresentable dense tracking silently dropped proof boundaries");
     Expect(NativeGpuExportService.ParityFrames(sequence with {
         DurationSeconds = SequenceTimecode.SecondsAt(1, rate),
         Clips = new[] { clip with { Duration = SequenceTimecode.SecondsAt(1, rate) } }

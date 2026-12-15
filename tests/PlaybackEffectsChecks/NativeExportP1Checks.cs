@@ -112,6 +112,12 @@ internal static class NativeExportP1Checks
                 new ClipMask("effect", Application: MaskApplication.Effects, Width: .5, Height: .6) }) };
         await RenderNativeAsync(seq with { Clips = new[] { masked, back } },
             settings with { Destination = Path.Combine(directory, "mixed-grade-masks.mp4") });
+        var tracked = new ClipMask("dense-track", Width: .65, Height: .7,
+            Track: Enumerable.Range(0,90).Select(i=>new MaskTrackPoint(i/30d,
+                .25+.5*i/89d+(i==41?.04:0),.5)).ToArray());
+        await RenderNativeAsync(seq with { Clips = new[] {
+            front with { Effects = new ClipEffects(Masks: new[]{tracked}) }, back } },
+            settings with { Destination = Path.Combine(directory, "mixed-dense-mask.mp4") });
         var slide = front with { VideoTransition = VideoTransitionKind.SlideLeft, VideoFadeIn = 1 };
         await RenderNativeAsync(seq with { Clips = new[] { slide, back } },
             settings with { Destination = Path.Combine(directory, "mixed-slide.mp4") });
