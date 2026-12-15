@@ -81,7 +81,12 @@ internal static class NativeGpuPrerender
                 throw new IOException("HDR intermediate exceeded its staging allowance.");
             File.Move(staged, destination);
         }
-        finally { Directory.Delete(folder, recursive: true); }
+        finally
+        {
+            try { Directory.Delete(folder, recursive: true); }
+            catch (IOException ex) { DiagnosticsLog.LogIgnored("HDR staging cleanup", ex); }
+            catch (UnauthorizedAccessException ex) { DiagnosticsLog.LogIgnored("HDR staging cleanup", ex); }
+        }
     }
 
     // A sliced snapshot can carry original software animation endpoints.
