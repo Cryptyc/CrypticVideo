@@ -25,7 +25,7 @@ internal sealed class VideoScopesView : Control
             Color.FromArgb((byte)(30 + i * 22), 113, 220, 218))).ToArray();
     private ColorScopeSample? _data;
     private ScopeDisplayMode _mode;
-    public bool HdrNits { get; init; }
+    public bool HdrNits { get; set; }
 
     public ScopeDisplayMode Mode
     {

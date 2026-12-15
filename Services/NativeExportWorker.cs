@@ -11,6 +11,8 @@ internal static class NativeExportWorker
 {
     internal const string Argument = "--native-export-worker";
     private const int Magic = 0x43564544; // CVED: dedicated export source raster sizes
+    private const int HdrAlphaMagic = 0x43564841; // CVHA: bounded RGBA16 capture and lossless FFV1
+    private const int HdrMagic = 0x43564844; // CVHD: raster sizes plus explicit source colour contract
     private const int PrerenderMagic = 0x43565052; // CVPR: lossless SDR composite
     private const int PlaybackMagic = 0x43565043; // CVPC: bounded opaque H264 cache with encoder identity
     private const int AlphaMagic = 0x43564150; // CVAP: transparent clip intermediate
@@ -64,9 +66,18 @@ internal static class NativeExportWorker
     internal static byte[] Header(IReadOnlyList<string> paths, int width, int height,
         string output, bool hevc, int numerator, int denominator, int bitrate, long count,
         int hdrProfile=0,int cll=0,int fall=0, long? prerenderMaximumBytes=null, bool transparent=false, bool gpuPlayback=false, bool av1=false,
-        IReadOnlyList<GpuDeliveryGeometry?>? geometry=null)
+        IReadOnlyList<GpuDeliveryGeometry?>? geometry=null, int[]? hdrSourceProfiles=null,
+        int hdrPeakNits=1000,int sdrWhiteNits=203)
     {
-        if (geometry is not null && (prerenderMaximumBytes.HasValue || geometry.Count != paths.Count))
+        bool hdrAlpha=hdrSourceProfiles is not null && transparent;
+        if (hdrSourceProfiles is not null &&
+            (hdrProfile is not (1 or 2) || !hevc ||
+             (hdrAlpha ? !prerenderMaximumBytes.HasValue || paths.Count!=1 || gpuPlayback : prerenderMaximumBytes.HasValue) ||
+             geometry is null || hdrSourceProfiles.Length!=paths.Count ||
+             hdrSourceProfiles.Any(p=>p is < 0 or > 2) ||
+             hdrPeakNits is < 400 or > 10000 || sdrWhiteNits is < 80 or > 300))
+            throw new ArgumentException("Invalid HDR worker source colour contract.");
+        if (geometry is not null && ((prerenderMaximumBytes.HasValue && !hdrAlpha) || geometry.Count != paths.Count))
             throw new ArgumentException("Source raster sizes require delivery mode and one entry per stage.");
         if (av1 && (hevc || prerenderMaximumBytes.HasValue || hdrProfile != 0))
             throw new ArgumentException("AV1 requires SDR delivery mode.");
@@ -75,7 +86,7 @@ internal static class NativeExportWorker
         {
             if (transparent && !prerenderMaximumBytes.HasValue) throw new ArgumentException("Alpha requires bounded lossless output.");
             if (gpuPlayback && (transparent || !prerenderMaximumBytes.HasValue)) throw new ArgumentException("GPU playback requires a bounded opaque output.");
-            writer.Write(gpuPlayback ? PlaybackMagic : transparent ? AlphaMagic : prerenderMaximumBytes.HasValue ? PrerenderMagic : Magic);
+            writer.Write(hdrAlpha ? HdrAlphaMagic : hdrSourceProfiles is not null ? HdrMagic : gpuPlayback ? PlaybackMagic : transparent ? AlphaMagic : prerenderMaximumBytes.HasValue ? PrerenderMagic : Magic);
             writer.Write(paths.Count);
             writer.Write(width); writer.Write(height);
             writer.Write(output); writer.Write((byte)(av1 ? 2 : hevc ? 1 : 0));
@@ -84,10 +95,16 @@ internal static class NativeExportWorker
             writer.Write(hdrProfile); writer.Write(cll); writer.Write(fall);
             foreach (var path in paths) writer.Write(path);
             if (prerenderMaximumBytes is { } maximum) writer.Write(maximum);
-            else for (int i = 0; i < paths.Count; ++i)
+            if (!prerenderMaximumBytes.HasValue || hdrAlpha) for (int i = 0; i < paths.Count; ++i)
             {
                 writer.Write(geometry?[i]?.RasterWidth ?? 0);
                 writer.Write(geometry?[i]?.RasterHeight ?? 0);
+            }
+            if (hdrSourceProfiles is not null)
+            {
+                writer.Write(hdrPeakNits);
+                writer.Write(sdrWhiteNits);
+                foreach(var profile in hdrSourceProfiles) writer.Write(profile);
             }
         }
         return stream.ToArray();
@@ -109,7 +126,8 @@ internal static class NativeExportWorker
     internal static async Task<string> EncodeAsync(GpuCompositePlan plan, RenderSequence sequence,
         ExportSettings settings, string path, long count,
         IProgress<RenderProgress>? progress, CancellationToken token,
-        long? prerenderMaximumBytes = null, bool transparent = false, bool gpuPlayback = false)
+        long? prerenderMaximumBytes = null, bool transparent = false, bool gpuPlayback = false,
+        long? maximumOutputBytes = null)
     {
         // The worker is a separate process and does not inherit the editor's
         // admission latch. Check before launching it here in the parent.
@@ -132,10 +150,14 @@ internal static class NativeExportWorker
                 (int)plan.NativeHdrProfile, sequence.ColourSettings?.ExportMaxCll ?? 0,
                 sequence.ColourSettings?.ExportMaxFall ?? 0, prerenderMaximumBytes, transparent, gpuPlayback,
                 av1: settings.Codec == ExportVideoCodec.Av1,
-                geometry: prerenderMaximumBytes.HasValue ? null :
-                    plan.Layers.Select(l => l.DeliveryGeometry).ToArray()),
+                geometry: prerenderMaximumBytes.HasValue && (int)plan.NativeHdrProfile==0 ? null :
+                    plan.Layers.Select(l => l.DeliveryGeometry).ToArray(),
+                hdrSourceProfiles: (int)plan.NativeHdrProfile!=0 ? plan.HdrSourceProfiles() : null,
+                hdrPeakNits: sequence.ColourSettings?.HdrPeakNits ?? 1000,
+                sdrWhiteNits: sequence.ColourSettings?.SdrWhiteNits ?? 203),
                 input, output, process, child.ExecutionToken, encoderHandshake).ConfigureAwait(false);
-            var encoderName = encoderHandshake ? EncoderName(backend, settings.Codec) : "png";
+            var encoderName = encoderHandshake ? EncoderName(backend, settings.Codec) :
+                (int)plan.NativeHdrProfile!=0 ? "ffv1" : "png";
             var report = Stopwatch.StartNew();
             for (long index = 0; index < count; index++)
             {
@@ -143,6 +165,8 @@ internal static class NativeExportWorker
                 var (times, layers) = plan.EvaluateExport(index, sequence.FrameRate);
                 await ExchangeAsync(Frame(times, layers), input, output, process,
                     child.ExecutionToken).ConfigureAwait(false);
+                if (maximumOutputBytes is { } maximum && File.Exists(path) && new FileInfo(path).Length > maximum)
+                    throw new IOException("Native encoder exceeded its output allowance.");
                 if (report.ElapsedMilliseconds >= 250 || index + 1 == count)
                 {
                     progress?.Report(new RenderProgress(.85 * (index + 1d) / count,
@@ -172,6 +196,8 @@ internal static class NativeExportWorker
             if (process.ExitCode != 0)
                 throw new InvalidOperationException(ChildProcess.Failure(
                     $"Native GPU worker exited with {process.ExitCode}", errors));
+            if (maximumOutputBytes is { } maximumFinal && new FileInfo(path).Length > maximumFinal)
+                throw new IOException("Native encoder exceeded its final output allowance.");
             return encoderName;
         }
         catch (IOException ex)
@@ -233,8 +259,9 @@ internal static class NativeExportWorker
             using var output = Console.OpenStandardOutput();
             using var reader = new BinaryReader(input);
             var magic = reader.ReadInt32();
-            if (magic != Magic && magic != PrerenderMagic && magic != AlphaMagic && magic != PlaybackMagic)
+            if (magic != Magic && magic != HdrMagic && magic != HdrAlphaMagic && magic != PrerenderMagic && magic != AlphaMagic && magic != PlaybackMagic)
                 throw new InvalidDataException("Invalid native worker protocol.");
+            var hdrAlpha=magic==HdrAlphaMagic;
             var transparent = magic == AlphaMagic;
             var gpuPlayback = magic == PlaybackMagic;
             var prerender = magic == PrerenderMagic || transparent;
@@ -270,6 +297,15 @@ internal static class NativeExportWorker
                     numerator, denominator, count, maximum, transparent);
                 return 0;
             }
+            long hdrAlphaMaximum=0;
+            if(hdrAlpha)
+            {
+                hdrAlphaMaximum=reader.ReadInt64();
+                if(hdrProfile is not (1 or 2) || stages!=1 || count>MaximumClipFrames ||
+                    width is not (960 or 1920 or 3840) || height!=width*9/16 ||
+                    hdrAlphaMaximum<1024*1024 || hdrAlphaMaximum>16384L*1024*1024)
+                    throw new InvalidDataException("Invalid HDR alpha intermediate settings.");
+            }
             long playbackMaximum = 0;
             if (gpuPlayback)
             {
@@ -299,8 +335,32 @@ internal static class NativeExportWorker
                     rasters[i] = (rw, rh);
                 }
             }
+            int[]? hdrSourceProfiles=null;
+            int peak=1000,white=203;
+            if(magic==HdrMagic || hdrAlpha)
+            {
+                peak=reader.ReadInt32(); white=reader.ReadInt32();
+                if(hdrProfile is not (1 or 2) || peak is < 400 or > 10000 || white is < 80 or > 300 ||
+                    rasters.Select((r,i)=>(r,i)).Any(x=>(x.r.Width==0 || x.r.Height==0) && !string.IsNullOrEmpty(paths[x.i])))
+                    throw new InvalidDataException("Invalid HDR delivery colour contract.");
+                hdrSourceProfiles=new int[stages];
+                for(int i=0;i<stages;i++)
+                {
+                    hdrSourceProfiles[i]=reader.ReadInt32();
+                    if(hdrSourceProfiles[i] is < 0 or > 2)
+                        throw new InvalidDataException("Invalid HDR source profile.");
+                }
+            }
+            if(hdrAlpha)
+            {
+                RunHdrAlpha(input,output,paths,width,height,path,numerator,denominator,count,
+                    hdrAlphaMaximum,hdrProfile,rasters.SelectMany(r=>new[]{r.Width,r.Height}).ToArray(),
+                    hdrSourceProfiles!,peak,white);
+                return 0;
+            }
             var renderer = NativeGpuCompositor.OpenPaths(paths, width, height,hdrProfile,
-                deliveryRasters: gpuPlayback ? null : rasters.SelectMany(r => new[] { r.Width, r.Height }).ToArray());
+                deliveryRasters: gpuPlayback ? null : rasters.SelectMany(r => new[] { r.Width, r.Height }).ToArray(),
+                hdrSourceProfiles:hdrSourceProfiles,hdrPeakNits:peak,sdrWhiteNits:white);
             try
             {
                 var adapter = renderer.ReadAdapterIdentity() ??
@@ -348,6 +408,77 @@ internal static class NativeExportWorker
     // The worker is already assigned to the editor's kill-on-close job.
     // FFmpeg inherits that job and the parent's single scheduler reservation;
     // do not acquire a second managed lease while holding the first.
+    // Isolated offline worker. Reuse one bounded CPU buffer; live preview
+    // and hardware delivery never use this readback path.
+    private static void RunHdrAlpha(Stream input,Stream output,string[] paths,int width,int height,
+        string destination,int numerator,int denominator,long count,long maximum,int hdrProfile,
+        int[] rasters,int[] profiles,int peak,int white)
+    {
+        var transfer=hdrProfile==1?"smpte2084":"arib-std-b67";
+        var info=new ProcessStartInfo
+        {
+            FileName=FfmpegMediaService.FindTool("ffmpeg"),UseShellExecute=false,CreateNoWindow=true,
+            RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true
+        };
+        string N(long n)=>n.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        foreach(var arg in new[]{"-hide_banner","-loglevel","error","-nostdin","-f","rawvideo",
+            "-pixel_format","rgba64le","-video_size",$"{width}x{height}","-framerate",
+            new Models.SequenceFrameRate(numerator,denominator).Ffmpeg,"-i","pipe:0","-an",
+            "-vf","scale=in_range=pc:out_range=tv:out_color_matrix=bt2020,format=yuva444p10le",
+            "-c:v","ffv1","-level","3","-pix_fmt","yuva444p10le","-threads","2",
+            "-color_range","tv","-colorspace","bt2020nc","-color_primaries","bt2020","-color_trc",transfer,
+            "-frames:v",N(count),"-fs",N(maximum),"-progress","pipe:1","-nostats","-f","matroska","-y",destination})
+            info.ArgumentList.Add(arg);
+        using var encoder=Process.Start(info) ?? throw new InvalidOperationException("Cannot start HDR alpha encoder.");
+        var errors=ChildProcess.ReadTailAsync(encoder.StandardError,8192);
+        var progress=ChildProcess.ReadTailAsync(encoder.StandardOutput,8192);
+        try
+        {
+            using var renderer=NativeGpuCompositor.OpenPaths(paths,width,height,hdrProfile,transparent:true,
+                deliveryRasters:rasters,hdrSourceProfiles:profiles,hdrPeakNits:peak,sdrWhiteNits:white);
+            var rgba=new byte[checked(width*height*8)];
+            var times=new double[paths.Length];
+            var layers=new GpuLayerConstants[paths.Length];
+            void Ready(){output.WriteByte(Ack);output.Flush();}
+            Ready();
+            for(long frame=0;frame<count;frame++)
+            {
+                input.ReadExactly(MemoryMarshal.AsBytes(times.AsSpan()));
+                input.ReadExactly(MemoryMarshal.AsBytes(layers.AsSpan()));
+                var wait=Stopwatch.StartNew();
+                while(renderer.Render(times,layers,0,out _)==NativeGpuCompositor.FrameStatus.Busy)
+                {
+                    if(wait.Elapsed>TimeSpan.FromSeconds(5))throw new TimeoutException("HDR alpha frame did not become ready.");
+                    Thread.Sleep(10);
+                }
+                renderer.CaptureHdrAlphaFrame(0,rgba);
+                encoder.StandardInput.BaseStream.Write(rgba);
+                if(File.Exists(destination) && new FileInfo(destination).Length>maximum)
+                    throw new IOException("HDR alpha intermediate exceeded disk allowance.");
+                Ready();
+            }
+            if(input.ReadByte()!=-1)throw new InvalidDataException("Unexpected HDR alpha frame data.");
+            encoder.StandardInput.Close();
+            encoder.WaitForExit();
+            var report=progress.GetAwaiter().GetResult();
+            var error=errors.GetAwaiter().GetResult();
+            var last=report.Split('\n').Select(l=>l.Trim()).LastOrDefault(l=>l.StartsWith("frame=",StringComparison.Ordinal));
+            if(encoder.ExitCode!=0 || last is null ||
+                !long.TryParse(last.AsSpan(6),System.Globalization.NumberStyles.Integer,
+                    System.Globalization.CultureInfo.InvariantCulture,out var written) ||
+                written!=count || !report.Contains("progress=end",StringComparison.Ordinal) ||
+                !File.Exists(destination) || new FileInfo(destination).Length<=1024 ||
+                new FileInfo(destination).Length>maximum)
+                throw new IOException("Incomplete HDR alpha intermediate: "+error);
+            Ready();
+        }
+        finally
+        {
+            ChildProcess.Kill(encoder);
+            encoder.WaitForExit();
+        }
+    }
+
     private static void RunPrerender(Stream input, Stream output,
         string[] paths, int width, int height, string destination,
         int numerator, int denominator, long count, long maximum, bool transparent)

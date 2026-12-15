@@ -553,9 +553,9 @@ internal static class TimelineRenderService
         if (transparent && (!includeVideo || includeAudio || cudaCompositing || hardwareVideo ||
             sequence.Clips.Count != 1 || sequence.Clips[0].IsAdjustmentLayer ||
             sequence.Clips[0].NestedSequence is not null || sequence.Clips[0].BlendMode != ClipBlendMode.Normal ||
-            (sequence.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709) != VideoColourSpace.Rec709 ||
-            settings.OutputColour != VideoColourSpace.Rec709))
-            throw new NotSupportedException("Transparent intermediate requires one independent SDR clip.");
+            settings.OutputColour != (sequence.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709) ||
+            (settings.SdrPreview && VideoColourManagement.Hdr(settings.OutputColour))))
+            throw new NotSupportedException("Transparent intermediate requires one independent clip in the original working transfer.");
         if (hardwareVideo && cudaCompositing)
             throw new ArgumentException("D3D11 hardware frames cannot be passed to CUDA compositing.");
         var output = new StringBuilder();
@@ -570,6 +570,9 @@ internal static class TimelineRenderService
             : sequence.DurationSeconds + sequence.VideoPrerollFrames / sequence.FramesPerSecond);
         var colour = sequence.ColourSettings ?? new ColourManagementSettings();
         var working = colour.WorkingSpace;
+        bool hdrAlpha=transparent && VideoColourManagement.Hdr(working);
+        var hdrTags="setparams=range=limited:color_primaries=bt2020:color_trc=" +
+            VideoColourManagement.TransferTag(working)+":colorspace=bt2020nc";
         if (cudaCompositing && VideoColourManagement.Hdr(working))
             throw new InvalidOperationException(
                 "10-bit HDR compositing uses the high precision software pipeline.");
@@ -602,7 +605,15 @@ internal static class TimelineRenderService
         var pixelScale = canvasWidth / (double)positionSpace.Width;
         if (includeVideo)
         {
-        output.Append($"color=c={(transparent ? "black@0" : "black")}:s={canvasWidth}x{canvasHeight}:r={sequence.FrameRate.Ffmpeg}:d={seconds}," +
+        if(hdrAlpha)
+        {
+            // Separate opaque colour and coverage placement avoids the
+            // 10-bit overlay's partially transparent destination arithmetic.
+            var black=$"color=c=black:s={canvasWidth}x{canvasHeight}:r={sequence.FrameRate.Ffmpeg}:d={seconds},format=yuv444p10le,";
+            output.Append(black+hdrTags+"[base0];");
+            output.Append(black+"lutyuv=y=0,setparams=range=limited[alphaBase];");
+        }
+        else output.Append($"color=c={(transparent ? "black@0" : "black")}:s={canvasWidth}x{canvasHeight}:r={sequence.FrameRate.Ffmpeg}:d={seconds}," +
             (cudaCompositing ? "format=yuv420p,hwupload[base0];" :
                 VideoColourManagement.CompositorBase(working)));
 
@@ -751,6 +762,17 @@ internal static class TimelineRenderService
             var motion = ProfessionalTransitionFilterBuilder.MotionOffset(clip);
             var placeX = $"x=(W-w)/2+(({x})*{Number(scale)})+({motion.X}):";
             var placeY = $"y=(H-h)/2+(({y})*{Number(scale)})+({motion.Y}):";
+            if(hdrAlpha)
+            {
+                var place=placeX+placeY+"eval=frame:format=yuv444p10:repeatlast=0:eof_action=pass";
+                output.Append($"[video{layer}]format=yuva444p10le,{hdrTags},split=2[hdrColour][hdrCoverage];");
+                output.Append($"[hdrColour]format=yuv444p10le,{hdrTags}[hdrOpaque];");
+                output.Append("[hdrCoverage]alphaextract,scale=in_range=full:out_range=full,format=yuv444p10le,setparams=range=limited[hdrAlphaPlane];");
+                output.Append($"[base{layer}][hdrOpaque]overlay={place}[hdrPlacedColour];");
+                output.Append($"[alphaBase][hdrAlphaPlane]overlay={place}[hdrPlacedAlpha];");
+                output.Append($"[hdrPlacedColour][hdrPlacedAlpha]mergeplanes=0x00010210:format=yuva444p10le,{hdrTags}[base{layer+1}];");
+                continue;
+            }
             if (BlendFilterBuilder.Applies(clip.BlendMode, working, cudaCompositing))
             {
                 output.Append(BlendFilterBuilder.Composite(clip.BlendMode, layer,
@@ -774,7 +796,8 @@ internal static class TimelineRenderService
             output.Append($"pad={settings.Width}:{settings.Height}:(ow-iw)/2:(oh-ih)/2:color={(transparent ? "black@0" : "black")},");
         if (sequence.VideoPrerollFrames > 0)
             output.Append($"trim=start_frame={sequence.VideoPrerollFrames},setpts=PTS-STARTPTS,");
-        output.Append(transparent ? "format=bgra[vout];" : VideoColourManagement.Final(working, outputProfile, colour));
+        output.Append(hdrAlpha ? $"format=yuva444p10le,{hdrTags}[vout];" :
+            transparent ? "format=bgra[vout];" : VideoColourManagement.Final(working, outputProfile, colour));
         }
 
         if (includeAudio)

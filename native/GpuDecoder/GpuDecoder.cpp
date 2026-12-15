@@ -240,6 +240,7 @@ struct Decoder {
     int hdrProfile{}; // 0=SDR, 1=PQ, 2=HLG; HDR outputs full-range Rec.2020 PQ RGB10
     int sourceWidth{}, sourceHeight{};
     bool deliveryRaster{};
+    bool strictRec709{};
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<ID3D11VideoDevice> videoDevice;
@@ -293,9 +294,10 @@ struct Decoder {
     }
 
     void Open(const std::wstring& path, int targetWidth, int targetHeight,
-        unsigned int slots=kOutputs, int profile=0, bool exportRaster=false) {
+        unsigned int slots=kOutputs, int profile=0, bool exportRaster=false, bool taggedSdr=false) {
         hdrProfile=profile;
         deliveryRaster=exportRaster;
+        strictRec709=taggedSdr;
         if(profile<0 || profile>2 || (profile && slots!=1)) Fail("Invalid HDR decoder mode.");
         if(slots!=1 && slots!=kOutputs) Fail("Invalid decoder output count.");
         outputCount=slots;
@@ -501,6 +503,10 @@ struct Decoder {
                frame->chroma_location!=(hdrProfile==1?AVCHROMA_LOC_LEFT:AVCHROMA_LOC_TOPLEFT))
                 Fail("HDR source must carry matching explicit transfer, Rec.2020, limited range and chroma siting.");
         } else {
+        if(strictRec709 && (frame->color_trc!=AVCOL_TRC_BT709 ||
+            frame->color_primaries!=AVCOL_PRI_BT709 || frame->colorspace!=AVCOL_SPC_BT709 ||
+            frame->color_range!=AVCOL_RANGE_MPEG))
+            Fail("Mixed HDR composition requires explicitly tagged limited Rec.709 video.");
         if (frame->color_trc == AVCOL_TRC_SMPTE2084 ||
             frame->color_trc == AVCOL_TRC_ARIB_STD_B67 ||
             frame->color_primaries == AVCOL_PRI_BT2020 ||
@@ -859,13 +865,13 @@ extern "C" {
 __declspec(dllexport) unsigned int __cdecl cv_gpu_abi() noexcept { return 3; }
 static int OpenDecoderWithSlots(
     const wchar_t* path, int width, int height, void** result,
-    unsigned int slots,int profile=0,bool exportRaster=false) noexcept {
+    unsigned int slots,int profile=0,bool exportRaster=false,bool taggedSdr=false) noexcept {
     if (!result) return -1;
     *result = nullptr;
     try {
         if (!path) Error("No video source path provided.");
         auto instance = std::make_unique<Decoder>();
-        instance->Open(path, width, height, slots,profile,exportRaster);
+        instance->Open(path, width, height, slots,profile,exportRaster,taggedSdr);
         *result = instance.release();
         lastError.clear();
         return 0;
@@ -890,6 +896,9 @@ int __cdecl cv_gpu_open_hdr_compositor(const wchar_t* path,int width,int height,
 }
 int __cdecl cv_gpu_open_export_compositor(const wchar_t* path,int width,int height,int profile,void** result) noexcept {
     return OpenDecoderWithSlots(path,width,height,result,1,profile,true);
+}
+int __cdecl cv_gpu_open_mixed_hdr_source(const wchar_t* path,int width,int height,int profile,void** result) noexcept {
+    return OpenDecoderWithSlots(path,width,height,result,1,profile,true,profile==0);
 }
 __declspec(dllexport) int __cdecl cv_gpu_decode(
     void* handle, double seconds, int slot, double* pts, int* depth) noexcept {

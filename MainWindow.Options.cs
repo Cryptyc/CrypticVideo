@@ -39,7 +39,7 @@ public partial class MainWindow
         if (cacheModeChanged && _playingRequested)
         {
             _activePlaybackGeneration = -1;
-            _compositePlayer.Stop();
+            StopCompositeTransport();
             PlayCurrentSegment();
         }
         else if (cacheModeChanged) QueueStillPreview();

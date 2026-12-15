@@ -376,7 +376,7 @@ public partial class MainWindow
                     if (!TryReplacePlaybackVideo())
                     {
                         _activePlaybackGeneration = -1;
-                        _compositePlayer.Stop();
+                        StopCompositeTransport();
                         PlayCurrentSegment();
                     }
                 }
@@ -384,7 +384,7 @@ public partial class MainWindow
                 {
                     SetStatus("Multicam preview update failed: " + ex.Message);
                     _activePlaybackGeneration = -1;
-                    _compositePlayer.Stop();
+                    StopCompositeTransport();
                     PlayCurrentSegment();
                 }
             }

@@ -15,6 +15,7 @@ internal static class NativeGpuExportService
 {
     internal const string OptInVariable = "CRYPTICVIDEO_EXPERIMENTAL_NATIVE_GPU_EXPORT";
     internal const int MaximumParitySamples = 32;
+    private const long InMemoryParityLimit=64L*1024*1024;
     internal const string HdrOptInVariable = "CRYPTICVIDEO_EXPERIMENTAL_NATIVE_HDR_EXPORT";
     private static readonly SemaphoreSlim NativeSession = new(1, 1);
 
@@ -31,6 +32,11 @@ internal static class NativeGpuExportService
         var hdr = VideoColourManagement.Hdr(working);
         if (hdr && (!string.Equals(Environment.GetEnvironmentVariable(HdrOptInVariable), "1", StringComparison.Ordinal) ||
             settings.Codec != ExportVideoCodec.Hevc || settings.OutputColour != working)) return false;
+        if(hdr)
+        {
+            try { sequence=NativeHdrNestedPlan.Flatten(sequence); }
+            catch(NotSupportedException) { return false; }
+        }
         if (background || !Enum.IsDefined(settings.AudioLayout) || settings.Format != ProfessionalExportFormat.Mp4 ||
             settings.Mode is not (ExportEncoderMode.Automatic or ExportEncoderMode.HardwareOnly) ||
             settings.Codec is not (ExportVideoCodec.H264 or ExportVideoCodec.Hevc or ExportVideoCodec.Av1) ||
@@ -43,22 +49,14 @@ internal static class NativeGpuExportService
             !sequence.FrameRate.IsValid ||
             sequence.Clips.Any(c => c.NestedSequence is not null || c.PreviewVideoPath is not null ||
                 (!c.IsAudio && !c.IsAdjustmentLayer &&
-                    ((hdr && (c.IsStillImage || c.ColourInfo is not { BitDepth: 10, Override: SourceColourOverride.Auto })) ||
-                    c.ColourInfo is { } colour && (colour.BitDepth != (hdr ? 10 : 8) ||
+                    (hdr ? (c.IsStillImage ? !GpuCompositePlan.SupportsHdrStill(c) : !GpuCompositePlan.SupportsHdrSource(c.ColourInfo)) :
+                    c.ColourInfo is { } colour && (colour.BitDepth != 8 ||
                         colour.Profile != working ||
                         (!c.IsStillImage && (colour.FullRange || colour.Rgb)))))))
             return false;
 
-        var frames = sequence.DurationSeconds * sequence.FramesPerSecond;
-        // Match the normal export's duration exactly. Partial final frames
-        // are left to FFmpeg until the two backends' rounding is certified.
-        return double.IsFinite(frames) && frames >= 1 && frames <= int.MaxValue &&
-            Math.Abs(frames - Math.Round(frames)) <= 1e-5 &&
+        return HasExactVideoEdits(sequence) &&
             sequence.Clips.Where(c => !c.IsAudio).All(c =>
-                IsFrameAligned(c.Start, sequence.FrameRate) &&
-                IsFrameAligned(c.Duration, sequence.FrameRate) &&
-                (c.IsStillImage || c.IsAdjustmentLayer ||
-                    IsFrameAligned(c.SourceIn, sequence.FrameRate)) &&
                 c.SoftwareEffectStack is null &&
                 Math.Abs(c.SoftwareEffectTimeOffset) <= 1e-8 &&
                 // The HLSL evaluator applies fade constants even for
@@ -66,6 +64,20 @@ internal static class NativeGpuExportService
                 (c.VideoTransition != VideoTransitionKind.None ||
                     (c.VideoFadeIn == 0 && c.VideoFadeOut == 0)));
     }
+
+    internal static bool HasExactVideoEdits(RenderSequence sequence) =>
+        sequence.FrameRate.IsValid && sequence.DurationSeconds>0 &&
+        IsFrameAligned(sequence.DurationSeconds,sequence.FrameRate) &&
+        sequence.Clips.Where(c=>!c.IsAudio).All(c=>
+            IsFrameAligned(c.Start,sequence.FrameRate) && c.Duration>0 &&
+            IsFrameAligned(c.Duration,sequence.FrameRate) &&
+            (c.IsStillImage || c.IsAdjustmentLayer || IsFrameAligned(c.SourceIn,sequence.FrameRate)));
+
+    internal static bool HasExactVideoCadence(MediaAsset asset, SequenceFrameRate rate) =>
+        asset.HasVideo && asset.RotationDegrees==0 && asset.VariableFrameCadence==false &&
+        double.IsFinite(asset.FramesPerSecond) && double.IsFinite(asset.NominalFramesPerSecond) &&
+        Math.Abs(asset.FramesPerSecond-rate.Value)<=.001 &&
+        Math.Abs(asset.NominalFramesPerSecond-rate.Value)<=.001;
 
     internal static bool IsFrameAligned(double seconds, SequenceFrameRate rate)
     {
@@ -327,7 +339,8 @@ internal static class NativeGpuExportService
     }
 
     internal static async Task<ExportResult> RenderAsync(RenderSequence sequence,
-        ExportSettings settings, IProgress<RenderProgress>? progress, CancellationToken token)
+        ExportSettings settings, IProgress<RenderProgress>? progress, CancellationToken token,
+        long? maximumVideoBytes = null,long? maximumParityScratchBytes=null)
     {
         if (!ShouldTry(sequence, settings, background: false))
             throw new NotSupportedException("Native GPU export is not eligible.");
@@ -335,33 +348,35 @@ internal static class NativeGpuExportService
         try
         {
             progress?.Report(new RenderProgress(0, "Checking native GPU export sources…"));
-            var samples = ParityFrames(sequence, settings.Width, settings.Height);
             var hdr = VideoColourManagement.Hdr(settings.OutputColour);
+            var videoSequence=hdr?NativeHdrNestedPlan.Flatten(sequence):sequence;
+            var samples = ParityFrames(videoSequence, settings.Width, settings.Height);
+            var scratch=ParityScratchBytes(settings.Width,settings.Height,samples.Length,hdr);
+            if(maximumParityScratchBytes is {} reserved && scratch>reserved)
+                throw new IOException("Native delivery exceeds the reserved parity scratch budget.");
             using var sourceLease = new SourceReadLease(sequence, token);
             // Probe originals rather than using UI media/proxy metadata or
             // inventing dimensions from the sequence canvas.
             var media = new List<MediaAsset>();
-            foreach (var source in sequence.Clips.Where(c => !c.IsAudio &&
+            foreach (var source in videoSequence.Clips.Where(c => !c.IsAudio &&
                          !c.IsStillImage && !c.IsAdjustmentLayer)
                      .Select(c => c.SourcePath).Distinct(StringComparer.OrdinalIgnoreCase))
             {
                 token.ThrowIfCancellationRequested();
                 var asset = await FfmpegMediaService.ProbeAsync(source, token).ConfigureAwait(false);
                 if (!asset.HasVideo || asset.ColourInfo is not { FullRange: false, Rgb: false } info ||
-                    info.BitDepth != (hdr ? 10 : 8) || info.Profile != settings.OutputColour ||
-                    (hdr ? asset.PixelFormat is not ("yuv420p10le" or "p010le") : asset.PixelFormat is not ("yuv420p" or "nv12")) ||
-                    asset.RotationDegrees != 0 || asset.VariableFrameCadence == true ||
-                    !double.IsFinite(asset.FramesPerSecond) ||
-                    !double.IsFinite(asset.NominalFramesPerSecond) ||
-                    Math.Abs(asset.FramesPerSecond - sequence.FramesPerSecond) > .001 ||
-                    Math.Abs(asset.NominalFramesPerSecond - sequence.FramesPerSecond) > .001)
+                    (hdr ? !GpuCompositePlan.SupportsHdrSource(info) :
+                        info.BitDepth != 8 || info.Profile != settings.OutputColour) ||
+                    (info.BitDepth==10 ? asset.PixelFormat is not ("yuv420p10le" or "p010le") :
+                        asset.PixelFormat is not ("yuv420p" or "nv12")) ||
+                    !HasExactVideoCadence(asset,sequence.FrameRate))
                     throw new NotSupportedException("Native export requires matching colour profile, bit depth, " +
                         "unrotated original video and sequence cadence. Other sources use FFmpeg.");
                 media.Add(asset);
             }
             // WIC converts PNGs to BGRA8. Reject high-precision originals
             // even when a still's captured colour metadata was absent.
-            foreach (var still in sequence.Clips.Where(c => !c.IsAudio &&
+            foreach (var still in videoSequence.Clips.Where(c => !c.IsAudio &&
                          c.IsStillImage && !c.IsAdjustmentLayer)
                      .Select(c => c.SourcePath).Distinct(StringComparer.OrdinalIgnoreCase))
             {
@@ -379,9 +394,9 @@ internal static class NativeGpuExportService
                     throw new NotSupportedException("Native delivery requires original PNG dimensions.");
                 media.Add(asset);
             }
-            if (!sequence.Clips.Any(c => !c.IsAudio && !c.IsStillImage && !c.IsAdjustmentLayer))
+            if (!videoSequence.Clips.Any(c => !c.IsAudio && !c.IsStillImage && !c.IsAdjustmentLayer))
                 throw new NotSupportedException("Native export requires at least one video source.");
-            var plan = GpuCompositePlan.Build(sequence, media,nativeHdr:hdr, deliveryCanvas: true,
+            var plan = GpuCompositePlan.Build(videoSequence, media,nativeHdr:hdr, deliveryCanvas: true,
                 deliveryWidth: settings.Width, deliveryHeight: settings.Height);
             if (plan.PreparedByFfmpeg ||
                 !plan.Layers.Any(l => !l.IsAdjustment && !l.Clip.IsStillImage &&
@@ -401,12 +416,14 @@ internal static class NativeGpuExportService
                 // never nest a managed resource lease around a child process.
                 string encoderName;
                 using (RendererProfiler.Measure("Native export encode phase"))
-                    encoderName = await NativeExportWorker.EncodeAsync(plan, sequence, settings,
-                        video, count, progress, token).ConfigureAwait(false);
+                    encoderName = await NativeExportWorker.EncodeAsync(plan, videoSequence, settings,
+                        video, count, progress, token, maximumOutputBytes: maximumVideoBytes).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 progress?.Report(new RenderProgress(.88, "Mixing audio and muxing native video…"));
                 using (RendererProfiler.Measure("Native export audio mux phase"))
-                    await MuxAsync(sequence, settings, video, output, script, token).ConfigureAwait(false);
+                    await MuxAsync(sequence, settings, video, output, script, token,maximumVideoBytes).ConfigureAwait(false);
+                if (maximumVideoBytes is { } maximum && new FileInfo(output).Length > maximum)
+                    throw new IOException("Native mux exceeded its output allowance.");
                 progress?.Report(new RenderProgress(.94, "Checking native export frame count and colour…"));
                 var expectedAudioSamples = await ExpectedAudioSamplesAsync(sequence, settings, script, token).ConfigureAwait(false);
                 await ValidateContainerAsync(sequence, settings, output, count, expectedAudioSamples, token).ConfigureAwait(false);
@@ -415,7 +432,7 @@ internal static class NativeGpuExportService
                 progress?.Report(new RenderProgress(.97, "Comparing decoded delivery against FFmpeg reference…"));
                 using (RendererProfiler.Measure("Native export parity phase"))
                     await ValidateParityAsync(sequence, settings, output, script,
-                        samples, token).ConfigureAwait(false);
+                        samples, token,maximumParityScratchBytes).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 if (new FileInfo(output).Length <= 0)
                     throw new InvalidOperationException("Native GPU export produced an empty file.");
@@ -452,7 +469,7 @@ internal static class NativeGpuExportService
     }
 
     private static async Task MuxAsync(RenderSequence sequence, ExportSettings settings,
-        string video, string output, string script, CancellationToken token)
+        string video, string output, string script, CancellationToken token,long? maximumBytes=null)
     {
         var info = Tool("ffmpeg");
         Add(info, "-hide_banner", "-loglevel", "error", "-nostdin");
@@ -476,6 +493,7 @@ internal static class NativeGpuExportService
         Add(info, "-c:v", "copy");
         if (settings.Codec == ExportVideoCodec.Hevc) Add(info, "-tag:v", "hvc1");
         if (settings.Codec == ExportVideoCodec.Av1) Add(info, "-tag:v", "av01");
+        if(maximumBytes is {} limit)Add(info,"-fs",limit.ToString(CultureInfo.InvariantCulture));
         Add(info, "-t", sequence.DurationSeconds.ToString("0.######", CultureInfo.InvariantCulture),
             "-movflags", "+faststart", "-y", output);
         await RunTextAsync(info, "Native export audio mux", token, executionLimit: null)
@@ -561,7 +579,7 @@ internal static class NativeGpuExportService
         }
     }
 
-    private static async Task ValidateContainerAsync(RenderSequence sequence, ExportSettings settings,
+    internal static async Task ValidateContainerAsync(RenderSequence sequence, ExportSettings settings,
         string output, long count, long? expectedAudioSamples, CancellationToken token)
     {
         var info = Tool("ffprobe");
@@ -650,8 +668,16 @@ internal static class NativeGpuExportService
             n.ToString(CultureInfo.InvariantCulture) + ")")) +
         "',setpts=N/(" + rate.Ffmpeg + "*TB),format=" + format;
 
-    private static async Task ValidateParityAsync(RenderSequence sequence, ExportSettings settings,
-        string output, string script, IReadOnlyList<long> frames, CancellationToken token)
+    internal static long ParityScratchBytes(int width,int height,int samples,bool hdr)
+    {
+        if(width<=0 || height<=0 || samples<=0 || samples>MaximumParitySamples)
+            throw new ArgumentOutOfRangeException(nameof(samples));
+        long bytes=checked((long)width*height*(hdr?3:4)*samples);
+        return bytes>InMemoryParityLimit?bytes:0;
+    }
+
+    internal static async Task ValidateParityAsync(RenderSequence sequence, ExportSettings settings,
+        string output, string script, IReadOnlyList<long> frames, CancellationToken token,long? maximumScratchBytes=null)
     {
         var hdr=VideoColourManagement.Hdr(settings.OutputColour);
         var format=hdr?"yuv420p10le":"bgra";
@@ -678,7 +704,12 @@ internal static class NativeGpuExportService
         // Large deliveries retain the original bounded-memory scratch path;
         // the full reference graph and sample coverage remain unchanged.
         var sampleBytes = checked((long)bytes * frames.Count);
-        using Stream expected = sampleBytes <= 64L * 1024 * 1024
+        var scratch=ParityScratchBytes(settings.Width,settings.Height,frames.Count,hdr);
+        if(maximumScratchBytes is {} limit && scratch>limit)
+            throw new IOException("Parity comparison exceeds reserved scratch storage.");
+        if(scratch>0 && new DriveInfo(Path.GetPathRoot(Path.GetFullPath(output))!).AvailableFreeSpace<scratch+128L*1024*1024)
+            throw new IOException("Insufficient free disk space for full-resolution parity comparison.");
+        using Stream expected = sampleBytes <= InMemoryParityLimit
             ? new MemoryStream((int)sampleBytes)
             : new FileStream(output + ".samples", FileMode.CreateNew,
                 FileAccess.ReadWrite, FileShare.None, 1024 * 1024,
@@ -706,7 +737,7 @@ internal static class NativeGpuExportService
         }, token).ConfigureAwait(false);
     }
 
-    private static async Task ReadSamplesAsync(ProcessStartInfo info, string name, int count,
+    internal static async Task ReadSamplesAsync(ProcessStartInfo info, string name, int count,
         int frameBytes, Action<int, byte[]> consume, CancellationToken token)
     {
         await using var child = await ChildProcess.StartScheduledAsync(info, name, token,

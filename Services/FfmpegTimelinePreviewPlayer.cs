@@ -61,6 +61,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     /// same audio-master presentation clock without allocating BGRA frames
     /// or launching a second FFmpeg video compositor.</summary>
     public event Func<int, double, Task<bool>>? GpuFrameDue;
+    internal event Func<int,double,long,Task<bool>>? GpuFrameDeadlineDue;
+    internal event Func<int,double,Task>? RollingSoftwareFrameSkipped;
     public event Action<int, double>? SegmentFinished;
     public event Action<int, string>? PlaybackFailed;
     // Peak readings are taken from the actual post-master, post-limiter PCM
@@ -110,7 +112,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
 
     public int Play(RenderSequence sequence, double start,
         PreviewDecodeMode mode, bool gpuFirst = false, double? endAt = null,
-        bool streamVst3 = false, bool loop = false, NativeCachePlayback? rolling = null)
+        bool streamVst3 = false, bool loop = false, INativePreviewSchedule? rolling = null)
     {
         Stop();
         // Keep all original clip geometry for source mapping, transitions

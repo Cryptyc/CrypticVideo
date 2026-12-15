@@ -31,7 +31,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
     private async Task PlayContinuouslyAsync(RenderSequence sequence, double start,
         PreviewDecodeMode mode, int generation, bool gpuFirst, CancellationToken token,
         double? endAt, RealtimeAudioMix? realtimeMix, bool streamVst3, bool loop, Vst3LiveControls? vstControls,
-        AudioGraphAdmission.Lease admission, NativeCachePlayback? rolling)
+        AudioGraphAdmission.Lease admission, INativePreviewSchedule? rolling)
     {
         var playbackEnd = endAt ?? sequence.DurationSeconds;
         var strictAudio = endAt.HasValue;
@@ -294,7 +294,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                     // When the video decoder stalls, drop stale frames and
                     // catch up to the audible clock instead of letting the
                     // audio run increasingly ahead of the image.
-                    if (shownFrames == 0 || late < .095)
+                    if (shownFrames == 0 || late < .095 ||
+                        (frame.Pixels.Length==0 && GpuFrameDeadlineDue is not null))
                     {
                         using var present = RendererProfiler.Measure("Frame delivery to UI");
                         if (frame.Pixels.Length == 0)
@@ -302,11 +303,20 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                             // The native compositor owns all GPU surfaces. A
                             // false result means the bounded GPU pool was busy;
                             // count this as a drop without delaying audio.
-                            var native = GpuFrameDue;
-                            if (native is not null &&
-                                await native(generation, frame.TimelineTime))
-                                shownFrames++;
+                            var timed=GpuFrameDeadlineDue;
+                            var native=GpuFrameDue;
+                            // Convert the remaining audio-clock allowance to
+                            // a monotonic deadline before dispatching to UI.
+                            var remaining=due+Math.Min(.095,2/sequence.FramesPerSecond)-Elapsed();
+                            var deadline=Stopwatch.GetTimestamp()+
+                                (long)(Math.Max(0,remaining)*Stopwatch.Frequency);
+                            bool presented=timed is not null
+                                ? await timed(generation,frame.TimelineTime,deadline)
+                                : native is not null && await native(generation,frame.TimelineTime);
+                            if(generation!=Generation)return;
+                            if(presented)shownFrames++;
                             else droppedFrames++;
+                            late=Math.Max(late,Elapsed()-due);
                         }
                         else
                         {
@@ -317,7 +327,17 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                             shownFrames++;
                         }
                     }
-                    else droppedFrames++;
+                    else
+                    {
+                        droppedFrames++;
+                        // Even a dropped software frame owns its interval.
+                        // Do not leave an old HDR surface or scopes visible
+                        // through a late/short software fallback region.
+                        if(rolling is not null && frame.Pixels.Length!=0 &&
+                            RollingSoftwareFrameSkipped is {} skipped)
+                            await skipped(generation,frame.TimelineTime);
+                        if(generation!=Generation)return;
+                    }
                     if (RendererProfiler.Enabled)
                         RendererProfiler.Observe("Playback lateness (ms)",
                             Math.Max(0, late * 1000));
@@ -507,7 +527,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
     private async Task ProduceLoopVideoAsync(RenderSequence sequence, double origin,
         PreviewDecodeMode mode, int generation, bool gpuFirst,
         ChannelWriter<PreviewFrame> writer, CancellationToken token, double playbackEnd,
-        NativeCachePlayback? rolling)
+        INativePreviewSchedule? rolling)
     {
         try
         {
@@ -585,7 +605,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
     private async Task ProduceVideoAsync(RenderSequence sequence, double start,
         PreviewDecodeMode mode, int generation,
         ChannelWriter<PreviewFrame> writer, CancellationToken token, double playbackEnd,
-        NativeCachePlayback? rolling = null)
+        INativePreviewSchedule? rolling = null)
     {
         try
         {

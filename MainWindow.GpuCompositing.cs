@@ -424,7 +424,7 @@ public partial class MainWindow
         _activePlaybackGeneration = -1;
         _activePlaybackRevision = -1;
         _activeGpuFirstPlayback = false;
-        _compositePlayer.Stop();
+        StopCompositeTransport();
         ClearHighFidelityStill(releaseMemory: true);
     }
 
@@ -499,14 +499,16 @@ public partial class MainWindow
 
     /// <summary>Called once per audio-master frame deadline by the shared
     /// playback scheduler. No CPU BGRA frame is decoded or copied.</summary>
-    private bool PresentGpuFirstFrame(int generation, double timelineTime)
+    private async Task<bool> PresentGpuFirstFrameAsync(int generation, double timelineTime,long deadline)
     {
         if (_closing || !_playingRequested || !_activeGpuFirstPlayback ||
             generation != _activePlaybackGeneration ||
             _activePlaybackRevision != _revision)
             return false;
-        if (!HasEligibleGpuFirstPlan())
+        var hdr=HasEligibleHdrFirstPlan();
+        if (!hdr && !HasEligibleGpuFirstPlan())
         {
+            if (_embeddedHdr is { } invalid) { invalid.Invalidate(); return false; }
             _activeGpuFirstPlayback = false;
             _ = StopGpuCompositingAsync();
             // The proxy/project/revision can change without a native
@@ -514,7 +516,9 @@ public partial class MainWindow
             PlayCurrentSegment();
             return false;
         }
-        var admitted = _gpuCompositeSurface!.RequestTime(timelineTime);
+        var admission = hdr ? _embeddedHdr!.RequestTimeAsync(timelineTime,generation,deadline,()=>_compositePlayer.Generation==generation) :
+            Task.FromResult(System.Diagnostics.Stopwatch.GetTimestamp()<deadline &&
+                _gpuCompositeSurface!.RequestTime(timelineTime));
         _project.PlayheadSeconds = timelineTime;
         ObserveVoiceoverPlaybackFrame(timelineTime);
         Timeline.ShowPlayhead();
@@ -526,7 +530,7 @@ public partial class MainWindow
             _lastPlaybackUiFrame = frame;
             UpdateTimecode();
         }
-        return admitted;
+        return await admission;
     }
 
     /// <summary>Paused native preview also seeks on GPU without invoking the
@@ -539,6 +543,20 @@ public partial class MainWindow
             return false;
         var time = SequenceTimecode.SnapSeconds(_project.PlayheadSeconds,
             _project.SequenceSettings.FrameRate);
+        // The HDR surface coalesces paused requests from the settled playhead.
+        if (HasEligibleHdrFirstPlan())
+        {
+            if(!_embeddedHdr!.Covers(time))
+            {
+                _embeddedHdr.HideForSoftware(time);
+                return false;
+            }
+            _seekCancellation?.Cancel();
+            _seekBurstActive=false;
+            _viewerDisplayedFrameValid=false;
+            SetViewerPreviewFeedback("Native HDR10 still");
+            return true;
+        }
         // A software still requested during native resize/startup must
         // supersede the previously captured native retry target as well.
         if (_nativeCachePlayback is { } rolling &&

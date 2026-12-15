@@ -89,7 +89,10 @@ public partial class MainWindow
             WindowStartupLocation = WindowStartupLocation.CenterOwner
         };
         var panel = new StackPanel { Margin = new Thickness(16), Spacing = 10 };
-        panel.Children.Add(new TextBlock { Text = "Lossless SDR RGBA / straight alpha (GPU PNG or software FFV1 in MKV). " +
+        var hdr=VideoColourManagement.Hdr(snapshot.ColourSettings?.WorkingSpace ?? CrypticVideo.Models.VideoColourSpace.Rec709);
+        panel.Children.Add(new TextBlock { Text = (hdr ?
+            "Lossless 10-bit HDR YUVA / straight alpha (GPU RGBA16 capture or canonical FFV1 in MKV). " :
+            "Lossless SDR RGBA / straight alpha (GPU PNG or software FFV1 in MKV). ") +
             "Bakes this clip's own effects and geometry, not other tracks, track opacity or audio. " +
             "The original clip and project are unchanged. Source handles are real available media frames. " +
             "Choose a new output file; GPU rendering falls back to software if unsupported.",

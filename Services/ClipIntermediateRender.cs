@@ -49,12 +49,11 @@ internal static class ClipIntermediateRender
         var rate = source.FrameRate;
         if (clip.IsAdjustmentLayer || clip.NestedSequence is not null ||
             clip.CaptionText is not null || clip.BlendMode != ClipBlendMode.Normal ||
-            (source.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709) != VideoColourSpace.Rec709 ||
             Math.Abs(source.Settings.AspectRatio - 16d / 9d) > .001 ||
             handles is < 0 or > 600 || !rate.IsValid ||
             !NativeGpuExportService.IsFrameAligned(clip.Duration, rate) ||
             clip.Duration <= 0 || clip.Duration * rate.Value > NativeExportWorker.MaximumClipFrames)
-            throw new NotSupportedException("Independent alpha rendering requires a frame-aligned SDR media clip on a 16:9 canvas.");
+            throw new NotSupportedException("Independent alpha rendering requires a frame-aligned media clip on a 16:9 canvas.");
         if (source.Tracks is { } tracks && clip.TrackIndex >= 0 &&
             clip.TrackIndex < tracks.Count && !tracks[clip.TrackIndex].Visible)
             throw new NotSupportedException("The selected track is hidden.");
@@ -78,7 +77,7 @@ internal static class ClipIntermediateRender
         {
             Start = 0, Duration = duration,
             SourceIn = clip.IsStillImage ? 0 : Math.Max(0, clip.SourceIn - SequenceTimecode.SecondsAt(leading, rate)),
-            PreviewVideoPath = null, HasAudio = false, LinkGroupId = "",
+            PreviewVideoPath = null, PreviewIntermediate=null, HasAudio = false, LinkGroupId = "",
             // Track opacity is a timeline-level property, not a clip
             // intermediate. The isolated neutral track must not bake it.
             TrackIndex = 0,
@@ -92,8 +91,9 @@ internal static class ClipIntermediateRender
     internal static string Graph(Window window, int width)
     {
         if (width is not (960 or 1920 or 3840)) throw new ArgumentOutOfRangeException(nameof(width));
+        var working=window.Sequence.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709;
         var settings = new ExportSettings("clip.mkv", "ffv1", width, width * 9 / 16, 10000,
-            OutputColour: VideoColourSpace.Rec709, SdrPreview: true);
+            OutputColour: working, SdrPreview: working==VideoColourSpace.Rec709);
         return TimelineRenderService.BuildPlainFilterGraph(window.Sequence, settings,
             includeAudio: false, transparent: true);
     }
@@ -103,6 +103,8 @@ internal static class ClipIntermediateRender
     {
         destination = Path.GetFullPath(destination);
         var clip = window.Sequence.Clips.Single();
+        var working=window.Sequence.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709;
+        var hdr=VideoColourManagement.Hdr(working);
         if (!string.Equals(Path.GetExtension(destination), ".mkv", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(destination, Path.GetFullPath(clip.SourcePath), StringComparison.OrdinalIgnoreCase) ||
             File.Exists(destination))
@@ -137,13 +139,18 @@ internal static class ClipIntermediateRender
                 window.Sequence.FrameRate, "", temp, window.Sequence, graph, true, width, width * 9 / 16);
             // The same GPU worker and software comparison used by manual tiles,
             // but with a transparent canvas and a separate destination.
-            var native = await NativeGpuPrerender.TryRenderAsync(segment, info, script, temp,
-                maximum, token, requireNative, transparent: true).ConfigureAwait(false);
+            var native = hdr ?
+                await NativeGpuPrerender.TryRenderHdrAlphaAsync(segment,info,script,temp,maximum,token,requireNative).ConfigureAwait(false) :
+                await NativeGpuPrerender.TryRenderAsync(segment, info, script, temp,
+                    maximum, token, requireNative, transparent: true).ConfigureAwait(false);
             if (!native)
             {
                 string N(long value) => value.ToString(CultureInfo.InvariantCulture);
+                if(hdr)foreach(var arg in new[]{"-color_range","tv","-colorspace","bt2020nc",
+                    "-color_primaries","bt2020","-color_trc",VideoColourManagement.TransferTag(working)})
+                    info.ArgumentList.Add(arg);
                 foreach (var arg in new[] { "-/filter_complex", script, "-map", "[vout]",
-                    "-an", "-c:v", "ffv1", "-level", "3", "-pix_fmt", "bgra",
+                    "-an", "-c:v", "ffv1", "-level", "3", "-pix_fmt", hdr?"yuva444p10le":"bgra",
                     "-threads", "2", "-frames:v", N(window.TotalFrames),
                     "-fs", N(maximum), "-progress", "pipe:1", "-nostats",
                     "-f", "matroska", "-y", temp }) info.ArgumentList.Add(arg);
@@ -167,6 +174,7 @@ internal static class ClipIntermediateRender
                 !File.Exists(temp) || new FileInfo(temp).Length <= 1024 ||
                 new FileInfo(temp).Length > maximum)
                 throw new IOException("Clip source changed or intermediate is incomplete.");
+            if(hdr)await NativeGpuPrerender.ValidateHdrAlphaFormatAsync(segment,temp,token).ConfigureAwait(false);
             File.Move(temp, destination, overwrite: false);
             return native;
         }
