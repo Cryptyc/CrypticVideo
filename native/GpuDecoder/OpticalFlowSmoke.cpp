@@ -224,6 +224,17 @@ int main(int argc,char** argv) {
         flow.Synthesize(context.Get(),1);flow.AccumulateExposure(context.Get(),flow.Output(),true,false);
         flow.FinishExposure(context.Get());
         Near(Read(device.Get(),context.Get(),flow.Output(),32,24),Pixel{1,1,1,1},.0001f,"exposure resets across cut");
+        // Pending cut must be applied before replacing the pair classifier.
+        flow.BeginExposure(context.Get());
+        flow.Synthesize(context.Get(),0);flow.AccumulateExposure(context.Get(),flow.Output(),false,false);
+        flow.ResetExposureOnCut(context.Get());
+        flow.Estimate(context.Get(),white.Get(),white.Get());
+        flow.Synthesize(context.Get(),1);flow.AccumulateExposure(context.Get(),flow.Output(),false,false);
+        flow.FinishExposure(context.Get());
+        Near(Read(device.Get(),context.Get(),flow.Output(),32,24),Pixel{1,1,1,1},.0001f,"pending cut across pairs");
+        flow.SaveEndpoint(context.Get(),black.Get());
+        flow.MixEndpoints(context.Get(),white.Get(),.25f);
+        Near(Read(device.Get(),context.Get(),flow.Output(),32,24),Pixel{.25f,.25f,.25f,1},.0001f,"animated endpoint blend");
         rejected=false;
         try { flow.Synthesize(context.Get(),-1); } catch(const std::invalid_argument&) { rejected=true; }
         Require(rejected && !flow.Output(),"invalid synthesis published old output");
