@@ -238,6 +238,7 @@ internal static class ExpandedVideoEffectsChecks
             Console.WriteLine("PASS temporal and grain seek parity " + format);
         }
         await OpticalShutterProofAsync(ffmpeg);
+        await OpticalReverseProofAsync(ffmpeg);
         // Production-generated shutter and projective expressions, not
         // handwritten stand-ins. Repeated graphs must produce identical frames.
         var moving=new ClipMask("shutter", Width:.2,Height:.4,Feather:0,
@@ -416,6 +417,44 @@ internal static class ExpandedVideoEffectsChecks
             if(At(animatedFrames,3,width+1,0)!=0 || At(animatedFrames,3,width+1,4)==0)
                 throw new InvalidOperationException("Animated pin failed to reveal newly covered pixels.");
             Console.WriteLine("PASS mask alpha preservation, cached/static and animated raster parity "+depth);
+        }
+    }
+
+    private static async Task OpticalReverseProofAsync(string ffmpeg)
+    {
+        foreach(var rate in new[]{SequenceFrameRate.Fps30,SequenceFrameRate.Fps29_97})
+        foreach(int sourceCount in new[]{1,2,3,20})
+        {
+            int lastIndex=3*((sourceCount-1)/2)+(sourceCount-1)%2;
+            double anchor=SequenceTimecode.SecondsAt(lastIndex,rate);
+            int count=Math.Max(1,Math.Min(15,lastIndex*2+1));
+            var clip=new RenderClip("VFR reverse","unused",0,0,SequenceTimecode.SecondsAt(count,rate),anchor,
+                new ClipEffects(),false,false,"",Array.Empty<ClipKeyframe>(),VideoTransitionKind.None,0,0,
+                AudioTransitionKind.None,0,0,Remap:new ClipTimeRemap(Enabled:true,Reverse:true,
+                    FrameInterpolation:TimeRemapInterpolation.OpticalFlow,Points:new[]{new SpeedRampPoint(0,.5)}));
+            async Task<string[]> Render(RenderClip? request,int expected)
+            {
+                var info=new System.Diagnostics.ProcessStartInfo(ffmpeg)
+                {UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true,CreateNoWindow=true};
+                string graph="[0:v]select=not(eq(mod(n\\,3)\\,2)),trim=end_frame="+sourceCount;
+                if(request is not null)graph+=","+TimeRemapFilterBuilder.Video(request,rate).TrimEnd(',');
+                foreach(var arg in new[]{"-v","error","-nostdin","-filter_complex_threads","1","-f","lavfi","-i",
+                    "testsrc2=s=96x64:r="+rate.Ffmpeg+":d=2","-filter_complex",graph+"[v]","-map","[v]",
+                    "-fps_mode","passthrough","-f","framehash","-"})
+                    info.ArgumentList.Add(arg);
+                return await RunHashProcessAsync(info,expected);
+            }
+            var original=await Render(null,sourceCount);
+            var reversed=await Render(clip,count);
+            if(original[^1]!=reversed[0])
+                throw new InvalidOperationException("Optical reverse lost inclusive source anchor: "+rate.Ffmpeg);
+            if(sourceCount>=20)
+            {
+                await Render(clip with {SourceIn=anchor-.011},count);
+                await Render(clip with {Remap=clip.TimeRemap with
+                    {Points=new[]{new SpeedRampPoint(0,.5),new SpeedRampPoint(1,1)}}},count);
+            }
+            Console.WriteLine("PASS optical reverse VFR count and inclusive anchor "+rate.Ffmpeg+" / "+sourceCount);
         }
     }
 
