@@ -211,8 +211,22 @@ internal static class RenderingFidelityV2
         var hlgProject = Project(fps, VideoColourSpace.Rec2020Hlg, hlg, b);
         Add(hlgProject, hlg, 2, 0, 90);
         Add(hlgProject, b, 1, 30, 30).Opacity = .55;
+        // Real production graph, project round-trip and software delivery
+        // exercise secondaries independently of the small AVExpr fixtures.
+        var qualifier = SecondaryColourSlots.With(new ColorGrade(Secondary:
+            new SecondaryColourCorrection(Hue: 350, HueWidth: 45, HueFeather: 30, HueShift: 30)),
+            1, new SecondaryColourCorrection(Hue: 210, HueWidth: 40, HueFeather: 30, SaturationScale: .65));
+        var secondarySdr = Project(fps, sdr, a);
+        Add(secondarySdr, a, 2, 0, 90).Grade = qualifier;
+        var secondaryPq = Project(SequenceFrameRate.Fps24, VideoColourSpace.Rec2020Pq, pq);
+        Add(secondaryPq, pq, 2, 0, 72).Grade = qualifier;
+        var secondaryHlg = Project(fps, VideoColourSpace.Rec2020Hlg, hlg);
+        Add(secondaryHlg, hlg, 2, 0, 90).Grade = qualifier;
         return new[]
         {
+            new Scene("secondary-sdr", secondarySdr, samples, sdr, true, true),
+            new Scene("secondary-pq", secondaryPq, new long[] { 0, 1, 23, 24, 47, 48, 71 }, VideoColourSpace.Rec2020Pq, false, false),
+            new Scene("secondary-hlg", secondaryHlg, samples, VideoColourSpace.Rec2020Hlg, false, false),
             new Scene("sdr-baseline-av", baseline, samples, sdr, true, true),
             new Scene("temporal-history", temporal, samples, sdr, false, true),
             new Scene("tracked-mask-wipe", mask, new long[] { 14, 15, 16, 22, 29, 60, 74, 75 }, sdr, false, false),

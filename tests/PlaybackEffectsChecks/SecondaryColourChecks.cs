@@ -57,15 +57,15 @@ internal static class SecondaryColourChecks
         // Red, blue, white and green with independent alpha, repeated on four rows.
         byte[] row = [255,0,0,123, 0,0,255,45, 255,255,255,77, 0,255,0,255];
         var input = Enumerable.Range(0, 4).SelectMany(_ => row).ToArray();
-        async Task<byte[]> RenderGrade(ColorGrade grade, byte[] pixels, string format = "rgba", int bitDepth = 8, string prefix = "")
+        async Task<byte[]> RenderGrade(ColorGrade grade, byte[] pixels, string format = "rgba", int bitDepth = 8, string prefix = "", string? workingFormat = null, string? tail = null)
         {
             var start = new ProcessStartInfo(ffmpeg)
             {
                 UseShellExecute = false, RedirectStandardInput = true,
                 RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true
             };
-            var filter = prefix + "format=" + format +
-                ClipEffectFilterBuilder.ColourGrade(grade, bitDepth) + ",format=" + format;
+            var filter = prefix + "format=" + (workingFormat ?? format) +
+                ClipEffectFilterBuilder.ColourGrade(grade, bitDepth) + (tail ?? ",format=" + format);
             foreach (var arg in new[] { "-v", "error", "-filter_threads", "1", "-f", "rawvideo",
                 "-pixel_format", format, "-video_size", "4x4", "-i", "pipe:0",
                 "-vf", filter, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", format, "pipe:1" })
@@ -122,6 +122,12 @@ internal static class SecondaryColourChecks
             values.SelectMany(v => Enumerable.Range(0, 16).SelectMany(i => BitConverter.GetBytes(v[i % v.Length]))).ToArray();
         var hdr = Planes([64,300,500,900], [512], [512], [0,123,777,1023]);
         var hdrGrade = new ColorGrade(Secondary: new(Hue: 300, HueWidth: 10, HueFeather: 0, HueShift: 120));
+        // Non-neutral HDR colour fixture uses encoded RGB values, then the
+        // declared Rec.2020 matrix to author a 10-bit YUV input.
+        var hdrRgb = Planes([4000,45000,35000,5000], [5000,6000,35000,44000],
+            [45000,6000,35000,5000], [0,12300,50000,65535]);
+        // Convert and decode via an independent FFmpeg graph in the same
+        // executable, retaining 16-bit RGB for numeric comparisons.
         foreach (var transfer in new[] { "smpte2084", "arib-std-b67" })
         {
             var prefix = "setparams=range=limited:color_primaries=bt2020:color_trc=" + transfer + ":colorspace=bt2020nc,";
@@ -131,6 +137,23 @@ internal static class SecondaryColourChecks
                 var expected = BitConverter.ToUInt16(hdr, i);
                 var actual = BitConverter.ToUInt16(rendered, i);
                 Expect(Math.Abs(actual - expected) <= (i >= 96 ? 0 : 1), transfer + " precision/alpha regression");
+            }
+            // Test a saturated fixture in working YUV, using explicit
+            // authored RGB -> YUV conversion before the grade.
+            var rgbPrefix = "setparams=range=full:color_primaries=bt2020:color_trc=" + transfer +
+                ":colorspace=gbr,zscale=min=gbr:m=2020_ncl:rin=full:r=limited,";
+            var tail = ",zscale=min=2020_ncl:m=gbr:rin=limited:r=full,format=gbrap16le";
+            var comparison = new ColorGrade(Secondary: new(Hue: 0, HueWidth: 30, HueFeather: 0, HueShift: 120));
+            var baselineRgb = await RenderGrade(new ColorGrade(), hdrRgb, "gbrap16le", 10, rgbPrefix, "yuva444p10le", tail);
+            var changedRgb = await RenderGrade(comparison, hdrRgb, "gbrap16le", 10, rgbPrefix, "yuva444p10le", tail);
+            Expect(BitConverter.ToUInt16(changedRgb, 0) > 40000 &&
+                BitConverter.ToUInt16(changedRgb, 64) < 10000, transfer + " selected red did not become green");
+            for (int i = 0; i < 64; i++)
+            {
+                if (i < 48 && i % 4 == 0) continue;
+                Expect(Math.Abs(BitConverter.ToUInt16(baselineRgb, 2*i) -
+                    BitConverter.ToUInt16(changedRgb, 2*i)) <= (i >= 48 ? 0 : 200),
+                    transfer + " unselected color/alpha drift");
             }
         }
     }

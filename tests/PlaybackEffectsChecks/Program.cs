@@ -5994,6 +5994,14 @@ if (args.Length > 0 && args[0] == "--fidelity-matrix")
             Effects = new ClipEffects(Grade: new ColorGrade(
                 Exposure: .2, Contrast: 1.12, Saturation: .83))
         })),
+        ("hsl-secondary-colour", Sequence(bottom with
+        {
+            Effects = new ClipEffects(Grade: SecondaryColourSlots.With(
+                new ColorGrade(Secondary: new SecondaryColourCorrection(Hue: 350, HueWidth: 45,
+                    HueFeather: 30, HueShift: 30)),
+                1, new SecondaryColourCorrection(Hue: 210, HueWidth: 40, HueFeather: 30,
+                    SaturationScale: .65)))
+        })),
         ("stacked-colour", Sequence(bottom with
         {
             Effects = new ClipEffects(EffectStack: new[]

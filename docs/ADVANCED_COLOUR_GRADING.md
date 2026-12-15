@@ -18,6 +18,6 @@ dotnet run --project tests/PlaybackEffectsChecks
 dotnet build -p:BuildNativeGpuDecoder=true
 ```
 
-Local FFmpeg 7.1.5 equivalent-expression checks passed for hue wrapping, feather, isolation, desaturation (one-code-value conversion tolerance), sequential slots, 16-bit identity, and PQ/HLG neutral 10-bit precision/alpha. Managed tests generate the production expressions; they have not been executed here. Native smoke now includes known-colour ordered qualifier and cache-invalidation checks.
+Local FFmpeg 7.1.5 equivalent-expression checks passed for hue wrapping, feather, isolation, desaturation (one-code-value conversion tolerance), sequential slots, 16-bit identity, and PQ/HLG neutral 10-bit precision/alpha. Managed tests generate the production expressions; they have not been executed here. Native smoke now includes known-colour ordered qualifier and cache-invalidation checks. Local PQ/HLG saturated red-to-green tests also passed with unchanged 10-bit alpha and bounded non-selected colour error. The generated fidelity matrix now includes SDR, PQ and HLG secondary scenes; the separate native matrix includes an ordered HSL scene.
 
 Run Windows shader smoke, actual native SDR pixel parity (including multiple slots, edge selection, alpha, masks, cache edits and export), HDR software PQ/HLG output precision, project save/reopen and real UI interaction, and 1080p/4K throughput before release. No Windows build or device qualification claimed.
