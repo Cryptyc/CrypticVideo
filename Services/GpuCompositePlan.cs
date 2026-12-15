@@ -58,7 +58,7 @@ internal sealed record GpuDeliveryGeometry(Vector4 Canvas, Vector4 Layer, int Ra
 }
 
 /// <summary>
-/// Explicit blittable native ABI: 60736 bytes. The first 22 float4s are the
+/// Explicit blittable native ABI: 65376 bytes. The first 22 float4s are the
 /// shader header, followed by mask geometry and independent ordered effect descriptors.
 /// </summary>
 [System.Runtime.CompilerServices.InlineArray(3640)]
@@ -78,6 +78,13 @@ internal struct GpuOrderedEffects
     private GpuOrderedEffect _element0;
 }
 
+[System.Runtime.CompilerServices.InlineArray(8)]
+internal struct GpuFlowPrefixSlots { private int _element0; }
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+internal struct GpuFlowPrefixValue { public Vector4 Value, Second; }
+[System.Runtime.CompilerServices.InlineArray(144)]
+internal struct GpuFlowPrefixBank { private GpuFlowPrefixValue _element0; }
+
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
 internal struct GpuLayerConstants
 {
@@ -90,7 +97,11 @@ internal struct GpuLayerConstants
     public GpuOrderedEffects OrderedStack;
     // Dedicated source reconstruction parameters, independent of the effect stack.
     public Vector4 FlowTiming, FlowControl, FlowSamples0, FlowSamples1, FlowAltSamples0, FlowAltSamples1;
-    public const int AbiBytes = 60736;
+    // Eight animated upstream descriptors × eighteen endpoint samples. A zero
+    // slot entry denotes no override; otherwise the index is one-based.
+    public GpuFlowPrefixSlots FlowPrefixSlots;
+    public GpuFlowPrefixBank FlowPrefixValues;
+    public const int AbiBytes = 65376;
     public const int MaskVertexBudget = 128;
 }
 
@@ -394,13 +405,12 @@ internal sealed class GpuCompositePlan
                     StackEffectRules.HasParameterKeys(stack[index]))
                     throw new NotSupportedException("Native optical flow supports one bounded shutter stage.");
                 upstreamCount=index;
-                // Static upstream kernels and grade are evaluated for every
-                // reconstructed exposure sample. Animated or alpha-changing
-                // prefixes need a per-sample descriptor program and retain software.
-                if(stack.Take(index).Any(e=>StackEffectRules.HasKeys(e) ||
-                    e.Kind is StackEffectKind.AnimatedFilmGrain or StackEffectKind.DropShadow ||
-                    StackEffectRules.IsTemporal(e.Kind)))
-                    throw new NotSupportedException("Animated, temporal or alpha-changing optical shutter prefixes require software rendering.");
+                // A bounded per-sample bank carries animated upstream values;
+                // the static descriptor topology, LUT identity and endpoint
+                // ranges stay shared across the exposure.
+                if(stack.Take(index).Any(e=>e.Kind==StackEffectKind.DropShadow || StackEffectRules.IsTemporal(e.Kind)) ||
+                    stack.Take(index).Count(e=>StackEffectRules.HasKeys(e) || e.Kind==StackEffectKind.AnimatedFilmGrain)>8)
+                    throw new NotSupportedException("Optical shutter prefix exceeds animated/temporal/alpha support.");
                 stack=stack.Where(e=>e.Kind!=StackEffectKind.OpticalFlowMotionBlur).ToArray();
             }
             if (stack.Length > StackEffectRules.MaxPerClip || stack.Any(e => !NativeEffect(e.Kind)))
@@ -1052,7 +1062,7 @@ internal sealed class GpuCompositePlan
             var upstream=fx.EffectStack?.Where(e=>e.Enabled && e.Kind!=StackEffectKind.OpticalFlowMotionBlur ||
                 GpuOpticalFlowTiming.IsActiveShutter(e)).TakeWhile(e=>!GpuOpticalFlowTiming.IsActiveShutter(e)).Count()??0;
             bool hasPrefix=param.Additional.W==5 && (upstream>0 || !grade.IsNeutral || fx.EffectPreset!=ClipEffectPreset.None);
-            int prefixDescriptors=orderedIndex;
+            int prefixDescriptors=orderedIndex,animatedPrefix=0;
             for (var j = 0; j < enabled.Length; j++)
             {
                 var effect = enabled[j];
@@ -1153,9 +1163,11 @@ internal sealed class GpuCompositePlan
                     descriptor.Second=second;
                 }
                 descriptor.Value=effectValue;
+                int descriptorIndex=orderedIndex;
+                bool group=kind==27 && endpointAnimation && NativeAdvancedGrade.StageCount(effect.Grade!)>0;
                 if(l.OrderedEffects)
                 {
-                    if(kind==27 && endpointAnimation && NativeAdvancedGrade.StageCount(effect.Grade!)>0)
+                    if(group)
                     {
                         double low=descriptor.Flags.Y,high=descriptor.Flags.Z;
                         float fraction=high>low?(float)Math.Clamp((amount-low)/(high-low),0,1):0;
@@ -1181,7 +1193,50 @@ internal sealed class GpuCompositePlan
                                 param.OrderedStack[orderedIndex++] = stage;
                     }
                 }
-                if(hasPrefix && j<upstream)prefixDescriptors=orderedIndex;
+                if(hasPrefix && j<upstream)
+                {
+                    prefixDescriptors=orderedIndex;
+                    if(StackEffectRules.HasKeys(effect) || kind==20)
+                    {
+                        if(animatedPrefix>=8)throw new NotSupportedException("Optical flow animated prefix descriptor budget exceeded.");
+                        param.FlowPrefixSlots[animatedPrefix]=descriptorIndex+1;
+                        for(int sample=0;sample<18;sample++)
+                        {
+                            double strength=sample<9?param.FlowTiming.Z:param.FlowControl.X;
+                            double span=Math.Min(local,2*strength/Graph.Snapshot.FrameRate.Value);
+                            double at=local-span*(8-sample%9)/8;
+                            var item=param.OrderedStack[descriptorIndex];
+                            float sampledAmount=(float)StackEffectAutomation.Evaluate(effect,at);
+                            if(group)
+                            {
+                                double low=descriptor.Flags.Y,high=descriptor.Flags.Z;
+                                item.Value.Y=high>low?(float)Math.Clamp((sampledAmount-low)/(high-low),0,1):0;
+                            }
+                            else
+                            {
+                                item.Value.Y=sampledAmount;
+                                if(endpointAnimation && kind!=27)
+                                {
+                                    if(StackEffectRules.Parameter(effect.Kind,1) is not null)
+                                        item.Value.Z=(float)StackEffectAutomation.Evaluate(effect,at,1);
+                                    if(StackEffectRules.Parameter(effect.Kind,2) is not null)
+                                        item.Value.W=(float)StackEffectAutomation.Evaluate(effect,at,2);
+                                }
+                                if(kind==20)
+                                {
+                                    if(endpointAnimation)
+                                    {
+                                        item.Second.Z=(float)Math.Floor(at*item.Second.X+.00001);
+                                        item.Second.W=(float)Math.Floor(at*item.Second.Y+.00001);
+                                    }
+                                    else item.Value.W=(float)Math.Floor(at*StackEffectRules.ParameterValue(effect,2)+.00001);
+                                }
+                            }
+                            param.FlowPrefixValues[sample*8+animatedPrefix]=new GpuFlowPrefixValue{Value=item.Value,Second=item.Second};
+                        }
+                        animatedPrefix++;
+                    }
+                }
                 switch (j)
                 {
                     case 0: param.Effect0 = effectValue; break;
