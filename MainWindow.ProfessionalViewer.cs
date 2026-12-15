@@ -287,7 +287,7 @@ public partial class MainWindow
             "Requires an eligible 16:9 sequence no longer than five minutes.");
         tools.Children.Add(_professionalHdrButton);
         _embeddedHdrButton = Tool("Native HDR: Off",
-            "Present a native HDR10 swapchain inside the main viewer; uses original media and the audio-master playback scheduler. Editing overlays require SDR fallback.",
+            "Present a native HDR10 swapchain inside the main viewer; uses original media or verified complete HDR intermediates with the audio-master playback scheduler. Editing overlays require SDR fallback.",
             ToggleEmbeddedHdr);
         var nativeHdr = new Button
         {
@@ -412,8 +412,9 @@ public partial class MainWindow
         if (_embeddedHdrButton is not null)
         {
             SetProfessionalButton(_embeddedHdrButton,_embeddedHdr?.IsReady==true ? "Native HDR: On" :
-                _embeddedHdr is not null ? "Native HDR: Opening" : "Native HDR: Off");
-            _embeddedHdrButton.IsEnabled=_embeddedHdr is not null ||
+                _embeddedHdr is not null ? "Native HDR: Opening" :
+                _embeddedHdrPreparation is not null ? "Native HDR: Cancel preparation" : "Native HDR: Off");
+            _embeddedHdrButton.IsEnabled=_embeddedHdr is not null || _embeddedHdrPreparation is not null ||
                 (_embeddedHdrRetirement.IsCompleted && VideoColourManagement.Hdr(_project.ColourSettings.WorkingSpace));
         }
         _gpuCompositeSurface?.ConfigureMonitoring(
@@ -462,7 +463,7 @@ public partial class MainWindow
         {
             _professionalHdrButton.IsEnabled =
                 _gpuAdvancedPreparationCancel is not null ||
-                (!_gpuCompositeChanging &&
+                (!RendererTransitionBusy &&
                     (VideoColourManagement.Hdr(colour.WorkingSpace) || hdrSource));
             SetProfessionalButton(_professionalHdrButton, _gpuAdvancedPreparationCancel is null
                 ? "HDR → GPU SDR" : "Cancel GPU preparation");
