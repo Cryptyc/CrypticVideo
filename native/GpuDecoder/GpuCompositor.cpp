@@ -4725,7 +4725,8 @@ __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
     // ABI 26 adds exact CFR optical flow mode and reserved descriptor flags.
     // ABI 27 adds actual timestamp bracket mode 4 and causal shutter mode 5.
     // ABI 28 gives source reconstruction its own timing, controls and sample offsets.
-    return 28;
+    // ABI 29 requires rendered optical flow condition telemetry.
+    return 29;
 }
 static int OpenComposite(const wchar_t* const* paths,int count,int width,int height,int profile,void** result,bool transparent=false,const int* rasters=nullptr,
     const int* sourceProfiles=nullptr,int nominalPeak=1000,int sdrWhite=203) noexcept {
