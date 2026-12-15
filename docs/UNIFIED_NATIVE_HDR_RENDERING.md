@@ -20,7 +20,7 @@
 1. Rebuild managed application and native Windows GPU DLL. Enable Windows HDR on a compatible monitor.
 2. Choose an HDR PQ or HLG project working space and explicitly tagged original video. Use **Native HDR: Off/On** for the embedded viewer or **Native HDR monitor** for detached confidence monitoring.
 3. Experimental native Main10 delivery: set `CRYPTICVIDEO_EXPERIMENTAL_NATIVE_GPU_EXPORT=1` and `CRYPTICVIDEO_EXPERIMENTAL_NATIVE_HDR_EXPORT=1`.
-4. For HDR pre-render also set `CRYPTICVIDEO_EXPERIMENTAL_GPU_PRERENDER=1` and `CRYPTICVIDEO_EXPERIMENTAL_HDR_PRERENDER=1`. Enable viewer Cache, render an explicit HD/4K range, then enable the native HDR viewer. Partial coverage is supported when the original live HDR graph is eligible. Native failure attempts canonical software Main10 encoding with the same metadata and independent parity gates. A separate software codec manifest identity prevents native attribution. If both fail, no HDR tile is published.
+4. For HDR pre-render also set `CRYPTICVIDEO_EXPERIMENTAL_GPU_PRERENDER=1` and `CRYPTICVIDEO_EXPERIMENTAL_HDR_PRERENDER=1`. Enable viewer Cache, render an explicit HD/4K range, then enable the native HDR viewer. Partial coverage uses one persistent HDR compositor for up to four nearby verified tiles. Uncovered intervals use live HDR if admitted or the ordinary colour-managed SDR decoder under the same audio clock. Native failure attempts canonical software Main10 encoding with the same metadata and independent parity gates. A separate software codec manifest identity prevents native attribution. If both fail, no HDR tile is published.
 
 ## P1 review remediation
 
@@ -37,13 +37,20 @@
 - On explicit application exit, if native shutdown remains unresponsive after 15 seconds, log and terminate the editor process rather than destroy an HWND still in use. Ordinary viewer withdrawal continues to await verified native retirement. This is a last-resort shutdown policy, not successful native cleanup.
 - Canonical software Main10 tile preparation retains sliced automation and nested/temporal graph data; native-ineligible graphs can now use software encoding. Software validation uses edit-aware samples or bounded distributed samples when structural coverage exceeds the native comparison budget.
 
-Follow-up static review still identifies three high-priority gaps: independently viewing partially cached complex regions when live native rendering is unavailable; invalidating every transport replacement path before an old HDR presentation; and accounting for full-resolution parity spools within the tile disk allowance. Keep draft until resolved and qualified.
+## Second follow-up remediation
+
+- Shared immutable native/software span schedule covers exact half-open intervals, including leading/trailing/interior gaps. Up to four nearby verified Main10 tiles are selected. The native HDR compositor stays resident; the existing software producer runs only in uncovered intervals if a live HDR graph is unavailable. Dropped software deadlines also retire prior HDR picture/scope ownership. Original audio remains on the same transport clock.
+- Native visibility must not use Avalonia 11.3.22 HideWithSize during a rolling gap: the pinned Win32 attachment moves its holder offscreen, invalidating DXGI output selection. The holder visibility guard preserves arranged geometry, suppresses layout-driven reveal while software owns the picture and only shows the host after a checked HDR submission. Guard installation failure withdraws mixed HDR instead of throwing during native control creation. This platform integration requires Windows validation.
+- All editor transport stops and replacement starts invalidate HDR epochs; native submission also checks the authoritative player generation. UI completion distinguishes generation validity from an already-met presentation deadline.
+- Tile staging reserves the worst-case full-resolution parity spool in addition to two encoded payloads; native encode/mux and software validation enforce their respective allowances. Free space is rechecked before disk-backed sample storage. Regression contracts cover interval boundaries, live fallback and budget arithmetic.
+
+The three previous P1 findings have code-level remediation. Follow-up review also corrected hidden-HWND geometry and missed-software-frame ownership. Windows managed/native build and HDR device tests are still release gates.
 
 ## Remaining limitations
 
 - UHD selection is session-based, not a continuously adapting frame-by-frame policy. Cached/live stage changes no longer recreate the renderer. Decoder residency is bounded to four sources and memory pressure can still cause decoder reopens; gapless playback and sustained 4K60 have not been demonstrated.
 - Complex grading (LUTs, curves, wheels, temperature/tint and other unsupported controls), unsupported animated/temporal effect stacks, non-neutral nested subgraphs, arbitrary still formats and other unsupported blend/mask/key modes remain on the established colour-managed software path. This is not a scene-linear grading workflow.
-- Main10 disk cache tiles remain bounded, lossy, video-only intermediates. The canonical software preparation path admits complex effects independently of native lowering. Partial coverage of a complex graph with no eligible live HDR plan remains unsupported. Lossless HDR alpha clips are separate FFV1 files; preview decoding of those files remains on the software path. Native rendering of alpha clips involves offline CPU readback, not an all-GPU encode.
+- Main10 disk cache tiles remain bounded, lossy, video-only intermediates. The canonical software preparation path admits complex effects independently of native lowering. Complex partially cached graphs use the existing rolling producer for SDR fallback spans. Additional tiles outside the current bounded stage table remain software/live until a new viewer session is prepared. Lossless HDR alpha clips are separate FFV1 files; preview decoding of those files remains on the software path. Native rendering of alpha clips involves offline CPU readback, not an all-GPU encode.
 - Explicit peak targets and reference PQ are display controls, not measured physical calibration. Cross-vendor parity, performance and long-running stability remain unmeasured.
 
 ## Qualification
