@@ -1378,8 +1378,9 @@ internal sealed class BackgroundPreviewCache : IDisposable
             // The native worker owns a single scheduled lease and exits
             // before software parity validation or fallback starts. Reuse
             // this method's final source checks and atomic publication.
+            string? hdrCodec=null;
             if (segment.HdrNativeInspection)
-                await NativeGpuPrerender.RenderHdrAsync(segment, temp, maximum, token);
+                hdrCodec=await NativeGpuPrerender.RenderHdrAsync(segment, temp, maximum, token);
             var nativeRendered = segment.HdrNativeInspection || segment.PreferNative &&
                 await NativeGpuPrerender.TryRenderAsync(segment, info, script, temp,
                     maximum, token, RequireNativePrerender || segment.NativePlayback,
@@ -1440,7 +1441,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
             }
             if (segment.Manual)
             {
-                var codec = segment.HdrNativeInspection ? "hevc-main10" : segment.NativePlayback ? "h264" : nativeRendered ? "png" : "ffv1";
+                var codec = segment.HdrNativeInspection ? hdrCodec ?? throw new InvalidDataException("Missing HDR cache codec.") : segment.NativePlayback ? "h264" : nativeRendered ? "png" : "ffv1";
                 IntermediateManifest.Create(segment, temp, codec, token).Write(manifestTemp);
             }
             // Serialize publication with disk pruning. Retry a transient
