@@ -515,13 +515,23 @@ internal static class MaskMotionTracker
         var samples=new List<TrackingSample>{new(playhead,1,1,1,TrackingState.Reliable)};
         var reason="Requested pass completed.";
         var index=backwards?frames.Count-1:0;var delta=backwards?-1:1;
+        using var gpu=NativeOpticalFlowTracker.TryOpen();
         while(index+delta>=0&&index+delta<frames.Count)
         {
             token.ThrowIfCancellationRequested();
             var next=index+delta;
-            if(!TryMatch(frames[index],frames[next],x,y,token,out var forward) ||
-                !TryMatch(frames[next],frames[index],forward.X,forward.Y,token,out var reverse) ||
-                Math.Abs(reverse.X-x)>3 || Math.Abs(reverse.Y-y)>3)
+            var seed=gpu?.Seed(frames[index].Levels[2],frames[next].Levels[2],x,y);
+            token.ThrowIfCancellationRequested();
+            bool Match((double X,double Y)? prediction, out (double X,double Y) forward,
+                out (double X,double Y) reverse)
+            {
+                reverse=default;
+                return TryMatch(frames[index],frames[next],x,y,token,out forward,prediction) &&
+                    TryMatch(frames[next],frames[index],forward.X,forward.Y,token,out reverse) &&
+                    Math.Abs(reverse.X-x)<=3 && Math.Abs(reverse.Y-y)<=3;
+            }
+            if(!Match(seed,out var forward,out var reverse) &&
+                (seed is null || !Match(null,out forward,out reverse)))
             {
                 reason="Translation feature lost.";
                 samples.Add(new(window.TimeAt(next),0,1,0,TrackingState.Lost));break;
