@@ -20,7 +20,8 @@ internal static class NativeExportP1Checks
         new("P1 fixture", path, track, 0, duration, 0, new ClipEffects(), false, audio, "",
             Array.Empty<ClipKeyframe>(), VideoTransitionKind.None, 0, 0,
             AudioTransitionKind.None, 0, 0, IsStillImage: still,
-            ColourInfo: still ? null : media.ColourInfo);
+            ColourInfo: still ? null : media.ColourInfo,
+            MaskSourceAspect: media.Width / (double)media.Height);
 
     private static async Task RenderNativeAsync(RenderSequence sequence, ExportSettings job)
     {

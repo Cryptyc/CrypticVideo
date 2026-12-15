@@ -146,20 +146,32 @@ internal static class NativeGpuExportService
                     }
                 }
             }
-            // A projective edit can occur far from ordinary affine keys.
-            // Check each authored correction and representative baked poses.
-            foreach(var pin in clip.Effects.Masks??Array.Empty<ClipMask>())
+            // Visibility, effects and corner pin masks have independent
+            // clocks. Check every authored/tracking key plus representative
+            // generated polygon poses; do not silently miss a short pulse.
+            foreach(var mask in clip.Effects.Masks??Array.Empty<ClipMask>())
             {
-                if(!pin.Enabled || pin.Application!=MaskApplication.CornerPin ||
-                    pin.PolygonKeys is not {Count:>0} keys)continue;
-                var visible=keys.Where(k=>k.Time>=clip.MaskLocalStart &&
+                if(!mask.Enabled)continue;
+                void MaskAround(double time)
+                {
+                    var local = time - clip.MaskLocalStart;
+                    var shutter = mask.HasMotionBlur ? mask.MotionBlurSeconds / 2 : 0;
+                    if(local < -shutter || local > clip.Duration + shutter)return;
+                    Around(clip.Start + Math.Clamp(local,0,clip.Duration));
+                    if(shutter>0)
+                    {
+                        Around(clip.Start + Math.Clamp(local-shutter,0,clip.Duration));
+                        Around(clip.Start + Math.Clamp(local+shutter,0,clip.Duration));
+                    }
+                }
+                foreach(var point in mask.Track??Array.Empty<MaskTrackPoint>()) MaskAround(point.Time);
+                var keys = mask.PolygonKeys??Array.Empty<MaskPolygonKey>();
+                foreach(var key in keys.Where(k=>!k.Generated))MaskAround(key.Time);
+                var baked=keys.Where(k=>k.Generated && k.Time>=clip.MaskLocalStart &&
                     k.Time<=clip.MaskLocalStart+clip.Duration).ToArray();
-                foreach(var key in visible.Where(k=>!k.Generated))
-                    Around(clip.Start+key.Time-clip.MaskLocalStart);
-                var baked=visible.Where(k=>k.Generated).ToArray();
                 if(baked.Length>0)
                     foreach(var index in new[]{0,baked.Length/2,baked.Length-1}.Distinct())
-                        Around(clip.Start+baked[index].Time-clip.MaskLocalStart);
+                        MaskAround(baked[index].Time);
             }
         }
         if (samples.Count > MaximumParitySamples)

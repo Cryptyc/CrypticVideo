@@ -1605,6 +1605,13 @@ Check("native GPU export admission preserves software, HDR, professional and fra
         Effects=clip.Effects with { EffectStack=new[]{pulse} } }} });
     Expect(new long[]{42,43,44,45,46,47}.All(effectSamples.Contains),
         "native delivery proof omitted secondary effect keys");
+    var maskPulse = new ClipMask("pulse", Application: MaskApplication.Effects, Track: new[] {
+        new MaskTrackPoint(SequenceTimecode.SecondsAt(43,rate), .3, .5),
+        new MaskTrackPoint(SequenceTimecode.SecondsAt(46,rate), .7, .5) });
+    var maskSamples = NativeGpuExportService.ParityFrames(sequence with { Clips = new[] { clip with {
+        Effects = new ClipEffects(Masks: new[] { maskPulse }) } } });
+    Expect(new long[]{42,43,44,45,46,47}.All(maskSamples.Contains),
+        "native delivery proof omitted visibility/effects mask tracking keys");
     Expect(NativeGpuExportService.ParityFrames(sequence with {
         DurationSeconds = SequenceTimecode.SecondsAt(1, rate),
         Clips = new[] { clip with { Duration = SequenceTimecode.SecondsAt(1, rate) } }
