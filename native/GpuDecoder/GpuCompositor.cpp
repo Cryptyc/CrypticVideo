@@ -3956,6 +3956,7 @@ public:
         _scopeSnapshotReady=false;
         if(scopeRequested) _scopes.Invalidate();
         _metrics=FrameMetrics{};_flowWitnessFlags=0;
+        const auto flowFrameDeadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(180);
         _inputWaitMs=-1;
         if(!_poolHealthy) throw std::runtime_error("GPU compositor is no longer reusable.");
         SampleMemory();
@@ -4240,6 +4241,8 @@ public:
                                 source.flow->BeginExposure(_context.Get());
                             }
                             for(int sample=0;sample<samples;sample++) {
+                                if(!_exportEncoder && !_pngEncoder && !_transparent && std::chrono::steady_clock::now()>=flowFrameDeadline)
+                                    throw std::runtime_error("Optical flow preview exceeded its frame budget; use software preview.");
                                 const double at=integrate?std::max(0.0,target+offsets[sample]):target;
                                 // A tiny backward request at exact PTS lets the shutter
                                 // classify the preceding cut even at an interval endpoint.
