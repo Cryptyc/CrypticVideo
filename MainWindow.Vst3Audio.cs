@@ -25,7 +25,7 @@ public partial class MainWindow
         // latency changes must stop explicitly rather than loop forever.
         _vstLatencyRecoveryRevision = _revision;
         _activePlaybackGeneration = -1;
-        _compositePlayer.Stop();
+        StopCompositeTransport();
         SetStatus("Audio graph needs re-priming at the current playhead: " + error);
         PlayCurrentSegment();
         return true;
@@ -99,7 +99,7 @@ public partial class MainWindow
         var sequenceId = _project.ActiveSequenceId;
         _vstPreparingKey = key;
         _activePlaybackGeneration = -1;
-        _compositePlayer.Stop();
+        StopCompositeTransport();
         SetStatus("Preparing isolated VST3 audio stems for playback. " +
             "The original project and video frames remain unchanged…");
         _ = PrepareVstAudioPreviewAsync(sequence, key, revision, sequenceId,
