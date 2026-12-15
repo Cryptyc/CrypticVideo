@@ -2,6 +2,7 @@ using Avalonia.Controls;
 using Avalonia.Interactivity;
 using CrypticVideo.Inspector;
 using CrypticVideo.Models;
+using CrypticVideo.Services;
 
 namespace CrypticVideo;
 
@@ -41,8 +42,8 @@ public partial class MainWindow : IClipEditHost
         try
         {
             var clip = SelectedClip();
-            var asset = clip is null ? null :
-                TimelineMediaLookup.For(_project.Media).GetValueOrDefault(clip.MediaId);
+            var asset = clip?.MediaId is { } mediaId ?
+                TimelineMediaLookup.For(_project.Media).GetValueOrDefault(mediaId) : null;
             if (_adjustmentStrengthPanel is not null)
                 _adjustmentStrengthPanel.IsVisible = clip?.IsAdjustmentLayer == true;
             _inspector.ShowSelection(clip, asset);
