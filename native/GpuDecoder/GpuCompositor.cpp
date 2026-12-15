@@ -1429,13 +1429,13 @@ struct Source {
     std::array<ComPtr<ID3D11Texture2D>,2> flowFrames;
     std::array<ComPtr<ID3D11ShaderResourceView>,2> flowViews;
     double flowFirst=-1,flowSecond=-1;
-    bool flowActive=false,flowSingle=false,flowCutKnown=false,flowCut=false,flowBaseActive=false;
+    bool flowActive=false,flowSingle=false,flowCutKnown=false,flowCut=false,flowBaseActive=false,flowBracketCertified=false;
     int flowOutputProfile=0;
     ID3D11ShaderResourceView* FlowView() const noexcept {
         return flowSingle?flowViews[0].Get():flow->Output();
     }
     void DropFlow() noexcept {
-        flowActive=false; flowBaseActive=false; flowCutKnown=false; flowFirst=flowSecond=-1; flow.reset();
+        flowActive=false; flowBaseActive=false; flowCutKnown=false; flowBracketCertified=false; flowFirst=flowSecond=-1; flow.reset();
         for(auto& v:flowViews)v.Reset();
         for(auto& t:flowFrames)t.Reset();
     }
@@ -4199,9 +4199,10 @@ public:
                             source.flow=std::move(engine);
                         }
                         if(bracketMode) {
-                            double cachedFirst=(!_scrubAdmissionDisabled && _identityFresh[i])?source.flowFirst:-1;
+                            double cachedFirst=(!_scrubAdmissionDisabled && _identityFresh[i] && source.flowBracketCertified)?source.flowFirst:-1;
                             double cachedSecond=cachedFirst>=0?source.flowSecond:-1;
                             source.flowFirst=source.flowSecond=-1;
+                            source.flowBracketCertified=false;
                             const double target=times[i];
                             const bool mixedExposure=blurMode && _hdrProfile && source.hdrProfile!=_hdrProfile;
                             bool effectMask=false;
@@ -4395,13 +4396,13 @@ public:
                                 source.flowSingle=false;
                             }
                             if(_identityFresh[i] && cachedSecond>cachedFirst) {
-                                source.flowFirst=cachedFirst;source.flowSecond=cachedSecond;
+                                source.flowFirst=cachedFirst;source.flowSecond=cachedSecond;source.flowBracketCertified=true;
                             }
                             source.flowOutputProfile=mixedExposure?_hdrProfile:source.hdrProfile;
                             source.flowActive=true;source.repeatableFrame=false;
                             source.scrubPts=std::numeric_limits<int64_t>::min();
                             continue;
-                        } else if(_scrubAdmissionDisabled || !_identityFresh[i] || source.flowFirst!=first || source.flowSecond!=second) {
+                        } else if(_scrubAdmissionDisabled || !_identityFresh[i] || source.flowBracketCertified || source.flowFirst!=first || source.flowSecond!=second) {
                             source.flowFirst=source.flowSecond=-1;
                             for(int k=0;k<2;k++) {
                                 const double request=k?second:first;
@@ -4428,6 +4429,7 @@ public:
                         fenceAttempted=true; WaitFence(); fenceComplete=true;
                         submitted=false; fenceAttempted=false; fenceComplete=false;
                         source.flowFirst=_identityFresh[i]?first:-1; source.flowSecond=_identityFresh[i]?second:-1;
+                        source.flowBracketCertified=false;source.flowCutKnown=false;
                         source.flowSingle=false;source.flowActive=true; source.repeatableFrame=false;
                         source.scrubPts=std::numeric_limits<int64_t>::min();
                         continue;
