@@ -29,6 +29,8 @@ public partial class MainWindow
             throw new InvalidOperationException("Open a populated disposable timeline first.");
         var surface = _gpuCompositeSurface;
         var nativeFrame = -1L;
+        var softwareFrame = -1L;
+        string? softwareBackend = null;
         ScrubAcceptanceTrace? activeTrace = null;
         void Submitted(double time, int layers, long frames, bool current)
         {
@@ -37,7 +39,11 @@ public partial class MainWindow
             activeTrace?.Submitted(frame, "Native texture submission", current);
         }
         if (surface is not null) surface.FrameSubmitted += Submitted;
-        _timelineAcceptanceSubmission = (frame, backend, current) => activeTrace?.Submitted(frame, backend, current);
+        _timelineAcceptanceSubmission = (frame, backend, current) =>
+        {
+            if (current) { softwareFrame = frame; softwareBackend = backend; }
+            activeTrace?.Submitted(frame, backend, current);
+        };
         void Check()
         {
             token.ThrowIfCancellationRequested();
@@ -74,8 +80,8 @@ public partial class MainWindow
                     var time = PreviewFrameConsistency.Snap(end * (.05 + .8 * i / 16d),
                         end, project.SequenceSettings.FrameRate);
                     var frame = SequenceTimecode.FrameAt(time, project.SequenceSettings.FrameRate);
-                    _viewerDisplayedFrameValid = false;
-                    nativeFrame = -1;
+                    softwareFrame = nativeFrame = -1;
+                    softwareBackend = null;
                     var stamp = Stopwatch.GetTimestamp();
                     project.PlayheadSeconds = time;
                     OnTimelineSeek();
@@ -83,15 +89,15 @@ public partial class MainWindow
                     while (Stopwatch.GetElapsedTime(stamp).TotalSeconds < 3)
                     {
                         Check();
-                        if ((_viewerDisplayedFrameValid && _viewerDisplayedFrame == frame) || nativeFrame == frame)
+                        if (softwareFrame == frame || nativeFrame == frame)
                             break;
                         await Task.Delay(5, token);
                     }
                     var native = nativeFrame == frame;
-                    var ok = native || (_viewerDisplayedFrameValid && _viewerDisplayedFrame == frame);
+                    var ok = native || softwareFrame == frame;
                     if (ok) completed++;
                     seeks.Add(new { Pass = pass, Frame = frame, Completed = ok,
-                        Backend = native ? "Native texture submission" : ok ? "Software submission" : "Timeout",
+                        Backend = native ? "Native texture submission" : ok ? softwareBackend : "Timeout",
                         ObservedMs = Stopwatch.GetElapsedTime(stamp).TotalMilliseconds });
                 }
                 EndTimelineScrub();
@@ -131,7 +137,7 @@ public partial class MainWindow
                     Timeline.ShowPlayhead();
                     var delay = (i + 1) * cadenceMs - Stopwatch.GetElapsedTime(started).TotalMilliseconds;
                     if (delay > 0) await Task.Delay(TimeSpan.FromMilliseconds(delay), token);
-                    else await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+                    else await Task.Delay(1, token); // Never collapse a missed cadence into a synchronous input storm.
                 }
                 EndTimelineScrub();
                 var settle = Stopwatch.GetTimestamp();
@@ -158,6 +164,11 @@ public partial class MainWindow
             var profiler = RendererProfiler.Capture();
             var laneSamples = profiler.Stages.FirstOrDefault(stage =>
                 stage.Stage == "Timeline lane render recording ms")?.TotalSamples ?? 0;
+            double? P95(string stageName) => profiler.Stages.FirstOrDefault(stage =>
+                stage.Stage == stageName && stage.TotalSamples > 0)?.P95Ms;
+            bool? Meets(double? observed, double target) => observed.HasValue ? observed.Value <= target : null;
+            var cachedP95 = P95("Timeline scrub cached software submission ms");
+            var uncachedP95 = P95("Timeline scrub uncached software submission ms");
             // A report with no lane recordings or missing preview submissions
             // cannot be mistaken for a successful UI acceptance run.
             return JsonSerializer.Serialize(new
@@ -165,7 +176,11 @@ public partial class MainWindow
                 ClipCount = project.Clips.Count, CompletedSeeks = completed, RequestedSeeks = seeks.Count,
                 LaneRecordingSamples = laneSamples,
                 ValidRun = laneSamples > 0 && completed == seeks.Count && bursts.All(b => b.Passed),
-                GPU_MEMORY_PRESSURE_OBSERVED = bursts.Any(b => b.GpuPressureRequests > 0),
+                GpuMemoryPressureObserved = bursts.Any(b => b.GpuPressureRequests > 0),
+                SoftwareCachedP95Ms = cachedP95, SoftwareCachedP95Meets33Ms = Meets(cachedP95, 33),
+                SoftwareUncachedP95Ms = uncachedP95, SoftwareUncachedP95Meets100Ms = Meets(uncachedP95, 100),
+                NativeSubmissionP95Ms = P95("Timeline scrub native texture submission ms"),
+                AcceptanceScope = "ValidRun checks observed submission correctness, not all hardware or FPS thresholds.",
                 ScrollDispatcherMs = scroll, Seeks = seeks, Bursts = bursts, Profiler = profiler,
                 Scope = "Actual UI recording and submission; polling adds latency, not monitor scanout FPS. Run separately with GPU FX enabled/disabled."
             }, new JsonSerializerOptions { WriteIndented = true });

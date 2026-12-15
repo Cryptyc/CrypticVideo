@@ -233,11 +233,15 @@ internal sealed class TimelineMediaCache : IDisposable
         }
 
         foreach (var key in _admitted)
+        {
             if (!selected.Contains(key) && _cache.TryGetValue(key, out var entry) && entry.Finished)
                 Notify(key);
+        }
         foreach (var key in selected)
+        {
             if (!_admitted.Contains(key) && _cache.TryGetValue(key, out var entry) && entry.Finished)
                 Notify(key);
+        }
         _admitted = selected;
         foreach (var pair in _cache.Where(pair => !pair.Value.Finished && !selected.Contains(pair.Key)).ToArray())
         {

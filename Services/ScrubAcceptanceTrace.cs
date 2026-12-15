@@ -22,6 +22,7 @@ internal sealed class ScrubAcceptanceTrace
     private readonly List<Sample> _samples = new();
     private int _stale, _obsolete;
     private long? _lastSubmitted;
+    private bool _lastSubmissionCurrent;
     internal ScrubAcceptanceTrace(string name, int cadence, Func<long>? clock = null)
     {
         _name = name;
@@ -32,7 +33,7 @@ internal sealed class ScrubAcceptanceTrace
 
     private double Now() => Stopwatch.GetElapsedTime(_start, _clock()).TotalMilliseconds;
     internal bool LatestCompleted => _samples.Count > 0 && _samples[^1].FirstSubmissionMs.HasValue &&
-        _lastSubmitted == _samples[^1].Frame;
+        _lastSubmissionCurrent && _lastSubmitted == _samples[^1].Frame;
 
     internal void Request(long frame, bool decoderBusy, int mediaJobs, bool hostPressure, bool gpuPressure)
     {
@@ -43,6 +44,7 @@ internal sealed class ScrubAcceptanceTrace
     {
         if (_samples.Count == 0) return;
         _lastSubmitted = frame;
+        _lastSubmissionCurrent = current;
         if (!current) { _obsolete++; return; }
         var sample = _samples[^1];
         if (sample.Frame != frame) { _stale++; return; }

@@ -257,8 +257,7 @@ public partial class MainWindow
         _timelineMediaCache.Updated += _captionWaveformRefresh;
         _captionMediaConsumersUpdated = consumers =>
         {
-            if (_captionTiming is { } timingView && timingView.IsEffectivelyVisible &&
-                consumers.Contains(timingView)) timingView.InvalidateVisual();
+            if (_captionTiming is { } timingView && consumers.Contains(timingView)) timingView.InvalidateVisual();
         };
         _timelineMediaCache.ConsumersUpdated += _captionMediaConsumersUpdated;
         return tabs;

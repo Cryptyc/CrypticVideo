@@ -2535,7 +2535,7 @@ Check("continuous scrub trace distinguishes supersession and stale final submiss
     Expect(!bad.Passed && !bad.FinalCompleted && bad.StaleSubmissions == 1,
         "late wrong frame not detected");
     trace.Submitted(20, "native", false);
-    Expect(!trace.Snapshot().Passed && trace.Snapshot().ObsoleteRevisionSubmissions == 1,
+    Expect(!trace.Snapshot().Passed && !trace.Snapshot().FinalCompleted && trace.Snapshot().ObsoleteRevisionSubmissions == 1,
         "old revision accepted as valid");
     var timeout = new ScrubAcceptanceTrace("timeout", 16, () => ticks);
     timeout.Request(1, false, 0, false, false);

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Runtime.CompilerServices;
 using CrypticVideo.Models;
 
 namespace CrypticVideo.Services;
@@ -64,8 +65,13 @@ internal static class AdaptivePreviewPolicy
         return memory.MemoryLoadBytes >= memory.HighMemoryLoadThresholdBytes * .85;
     }
 
+    // The immutable snapshot is reused across uncached jumps. Count its
+    // composition layers once, not on every prefetch policy evaluation.
+    private sealed record LayerCount(int Value);
+    private static readonly ConditionalWeakTable<RenderSequence, LayerCount> LayerCounts = new();
     internal static int CompositionLayers(RenderSequence sequence) =>
-        Math.Max(0, sequence.Clips.Count(c => !c.IsAudio));
+        LayerCounts.GetValue(sequence, static snapshot =>
+            new LayerCount(snapshot.Clips.Count(c => !c.IsAudio))).Value;
 
     private static int VideoEffectCost(IEnumerable<StackEffect>? effects) =>
         (effects ?? Array.Empty<StackEffect>()).Where(e => e.Enabled &&

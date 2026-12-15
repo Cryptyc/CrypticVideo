@@ -40,7 +40,9 @@ public partial class TimelineView
     internal void InvalidateMediaConsumers(IReadOnlyCollection<object> consumers)
     {
         foreach (var lane in consumers.OfType<int>())
-            if (lane >= 0 && lane < _trackLayers.Count && _trackLayers[lane].IsEffectivelyVisible)
+            // Retained drawing data must be marked dirty even if an
+            // ancestor is temporarily hidden. Avalonia decides when to record.
+            if (lane >= 0 && lane < _trackLayers.Count)
                 _trackLayers[lane].InvalidateVisual();
     }
 
