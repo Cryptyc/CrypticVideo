@@ -523,7 +523,7 @@ internal static class GpuAdvancedContractTests
                 Require(budgetRefused,"UHD FP16 grade and mask scratch must be preflighted");
                 // FFmpeg 7.1.5 neutral fixture (limited-range Y codes), not
                 // a substitute for Windows shader/device parity.
-                foreach(var patch in new[]{(Signal:.25,Pq:305,Hlg:259),(.5,428,454),(.75,511,618),(1d,573,721)})
+                foreach(var patch in new (double Signal,int Pq,int Hlg)[]{(.25,305,259),(.5,428,454),(.75,511,618),(1d,573,721)})
                 {
                     Require(Math.Abs(64+876*HdrScopeMath.SdrNeutralToHdr(patch.Signal,203,false)-patch.Pq)<=1 &&
                         Math.Abs(64+876*HdrScopeMath.SdrNeutralToHdr(patch.Signal,203,true)-patch.Hlg)<=1,
