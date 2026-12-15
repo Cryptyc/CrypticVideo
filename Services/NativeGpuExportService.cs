@@ -417,8 +417,18 @@ internal static class NativeGpuExportService
 
     internal static async Task<ExportResult> RenderAsync(RenderSequence sequence,
         ExportSettings settings, IProgress<RenderProgress>? progress, CancellationToken token,
-        long? maximumVideoBytes = null,long? maximumParityScratchBytes=null)
+        long? maximumVideoBytes = null,long? maximumParityScratchBytes=null,
+        RenderSequence? outputReference=null,long firstFrame=0)
     {
+        var reference=outputReference??sequence;
+        // A padded native graph is used only for a silent cache tile. Its
+        // independent reference retains the canonical software preroll.
+        if(firstFrame<0 || reference.FrameRate!=sequence.FrameRate ||
+            FrameCount(reference)<=0 || firstFrame>FrameCount(sequence)-FrameCount(reference) ||
+            (outputReference is not null && (TimelineRenderService.HasAudio(reference) ||
+             firstFrame!=reference.VideoPrerollFrames || firstFrame+FrameCount(reference)!=FrameCount(sequence))) ||
+            (outputReference is null && firstFrame!=0))
+            throw new NotSupportedException("Invalid native delivery output window.");
         if (!ShouldTry(sequence, settings, background: false))
             throw new NotSupportedException("Native GPU export is not eligible.");
         await NativeSession.WaitAsync(token).ConfigureAwait(false);
@@ -451,6 +461,10 @@ internal static class NativeGpuExportService
                 media.Add(asset);
             }
             samples=await AddFlowWitnessesAsync(videoSequence,media,samples,token).ConfigureAwait(false);
+            if(outputReference is not null)
+                samples=samples.Where(i=>i>=firstFrame && i<firstFrame+FrameCount(reference))
+                    .Select(i=>i-firstFrame).Concat(new[]{0L,FrameCount(reference)-1}).Distinct().OrderBy(i=>i).ToArray();
+            if(samples.Length>MaximumParitySamples)throw new NotSupportedException("Output window exceeds parity sample budget.");
             var scratch=ParityScratchBytes(settings.Width,settings.Height,samples.Length,hdr);
             if(maximumParityScratchBytes is {} reserved && scratch>reserved)
                 throw new IOException("Native delivery exceeds the reserved parity scratch budget.");
@@ -491,27 +505,27 @@ internal static class NativeGpuExportService
             var script = Path.Combine(Path.GetTempPath(), $"crypticvideo-native-{id}.txt");
             try
             {
-                var count = FrameCount(sequence);
+                var count = FrameCount(reference);
                 // The isolated worker owns its scheduled CPU/disk lease;
                 // never nest a managed resource lease around a child process.
                 string encoderName;
                 using (RendererProfiler.Measure("Native export encode phase"))
                     encoderName = await NativeExportWorker.EncodeAsync(plan, videoSequence, settings,
-                        video, count, progress, token, maximumOutputBytes: maximumVideoBytes).ConfigureAwait(false);
+                        video, count, progress, token, maximumOutputBytes: maximumVideoBytes, firstFrame:firstFrame).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 progress?.Report(new RenderProgress(.88, "Mixing audio and muxing native video…"));
                 using (RendererProfiler.Measure("Native export audio mux phase"))
-                    await MuxAsync(sequence, settings, video, output, script, token,maximumVideoBytes).ConfigureAwait(false);
+                    await MuxAsync(reference, settings, video, output, script, token,maximumVideoBytes).ConfigureAwait(false);
                 if (maximumVideoBytes is { } maximum && new FileInfo(output).Length > maximum)
                     throw new IOException("Native mux exceeded its output allowance.");
                 progress?.Report(new RenderProgress(.94, "Checking native export frame count and colour…"));
-                var expectedAudioSamples = await ExpectedAudioSamplesAsync(sequence, settings, script, token).ConfigureAwait(false);
-                await ValidateContainerAsync(sequence, settings, output, count, expectedAudioSamples, token).ConfigureAwait(false);
+                var expectedAudioSamples = await ExpectedAudioSamplesAsync(reference, settings, script, token).ConfigureAwait(false);
+                await ValidateContainerAsync(reference, settings, output, count, expectedAudioSamples, token).ConfigureAwait(false);
                 if (settings.OutputColour == VideoColourSpace.Rec2020Pq)
-                    await ValidateHdrLightAsync(sequence,output,token).ConfigureAwait(false);
+                    await ValidateHdrLightAsync(reference,output,token).ConfigureAwait(false);
                 progress?.Report(new RenderProgress(.97, "Comparing decoded delivery against FFmpeg reference…"));
                 using (RendererProfiler.Measure("Native export parity phase"))
-                    await ValidateParityAsync(sequence, settings, output, script,
+                    await ValidateParityAsync(reference, settings, output, script,
                         samples, token,maximumParityScratchBytes).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 if (new FileInfo(output).Length <= 0)
