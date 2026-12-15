@@ -935,6 +935,12 @@ internal static class TimelineRenderService
             ? await GpuWorkloadAdmission.Shared.AcquireAsync(
                 GpuWorkloadAdmission.Work.ExplicitRender, token)
             : GpuWorkloadAdmission.Shared.BeginExport();
+        // The foreground export lease prevents new lookahead, but a previous
+        // reservation may still own its native device. Wait for the logical
+        // withdrawal (successful close or fault quarantine) before choosing
+        // GPU/software; this does not wait indefinitely for a hung driver.
+        if (!background)
+            await GpuWorkloadAdmission.Shared.WaitForPreviewWithdrawalAsync(token);
         // Prepare plug-in clips/track buses/master exactly once for *every*
         // export format and every FFmpeg encoder retry. The isolated worker
         // may fail, in which case export stops instead of silently losing
@@ -1106,6 +1112,8 @@ internal static class TimelineRenderService
         {
             await File.WriteAllTextAsync(filterScript,
                 BuildFilterGraph(sequence, settings, cudaCompositing: cudaCompositing), token);
+            if (cudaCompositing || ExportProfiles.NeedsProbe(settings.Encoder))
+                GpuWorkloadAdmission.Shared.RequireNativeGpu();
 
             var info = new ProcessStartInfo
             {
