@@ -1,6 +1,7 @@
 // Deterministic D3D11 WARP regression test. Readback is test-only.
 #include "GpuOpticalFlow.h"
 #include <array>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <iostream>
@@ -52,6 +53,20 @@ Pixel Read(ID3D11Device* d,ID3D11DeviceContext* c,ID3D11ShaderResourceView* view
     c->Unmap(staging.Get(),0);
     return p;
 }
+double Linear(double v,int profile) {
+    if(profile==1) {
+        double p=std::pow(v,32.0/2523.0);
+        return std::pow(std::max(p-3424.0/4096.0,0.0)/(2413.0/128.0-2392.0/128.0*p),16384.0/2610.0);
+    }
+    return v<=.5?v*v/3:(std::exp((v-.55991073)/.17883277)+.28466892)/12;
+}
+double Signal(double v,int profile) {
+    if(profile==1) {
+        double p=std::pow(v,2610.0/16384.0);
+        return std::pow((3424.0/4096.0+2413.0/128.0*p)/(1+2392.0/128.0*p),2523.0/32.0);
+    }
+    return v<=1.0/12?std::sqrt(3*v):.17883277*std::log(12*v-.28466892)+.55991073;
+}
 void Near(Pixel actual,Pixel expected,float tolerance,const char* message) {
     for(unsigned i=0;i<4;i++) Require(std::isfinite(actual[i]) && std::abs(actual[i]-expected[i])<=tolerance,message);
 }
@@ -86,6 +101,20 @@ int main() {
         Near(Read(device.Get(),context.Get(),flow.Output(),32,24),average,.001f,"five-sample shutter");
         flow.Synthesize(context.Get(),.5f,1,true);
         Near(Read(device.Get(),context.Get(),flow.Output(),32,24),Pattern(28,24),.0001f,"cut does not blend");
+        // The same translated signal is reconstructed in linear HDR light,
+        // then re-encoded to the original transfer for downstream composition.
+        for(UINT profile: {1u,2u}) {
+            GpuOpticalFlow hdr(device.Get(),W,H,profile);
+            hdr.Estimate(context.Get(),a.Get(),b.Get());
+            hdr.Synthesize(context.Get(),0);
+            Near(Read(device.Get(),context.Get(),hdr.Output(),32,24),Pattern(32,24),.0001f,"HDR first endpoint");
+            hdr.Synthesize(context.Get(),.5f,1);
+            double total=0;
+            for(int x=28;x<=32;x++)total+=Linear(Pattern(x,24)[0],profile)/5;
+            float expected=static_cast<float>(Signal(total,profile));
+            Near(Read(device.Get(),context.Get(),hdr.Output(),32,24),Pixel{expected,expected,expected,1},
+                .002f,"HDR linear-light shutter oracle");
+        }
         auto flat=Input(device.Get(),0,true);
         flow.Estimate(context.Get(),flat.Get(),flat.Get());
         Require(!flow.Output(),"old output published after new pair");
