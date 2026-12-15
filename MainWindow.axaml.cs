@@ -2682,7 +2682,7 @@ public partial class MainWindow : Window
             $" • {sample.AudioBackend} {sample.EndpointLeadMs:0} ms endpoint lead / {sample.AudioQueueMs:0} ms PCM";
         _viewerDetail.Text = _activeGpuFirstPlayback
             ? $"{_previewBackendLabel} • " +
-              (HasEligibleHdrFirstPlan() ? "1920×1080" :
+              (HasEligibleHdrFirstPlan() ? $"{_embeddedHdr!.OutputWidth}×{_embeddedHdr.OutputHeight}" :
                   $"{_gpuCompositeSurface?.OutputSize.Width}×{_gpuCompositeSurface?.OutputSize.Height}") +
               $" • dropped {sample.Dropped}/{observed} " +
               $"({percentage:0.0}%) • late {sample.MaximumLatenessMs:0} ms" +
