@@ -66,6 +66,7 @@ public partial class MainWindow
                 throw new NotSupportedException("Restore active independent clip intermediates before enabling native HDR; their FFV1 alpha decode requires software preview.");
             var media=project.Media.ToArray();
             var quality=_previewResolutionMode;
+            var playhead=project.PlayheadSeconds;
             var (width,height)=NativeHdrQualityPolicy.Select(snapshot,quality);
             if (NativeGpuPrerender.HdrEnabled && _renderCache.Enabled)
             {
@@ -75,7 +76,7 @@ public partial class MainWindow
                 try
                 {
                     cached = await Task.Run(() => NativeHdrCachePlayback.PrepareAsync(_renderCache,
-                        snapshot, width, height, preparation.Token,media), preparation.Token);
+                        snapshot, width, height, preparation.Token,media,playhead), preparation.Token);
                     preparation.Token.ThrowIfCancellationRequested();
                 }
                 catch (OperationCanceledException) { return; }
@@ -115,11 +116,12 @@ public partial class MainWindow
                     "Native HDR10 cached viewer active; original mixed audio remains live.");
                 RefreshProfessionalViewerTools();
                 if (_playingRequested) PlayCurrentSegment();
+                else if(!view.Covers(project.PlayheadSeconds))QueueStillPreview();
             };
             view.ScopesReady+=sample =>
             {
                 if (!ReferenceEquals(_embeddedHdr,view) || !HasEligibleHdrFirstPlan() ||
-                    !_colourWorkspaceVisible || _videoScopes is null) return;
+                    !view.ShowingHdr || !_colourWorkspaceVisible || _videoScopes is null) return;
                 _videoScopes.HdrNits=true;
                 _videoScopes.Update(sample);
                 _nativeScopeSampleAvailable=true;
@@ -376,7 +378,7 @@ public partial class MainWindow
     private void RefreshProfessionalScopesStatus()
     {
         if (_professionalScopesNote is null) return;
-        var hdrDisplay=HasEligibleHdrFirstPlan();
+        var hdrDisplay=HasEligibleHdrFirstPlan() && _embeddedHdr!.ShowingHdr;
         if (_videoScopes is { } scopes && scopes.HdrNits!=hdrDisplay)
         {
             scopes.HdrNits=hdrDisplay;
@@ -497,7 +499,9 @@ public partial class MainWindow
                         colour.PreviewToneMap) +
                       " · peak " + colour.HdrPeakNits + " nits (source setting)"
                     : "");
-            if (HasEligibleHdrFirstPlan()) label=$"Native HDR10 · Rec.2020 · {_embeddedHdr!.OutputWidth}×{_embeddedHdr.OutputHeight} · audio master";
+            if (HasEligibleHdrFirstPlan()) label=_embeddedHdr!.ShowingHdr?
+                $"Native HDR10 · Rec.2020 · {_embeddedHdr.OutputWidth}×{_embeddedHdr.OutputHeight} · audio master":
+                "Colour-managed SDR fallback · HDR cache enabled";
             SetProfessionalText(_professionalMonitorStatus, label);
             SetProfessionalTip(_professionalMonitorStatus, label);
         }
