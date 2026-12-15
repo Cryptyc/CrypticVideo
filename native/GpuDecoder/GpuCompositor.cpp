@@ -3028,11 +3028,12 @@ class Compositor {
     }
 
     ID3D11ShaderResourceView* PrepareDeliveryRaster(const Source& source,const LayerConstants& params,
-        std::array<Float4,22> header,int count,ID3D11ShaderResourceView* base=nullptr) {
+        std::array<Float4,22> header,int count,ID3D11ShaderResourceView* base=nullptr,
+        ID3D11ShaderResourceView* overrideOriginal=nullptr) {
         const int width=source.adjustment?_width:source.exportWidth,
             height=source.adjustment?_height:source.exportHeight;
         const bool ordered=params.advancedColour.w>.5f;
-        auto* original=source.adjustment?base:(source.flowActive?source.FlowView():source.view.Get());
+        auto* original=overrideOriginal?overrideOriginal:(source.adjustment?base:(source.flowActive?source.FlowView():source.view.Get()));
         if(!original)throw std::runtime_error("Missing native delivery source.");
         if(!ordered && !count)return original;
         const bool normalize=_hdrProfile && !source.adjustment && source.hdrProfile!=_hdrProfile;
@@ -3130,9 +3131,25 @@ class Compositor {
         return workspace->mask.view.Get();
     }
 
-    bool Draw(const Source& source,const LayerConstants& params,
+    bool Draw(const Source& source,const LayerConstants& originalParams,
         const RenderTexture& below,const RenderTexture& output,
         EffectCheckpoint* checkpoint,bool reuseEffect) {
+        // The exposure has already consumed the preset, primary grade and
+        // prefix descriptors. Preserve compositing/transform uniforms and
+        // execute each downstream ordered descriptor exactly once.
+        std::unique_ptr<LayerConstants> suffix;
+        if(source.flowActive && originalParams.additional.w==5 && originalParams.flowControl.z>=2) {
+            const int count=static_cast<int>(originalParams.flowControl.z)-2;
+            if(count<0 || count>32)throw std::runtime_error("Invalid shutter prefix count.");
+            suffix=std::make_unique<LayerConstants>(originalParams);
+            for(int k=0;k<32;k++)suffix->ordered[k]=k+count<32?originalParams.ordered[k+count]:LayerConstants::OrderedEffect{};
+            suffix->colour.y=0;suffix->colour.z=suffix->colour.w=1;
+            suffix->colour2.x=1;
+            suffix->advancedColour.x=suffix->advancedColour.y=suffix->advancedColour.z=0;
+            suffix->spatialEffects=Float4{};
+            for(auto& e:suffix->effects)e=Float4{};
+        }
+        const auto& params=suffix?*suffix:originalParams;
         const bool delivery=params.operation.y==-2;
         if(delivery) {
             if(!_deliveryMode || (!_exportEncoder && !_hdrProfile) || source.adjustment || !source.exportWidth ||
@@ -4113,11 +4130,14 @@ public:
                     auto& source=*_sources[i];
                     const auto timing=layers[i].flowTiming;
                     const auto control=layers[i].flowControl;
-                    const bool scheduled=blurMode && control.z==1;
+                    const bool scheduled=blurMode && control.z>=1;
+                    const bool hasPrefix=scheduled && control.z>=2;
+                    const int prefixCount=hasPrefix?static_cast<int>(control.z)-2:0;
                     const bool freeze=blurMode?control.w==1:timing.w==1;
                     if(blurMode && (!std::isfinite(control.x) || control.x<0 || control.x>1 ||
                         !std::isfinite(control.y) || control.y<0 || control.y>1 ||
-                        (control.z!=0 && control.z!=1) || (control.w!=0 && control.w!=1)))
+                        !std::isfinite(control.z) || control.z<0 || control.z>34 || control.z!=std::floor(control.z) ||
+                        (control.w!=0 && control.w!=1)))
                         throw std::runtime_error("Invalid optical flow shutter controls.");
                     const double n=timing.x,d=timing.y;
                     float phase=timing.z;
@@ -4156,6 +4176,29 @@ public:
                             double cachedSecond=cachedFirst>=0?source.flowSecond:-1;
                             source.flowFirst=source.flowSecond=-1;
                             const double target=times[i];
+                            std::unique_ptr<LayerConstants> prefix;
+                            if(hasPrefix) {
+                                if(prefixCount<0 || prefixCount>32 || layers[i].advancedColour.w!=1 ||
+                                    layers[i].operation.z!=0 || (_hdrProfile && source.hdrProfile!=_hdrProfile))
+                                    throw std::runtime_error("Unsupported optical shutter exposure prefix.");
+                                prefix=std::make_unique<LayerConstants>(layers[i]);
+                                for(int k=prefixCount;k<32;k++)prefix->ordered[k]=LayerConstants::OrderedEffect{};
+                            }
+                            auto applyPrefix=[&](ID3D11ShaderResourceView* image) {
+                                if(!prefix)return image;
+                                D3D11_VIEWPORT viewport{};
+                                viewport.Width=static_cast<float>(flowWidth);viewport.Height=static_cast<float>(flowHeight);
+                                viewport.MaxDepth=1;
+                                _context->RSSetViewports(1,&viewport);
+                                _context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                                _context->VSSetShader(_vs.Get(),nullptr,0);
+                                if(source.exportWidth) {
+                                    std::array<Float4,22> header{};
+                                    std::memcpy(header.data(),prefix.get(),kHeaderBytes);
+                                    return PrepareDeliveryRaster(source,*prefix,header,0,nullptr,image);
+                                }
+                                return OrderedEffects(image,*prefix);
+                            };
                             const bool collectWitnesses=!!_exportEncoder || !!_pngEncoder;
                             if(collectWitnesses && freeze)_flowWitnessFlags|=8;
                             auto renderExposure=[&](bool alternate) {
@@ -4173,9 +4216,10 @@ public:
                                 target+offsets[j]<-1e-6 || (j && (backwards?offsets[j]>offsets[j-1]+1e-6:offsets[j]<offsets[j-1]-1e-6)))
                                 throw std::runtime_error("Invalid optical flow sample clock.");
                             const bool integrate=blurMode && std::abs(offsets[0])>1e-8;
+                            const bool accumulate=integrate || !!prefix;
                             const int samples=integrate?9:1;
                             if(collectWitnesses && integrate)_flowWitnessFlags|=16;
-                            if(integrate) {
+                            if(accumulate) {
                                 if(!source.flow->HasExposureStorage())
                                     CheckNewScratchBytes(GpuOpticalFlow::ExposureBytes(flowWidth,flowHeight));
                                 source.flow->BeginExposure(_context.Get());
@@ -4248,7 +4292,11 @@ public:
                                     crossedCut=sample>0 && (backwards?previousSample>=midpoint && at<midpoint:
                                         previousSample<midpoint && at>=midpoint);
                                 }
-                                if(integrate) {
+                                if(prefix) {
+                                    submitted=true;
+                                    image=applyPrefix(image);
+                                }
+                                if(accumulate) {
                                     // If a sparse sample skipped an entire uncertified
                                     // source interval, discard old exposure conservatively.
                                     const bool gap=sample>0 && (backwards?
@@ -4269,7 +4317,7 @@ public:
                                     }
                                 }
                             }
-                            if(integrate) {
+                            if(accumulate) {
                                 submitted=true;source.flow->FinishExposure(_context.Get());
                                 fenceAttempted=true;WaitFence();fenceComplete=true;
                                 submitted=false;fenceAttempted=false;fenceComplete=false;
