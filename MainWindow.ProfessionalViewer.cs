@@ -31,7 +31,7 @@ public partial class MainWindow
         _keyColorPicker?.Active != true && _maskOverlay?.Editable != true;
 
     private bool HasEligibleHdrFirstPlan() =>
-        _embeddedHdr?.IsReady == true && !_closing && HdrViewerToolsCompatible() &&
+        _embeddedHdr is { IsReady: true, IsCurrent: true } && !_closing && HdrViewerToolsCompatible() &&
         !IsCurrentFidelityRejected() && GpuWorkloadAdmission.Shared.NativeGpuAllowed &&
         _gpuCompositePlan is null && _nativeGpuSurface?.IsReady != true &&
         _d3dInteropPreview?.IsReady != true;
