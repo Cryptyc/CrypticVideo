@@ -336,15 +336,27 @@ internal static class RollingViewerSmoke
                 if (frame.TimelineTime + 1e-7 < lastSoftware)
                     done.TrySetException(new InvalidOperationException("Audio-master video clock moved backwards."));
                 lastSoftware = frame.TimelineTime;
-                if (At(frame.TimelineTime) is null) softwareFrames++;
+                if (At(frame.TimelineTime) is not null || frame.Pixels.Length == 0)
+                    done.TrySetException(new InvalidOperationException("Native span produced duplicate software pixels."));
+                else softwareFrames++;
                 surface.RequestTime(frame.TimelineTime);
                 if (At(frame.TimelineTime) is null && surface.IsVisible)
                     done.TrySetException(new InvalidOperationException("GPU overlay remained visible in software span."));
             }).GetTask();
+            player.GpuFrameDue += (g, time) => Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                if (g != generation) return false;
+                if (At(time) is null)
+                {
+                    done.TrySetException(new InvalidOperationException("Software span emitted a native-only deadline."));
+                    return false;
+                }
+                return surface.RequestTime(time);
+            }).GetTask();
             player.SegmentFinished += (g, _) => { if (g == generation) done.TrySetResult(); };
             player.PlaybackFailed += (g, message) =>
             { if (g == generation) done.TrySetException(new InvalidOperationException(message)); };
-            generation = player.Play(sequence, 0, PreviewDecodeMode.Software);
+            generation = player.Play(sequence, 0, PreviewDecodeMode.Software, rolling: rolling);
             await done.Task.WaitAsync(TimeSpan.FromSeconds(45), token);
             if (player.Generation != generation || softwareFrames == 0 ||
                 rolling.Spans.Where(span => span.Plan is not null).Count() != presentedSpans.Count ||
