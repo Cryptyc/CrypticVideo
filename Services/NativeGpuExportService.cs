@@ -8,27 +8,58 @@ namespace CrypticVideo.Services;
 /// <summary>Bounded parity proof witnesses reported by actual native rendering.</summary>
 internal sealed class FlowParityWitnesses
 {
+    internal const int EventBytes=24,StageBytes=872,WireBytes=StageBytes*GpuCompositePlan.MaximumStages;
+    private readonly record struct Event(uint Kind,long Lower,long Upper);
+    private sealed class Stage
+    {
+        internal readonly long[] First=Enumerable.Repeat(-1L,6).ToArray(),Last=Enumerable.Repeat(-1L,6).ToArray();
+        internal uint Previous;
+        internal HashSet<Event> Events=new();
+    }
+    private readonly Stage[] _stages=Enumerable.Range(0,GpuCompositePlan.MaximumStages).Select(_=>new Stage()).ToArray();
     private readonly SortedSet<long> _mandatory=new();
-    private readonly long[] _first=Enumerable.Repeat(-1L,6).ToArray(),_last=Enumerable.Repeat(-1L,6).ToArray();
-    private byte _previous;
     private long _index=-1;
+    // Compatibility helper for simple condition tests; real wire packets include exact PTS identities.
     internal void Observe(long index,byte flags)
     {
-        if(index!=_index+1 || (flags&~63)!=0)throw new InvalidDataException("Invalid optical flow witness sequence.");
-        for(int bit=0;bit<6;bit++)if((flags&(1<<bit))!=0)
+        var wire=new byte[WireBytes];wire[0]=flags;Observe(index,wire);
+    }
+    internal void Observe(long index,ReadOnlySpan<byte> packet)
+    {
+        if(index!=_index+1 || packet.Length!=WireBytes)throw new InvalidDataException("Invalid optical flow witness sequence.");
+        for(int stageIndex=0;stageIndex<_stages.Length;stageIndex++)
         {
-            if(_first[bit]<0)_first[bit]=index;
-            _last[bit]=index;
+            var data=packet.Slice(stageIndex*StageBytes,StageBytes);
+            uint flags=System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(data);
+            uint count=System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(data[4..]);
+            if((flags&~63u)!=0 || count>36)throw new InvalidDataException("Invalid optical flow witness stage.");
+            var events=new HashSet<Event>();
+            for(int k=0;k<count;k++)
+            {
+                var e=data.Slice(8+k*EventBytes,EventBytes);
+                long lower=System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(e);
+                long upper=System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(e[8..]);
+                uint kind=System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(e[16..]);
+                if(kind is not (2 or 4 or 32) || (flags&kind)==0 ||
+                    !double.IsFinite(BitConverter.Int64BitsToDouble(lower)) ||
+                    !double.IsFinite(BitConverter.Int64BitsToDouble(upper)))
+                    throw new InvalidDataException("Invalid optical flow event.");
+                events.Add(new(kind,lower,upper));
+            }
+            var stage=_stages[stageIndex];
+            for(int bit=0;bit<6;bit++)if((flags&(1u<<bit))!=0)
+            {
+                if(stage.First[bit]<0)stage.First[bit]=index;
+                stage.Last[bit]=index;
+            }
+            if(((stage.Previous^flags)&(2|4|32))!=0 || !stage.Events.SetEquals(events))
+            {
+                if(index>0)_mandatory.Add(index-1);
+                _mandatory.Add(index);
+            }
+            stage.Previous=flags;stage.Events=events;
         }
-        // Every distinct detected cut/gap/EOF run gets both boundary sides.
-        // Repeated ordinary interpolation/exposure uses representative first/last
-        // witnesses, rather than rejecting all common alternating CFR phases.
-        if(((_previous^flags)&(2|4|32))!=0)
-        {
-            if(index>0)_mandatory.Add(index-1);
-            _mandatory.Add(index);
-        }
-        _previous=flags;_index=index;
+        _index=index;
         if(_mandatory.Count>NativeGpuExportService.MaximumParitySamples)
             throw new NotSupportedException("Rendered optical flow boundaries exceed parity budget.");
     }
@@ -36,7 +67,7 @@ internal sealed class FlowParityWitnesses
     {
         if(_index!=count-1)throw new InvalidDataException("Incomplete optical flow witness stream.");
         var all=new SortedSet<long>(structural);
-        foreach(long f in _first.Concat(_last).Concat(_mandatory))if(f>=0 && f<count)all.Add(f);
+        foreach(long f in _stages.SelectMany(s=>s.First.Concat(s.Last)).Concat(_mandatory))if(f>=0 && f<count)all.Add(f);
         if(all.Count>NativeGpuExportService.MaximumParitySamples)
             throw new NotSupportedException("Rendered optical flow witnesses exceed parity budget.");
         return all.ToArray();
