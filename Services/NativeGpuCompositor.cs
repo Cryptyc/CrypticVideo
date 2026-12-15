@@ -185,11 +185,11 @@ internal sealed class NativeGpuCompositor : IDisposable
     internal static NativeGpuCompositor OpenHdrMonitor(GpuCompositePlan plan, int width, int height)
     {
         if (plan.NativeHdrProfile is not (VideoColourSpace.Rec2020Pq or VideoColourSpace.Rec2020Hlg) ||
-            plan.Layers.Any(layer => layer.DeliveryGeometry is null))
+            plan.Layers.Any(layer => !layer.IsAdjustment && layer.DeliveryGeometry is null))
             throw new NotSupportedException("Unified HDR monitoring requires an original HDR delivery-raster plan.");
         var rasters = plan.Layers.SelectMany(layer => new[]
         {
-            layer.DeliveryGeometry!.RasterWidth, layer.DeliveryGeometry!.RasterHeight
+            layer.DeliveryGeometry?.RasterWidth ?? 0, layer.DeliveryGeometry?.RasterHeight ?? 0
         }).ToArray();
         var colour=plan.Graph.Snapshot.ColourSettings ?? new ColourManagementSettings();
         return OpenPaths(plan.SourcePaths, width, height, (int)plan.NativeHdrProfile,
