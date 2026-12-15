@@ -12,6 +12,7 @@ static inline double cv_max(double a,double b) { return a>b?a:b; }
 static inline double cv_clamp(double x,double lo,double hi) { return cv_min(hi,cv_max(lo,x)); }
 static inline double cv_wrap(double x) { return x<0?x+360:x>=360?x-360:x; }
 static inline double cv_range(double x,double lo,double hi,double f) {
+    if(lo==0 && hi==1)return 1;
     if(f==0) return x>=lo&&x<=hi?1:0;
     return cv_min(lo==0?1:cv_clamp((x-lo+f)/f,0,1),hi==1?1:cv_clamp((hi-x+f)/f,0,1));
 }

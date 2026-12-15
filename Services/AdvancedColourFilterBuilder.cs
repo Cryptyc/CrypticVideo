@@ -16,6 +16,11 @@ internal static class AdvancedColourFilterBuilder
             throw new ArgumentOutOfRangeException(nameof(grade));
 
         var filters = "";
+        // Define the advanced SDR boundary explicitly. Both the software
+        // reference and the experimental native stages retain 16-bit RGB.
+        if (bitDepth == 8 && (!(grade.Wheels?.IsNeutral ?? true) ||
+            !(grade.Curves?.IsNeutral ?? true) || !string.IsNullOrEmpty(grade.CubeLutPath)))
+            filters += ",format=gbrap16le";
         if (grade.Wheels is { IsNeutral: false } wheels)
         {
             static (double r, double g, double b) Balance(ColorWheelValue? wheel)
@@ -47,7 +52,7 @@ internal static class AdvancedColourFilterBuilder
                 " 0.75/" + N(.75 + high) + " 1/1'";
             // FFmpeg's RGB spline curves are applied in the native filter;
             // each channel has fixed x positions, editable y offsets.
-            filters += ",curves=all=" +
+            filters += ",curves=master=" +
                 Points(curves.MasterLow, curves.MasterMid, curves.MasterHigh) +
                 ":red=" + Points(curves.RedLow, curves.RedMid, curves.RedHigh) +
                 ":green=" + Points(curves.GreenLow, curves.GreenMid, curves.GreenHigh) +
