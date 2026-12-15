@@ -43,7 +43,7 @@ internal static class NativeGpuExportService
             !sequence.FrameRate.IsValid ||
             sequence.Clips.Any(c => c.NestedSequence is not null || c.PreviewVideoPath is not null ||
                 (!c.IsAudio && !c.IsAdjustmentLayer &&
-                    (hdr ? c.IsStillImage || !GpuCompositePlan.SupportsHdrSource(c.ColourInfo) :
+                    (hdr ? (c.IsStillImage ? !GpuCompositePlan.SupportsHdrStill(c) : !GpuCompositePlan.SupportsHdrSource(c.ColourInfo)) :
                     c.ColourInfo is { } colour && (colour.BitDepth != 8 ||
                         colour.Profile != working ||
                         (!c.IsStillImage && (colour.FullRange || colour.Rgb)))))))
