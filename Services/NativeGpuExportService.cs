@@ -54,16 +54,8 @@ internal static class NativeGpuExportService
                         (!c.IsStillImage && (colour.FullRange || colour.Rgb)))))))
             return false;
 
-        var frames = sequence.DurationSeconds * sequence.FramesPerSecond;
-        // Match the normal export's duration exactly. Partial final frames
-        // are left to FFmpeg until the two backends' rounding is certified.
-        return double.IsFinite(frames) && frames >= 1 && frames <= int.MaxValue &&
-            Math.Abs(frames - Math.Round(frames)) <= 1e-5 &&
+        return HasExactVideoEdits(sequence) &&
             sequence.Clips.Where(c => !c.IsAudio).All(c =>
-                IsFrameAligned(c.Start, sequence.FrameRate) &&
-                IsFrameAligned(c.Duration, sequence.FrameRate) &&
-                (c.IsStillImage || c.IsAdjustmentLayer ||
-                    IsFrameAligned(c.SourceIn, sequence.FrameRate)) &&
                 c.SoftwareEffectStack is null &&
                 Math.Abs(c.SoftwareEffectTimeOffset) <= 1e-8 &&
                 // The HLSL evaluator applies fade constants even for
@@ -71,6 +63,20 @@ internal static class NativeGpuExportService
                 (c.VideoTransition != VideoTransitionKind.None ||
                     (c.VideoFadeIn == 0 && c.VideoFadeOut == 0)));
     }
+
+    internal static bool HasExactVideoEdits(RenderSequence sequence) =>
+        sequence.FrameRate.IsValid && sequence.DurationSeconds>0 &&
+        IsFrameAligned(sequence.DurationSeconds,sequence.FrameRate) &&
+        sequence.Clips.Where(c=>!c.IsAudio).All(c=>
+            IsFrameAligned(c.Start,sequence.FrameRate) && c.Duration>0 &&
+            IsFrameAligned(c.Duration,sequence.FrameRate) &&
+            (c.IsStillImage || c.IsAdjustmentLayer || IsFrameAligned(c.SourceIn,sequence.FrameRate)));
+
+    internal static bool HasExactVideoCadence(MediaAsset asset, SequenceFrameRate rate) =>
+        asset.HasVideo && asset.RotationDegrees==0 && asset.VariableFrameCadence==false &&
+        double.IsFinite(asset.FramesPerSecond) && double.IsFinite(asset.NominalFramesPerSecond) &&
+        Math.Abs(asset.FramesPerSecond-rate.Value)<=.001 &&
+        Math.Abs(asset.NominalFramesPerSecond-rate.Value)<=.001;
 
     internal static bool IsFrameAligned(double seconds, SequenceFrameRate rate)
     {
@@ -359,11 +365,7 @@ internal static class NativeGpuExportService
                         info.BitDepth != 8 || info.Profile != settings.OutputColour) ||
                     (info.BitDepth==10 ? asset.PixelFormat is not ("yuv420p10le" or "p010le") :
                         asset.PixelFormat is not ("yuv420p" or "nv12")) ||
-                    asset.RotationDegrees != 0 || asset.VariableFrameCadence == true ||
-                    !double.IsFinite(asset.FramesPerSecond) ||
-                    !double.IsFinite(asset.NominalFramesPerSecond) ||
-                    Math.Abs(asset.FramesPerSecond - sequence.FramesPerSecond) > .001 ||
-                    Math.Abs(asset.NominalFramesPerSecond - sequence.FramesPerSecond) > .001)
+                    !HasExactVideoCadence(asset,sequence.FrameRate))
                     throw new NotSupportedException("Native export requires matching colour profile, bit depth, " +
                         "unrotated original video and sequence cadence. Other sources use FFmpeg.");
                 media.Add(asset);
