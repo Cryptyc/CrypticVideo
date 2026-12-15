@@ -19,6 +19,7 @@ internal static class FfmpegMediaService
         new(StringComparer.OrdinalIgnoreCase);
 
     public static bool CanUseD3D11(string path) =>
+        GpuWorkloadAdmission.Shared.NativeGpuAllowed &&
         OperatingSystem.IsWindows() && !UnavailableGpuSources.ContainsKey(path);
 
     public static void RememberGpuFailure(string path) => UnavailableGpuSources[path] = 1;
