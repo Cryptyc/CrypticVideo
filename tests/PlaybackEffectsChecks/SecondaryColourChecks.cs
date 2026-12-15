@@ -1,0 +1,94 @@
+using System.Diagnostics;
+using System.Text.Json;
+using CrypticVideo.Models;
+using CrypticVideo.Services;
+
+namespace CrypticVideo.Tests;
+
+internal static class SecondaryColourChecks
+{
+    private static void Expect(bool value, string message)
+    {
+        if (!value) throw new InvalidOperationException(message);
+    }
+
+    public static void Contracts()
+    {
+        var neutral = new ColorGrade();
+        var secondary = new SecondaryColourCorrection(Hue: 350, HueShift: 120);
+        var grade = neutral with { Secondary = secondary };
+        Expect(!grade.IsNeutral && ColorGrade.IsValid(grade), "Active secondary was not recognised");
+        Expect(ClipEffectFilterBuilder.ColourGrade(neutral) == "", "Neutral grade must remain pass-through");
+        Expect(ClipEffectFilterBuilder.ColourGrade(grade).Contains("format=gbrap16le,geq="),
+            "Shared grade builder omitted secondary");
+        Expect(ClipEffectFilterBuilder.ColourGrade(grade with { Enabled = false }) == "",
+            "Disabled grade rendered");
+        Expect(ClipEffectFilterBuilder.ColourGrade(grade with { Secondary = secondary with { Enabled = false } }) == "",
+            "Disabled secondary rendered");
+        Expect(!ColorGrade.IsValid(grade with { Secondary = secondary with { Hue = double.NaN } }),
+            "Non-finite hue accepted");
+        Expect(!ColorGrade.IsValid(grade with { Secondary = secondary with { SaturationMin = .8, SaturationMax = .1 } }),
+            "Inverted saturation range accepted");
+        Expect(!ColorGrade.IsValid(grade with { Secondary = secondary with { LightnessMin = .8, LightnessMax = .1 } }),
+            "Inverted lightness range accepted");
+        var saved = JsonSerializer.Serialize(grade);
+        Expect(JsonSerializer.Deserialize<ColorGrade>(saved) == grade, "Secondary JSON round-trip failed");
+        Expect(JsonSerializer.Deserialize<ColorGrade>("{}") is { Secondary: null, IsNeutral: true },
+            "Legacy/default grade should remain neutral");
+    }
+
+    public static async Task PixelsAsync(string ffmpeg)
+    {
+        // Red, blue, white and green with independent alpha, repeated on four rows.
+        byte[] row = [255,0,0,123, 0,0,255,45, 255,255,255,77, 0,255,0,255];
+        var input = Enumerable.Range(0, 4).SelectMany(_ => row).ToArray();
+        async Task<byte[]> Render(SecondaryColourCorrection secondary)
+        {
+            var start = new ProcessStartInfo(ffmpeg)
+            {
+                UseShellExecute = false, RedirectStandardInput = true,
+                RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true
+            };
+            var filter = "format=rgba" +
+                ClipEffectFilterBuilder.ColourGrade(new ColorGrade(Secondary: secondary)) + ",format=rgba";
+            foreach (var arg in new[] { "-v", "error", "-filter_threads", "1", "-f", "rawvideo",
+                "-pixel_format", "rgba", "-video_size", "4x4", "-i", "pipe:0",
+                "-vf", filter, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1" })
+                start.ArgumentList.Add(arg);
+            using var process = Process.Start(start) ?? throw new InvalidOperationException("FFmpeg failed to start");
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            using var output = new MemoryStream();
+            var read = process.StandardOutput.BaseStream.CopyToAsync(output, timeout.Token);
+            var error = process.StandardError.ReadToEndAsync(timeout.Token);
+            try
+            {
+                await process.StandardInput.BaseStream.WriteAsync(input, timeout.Token);
+                process.StandardInput.Close();
+                await Task.WhenAll(read, process.WaitForExitAsync(timeout.Token));
+                var diagnostic = await error;
+                Expect(process.ExitCode == 0, "Secondary FFmpeg failure: " + diagnostic);
+                Expect(output.Length == input.Length, "Unexpected secondary frame size");
+                return output.ToArray();
+            }
+            finally { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+        }
+
+        var rotated = await Render(new(Hue: 350, HueWidth: 20, HueFeather: 0, HueShift: 120));
+        Expect(rotated[0] <= 2 && rotated[1] >= 253 && rotated[2] <= 2,
+            "Circular red selection did not rotate to green");
+        Expect(rotated.Skip(4).Take(12).SequenceEqual(row.Skip(4)),
+            "Non-selected colours changed");
+        Expect(Enumerable.Range(0, 16).All(i => rotated[i * 4 + 3] == input[i * 4 + 3]),
+            "Secondary changed alpha");
+
+        var excluded = await Render(new(Hue: 0, HueWidth: 20, HueFeather: 0,
+            LightnessMin: .7, RangeFeather: 0, HueShift: 120));
+        Expect(excluded.SequenceEqual(input), "Lightness gate failed");
+        var feathered = await Render(new(Hue: 30, HueWidth: 20, HueFeather: 20, HueShift: 120));
+        Expect(feathered[0] is > 110 and < 145 && feathered[1] is > 110 and < 145,
+            "Hue feather did not blend original and corrected pixels");
+        var desaturated = await Render(new(Hue: 0, HueWidth: 20, HueFeather: 0, SaturationScale: 0));
+        Expect(desaturated[0] is > 125 and < 130 && desaturated[1] == desaturated[0] &&
+            desaturated[2] == desaturated[0], "Selective saturation failed");
+    }
+}

@@ -10,6 +10,19 @@ if (NativeExportWorker.IsMode(args))
     return;
 }
 
+CrypticVideo.Tests.SecondaryColourChecks.Contracts();
+if (args.Length > 0 && args[0] == "--secondary-colour-smoke")
+{
+    try
+    {
+        if (args.Length != 2)
+            throw new ArgumentException("Usage: --secondary-colour-smoke <ffmpeg executable>");
+        await CrypticVideo.Tests.SecondaryColourChecks.PixelsAsync(args[1]);
+        Console.WriteLine("PASS HSL secondary colour pixel qualification");
+    }
+    catch (Exception ex) { Console.Error.WriteLine(ex); Environment.ExitCode = 1; }
+    return;
+}
 CrypticVideo.Tests.NativePrerenderSmoke.ContractChecks();
 CrypticVideo.Tests.NativePrerenderP1Checks.Contracts();
 if (args.Length > 0 && args[0] == "--native-prerender-p1-smoke")

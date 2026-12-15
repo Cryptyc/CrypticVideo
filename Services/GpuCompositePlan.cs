@@ -274,7 +274,7 @@ internal sealed class GpuCompositePlan
                 throw new NotSupportedException("Native temporal effects require one first-pass video effect in the timeline.");
             if (stack.Any(e => e.Kind == StackEffectKind.ColourLook &&
                 (e.Grade is null || !SimpleGrade(e.Grade) || !e.Grade.Enabled)))
-                throw new NotSupportedException("Native Colour Look requires an enabled basic grade without LUTs, curves, wheels, shadows or highlights.");
+                throw new NotSupportedException("Native Colour Look requires an enabled basic grade without LUTs, curves, wheels, secondary corrections, shadows or highlights.");
 
             var activeMasks = fx.Masks?.Where(m => m.Enabled).ToArray() ??
                 Array.Empty<ClipMask>();
@@ -387,7 +387,7 @@ internal sealed class GpuCompositePlan
                 throw new NotSupportedException("Combined legacy and stack spatial effects require software parity.");
             if (!SimpleGrade(grade))
                 throw new NotSupportedException(
-                    "Complex LUTs, curves and three-way colour wheels " +
+                    "Complex LUTs, curves, three-way colour wheels and secondary corrections " +
                     "still require the colour-managed FFmpeg backend.");
 
             if (adjustment && letterboxed)
@@ -491,6 +491,7 @@ internal sealed class GpuCompositePlan
         !grade.Enabled || (
             (grade.Curves?.IsNeutral ?? true) &&
             (grade.Wheels?.IsNeutral ?? true) &&
+            (grade.Secondary?.IsNeutral ?? true) &&
             string.IsNullOrEmpty(grade.CubeLutPath) &&
             Math.Abs(grade.Shadows) < 1e-6 &&
             Math.Abs(grade.Highlights) < 1e-6);

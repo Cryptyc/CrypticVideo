@@ -76,7 +76,7 @@ public sealed record ColorGrade(
     double Shadows = 0, double Highlights = 0, double Vibrance = 0,
     bool Enabled = true, ColorLook Look = ColorLook.Neutral,
     RgbCurves? Curves = null, ThreeWayWheels? Wheels = null,
-    string? CubeLutPath = null)
+    string? CubeLutPath = null, SecondaryColourCorrection? Secondary = null)
 {
     // Runtime-only flag: avoid duplicating a derived value in project JSON.
     [System.Text.Json.Serialization.JsonIgnore]
@@ -87,7 +87,7 @@ public sealed record ColorGrade(
          Math.Abs(Shadows) < 1e-6 && Math.Abs(Highlights) < 1e-6 &&
          Math.Abs(Vibrance) < 1e-6 &&
          (Curves?.IsNeutral ?? true) && (Wheels?.IsNeutral ?? true) &&
-         string.IsNullOrEmpty(CubeLutPath));
+         string.IsNullOrEmpty(CubeLutPath) && (Secondary?.IsNeutral ?? true));
 
     public static ColorGrade FromLook(ColorLook look, bool enabled = true) =>
         look switch
@@ -125,6 +125,7 @@ public sealed record ColorGrade(
             In(grade.Vibrance, -1, 1) &&
             (grade.Curves is null || RgbCurves.IsValid(grade.Curves)) &&
             (grade.Wheels is null || ThreeWayWheels.IsValid(grade.Wheels)) &&
+            (grade.Secondary is null || SecondaryColourCorrection.IsValid(grade.Secondary)) &&
             (grade.CubeLutPath is null ||
              (grade.CubeLutPath.Length is > 0 and <= 1024 &&
               Path.GetExtension(grade.CubeLutPath).Equals(".cube",
