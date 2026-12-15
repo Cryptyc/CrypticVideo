@@ -1429,12 +1429,13 @@ struct Source {
     std::array<ComPtr<ID3D11Texture2D>,2> flowFrames;
     std::array<ComPtr<ID3D11ShaderResourceView>,2> flowViews;
     double flowFirst=-1,flowSecond=-1;
-    bool flowActive=false,flowSingle=false,flowCutKnown=false,flowCut=false;
+    bool flowActive=false,flowSingle=false,flowCutKnown=false,flowCut=false,flowBaseActive=false;
+    int flowOutputProfile=0;
     ID3D11ShaderResourceView* FlowView() const noexcept {
         return flowSingle?flowViews[0].Get():flow->Output();
     }
     void DropFlow() noexcept {
-        flowActive=false; flowCutKnown=false; flowFirst=flowSecond=-1; flow.reset();
+        flowActive=false; flowBaseActive=false; flowCutKnown=false; flowFirst=flowSecond=-1; flow.reset();
         for(auto& v:flowViews)v.Reset();
         for(auto& t:flowFrames)t.Reset();
     }
@@ -2238,6 +2239,12 @@ class Compositor {
                 const auto& source=*_sources[i];
                 const UINT w=source.exportWidth?source.exportWidth:_width,h=source.exportHeight?source.exportHeight:_height;
                 bytes+=GpuOpticalFlow::ExposureBytes(w,h);
+            }
+            if(layers[i].additional.w==5 && layers[i].operation.z>0 &&
+                (!_sources[i]->flow || !_sources[i]->flow->HasBaseStorage())) {
+                const auto& source=*_sources[i];
+                const UINT w=source.exportWidth?source.exportWidth:_width,h=source.exportHeight?source.exportHeight:_height;
+                bytes+=16ull*w*h;
             }
             if(layers[i].additional.w==5 && layers[i].flowControl.y>0 &&
                 (!_sources[i]->flow || !_sources[i]->flow->HasEndpointStorage())) {
@@ -3046,14 +3053,15 @@ class Compositor {
 
     ID3D11ShaderResourceView* PrepareDeliveryRaster(const Source& source,const LayerConstants& params,
         std::array<Float4,22> header,int count,ID3D11ShaderResourceView* base=nullptr,
-        ID3D11ShaderResourceView* overrideOriginal=nullptr) {
+        ID3D11ShaderResourceView* overrideOriginal=nullptr,bool forceNormalize=false) {
         const int width=source.adjustment?_width:source.exportWidth,
             height=source.adjustment?_height:source.exportHeight;
         const bool ordered=params.advancedColour.w>.5f;
         auto* original=overrideOriginal?overrideOriginal:(source.adjustment?base:(source.flowActive?source.FlowView():source.view.Get()));
         if(!original)throw std::runtime_error("Missing native delivery source.");
-        if(!ordered && !count)return original;
-        const bool normalize=_hdrProfile && !source.adjustment && source.hdrProfile!=_hdrProfile;
+        if(!ordered && !count && !forceNormalize)return original;
+        const int inputProfile=(!overrideOriginal && source.flowActive)?source.flowOutputProfile:source.hdrProfile;
+        const bool normalize=_hdrProfile && !source.adjustment && inputProfile!=_hdrProfile;
         // Stable size-keyed workspaces avoid reallocating on every layer of
         // every frame. All sizes share one hard resident scratch budget.
         DeliveryScratch* workspace=nullptr;
@@ -3102,7 +3110,7 @@ class Compositor {
             if(!workspace->normalized.texture)
                 InitTarget(workspace->normalized,false,DXGI_FORMAT_R16G16B16A16_FLOAT,width,height);
             std::array<Float4,22> conversion{};
-            conversion[8]=Float4{static_cast<float>(source.hdrProfile),static_cast<float>(_hdrProfile),
+            conversion[8]=Float4{static_cast<float>(inputProfile),static_cast<float>(_hdrProfile),
                 _hdrNominalPeak,_hdrSdrWhite};
             _context->UpdateSubresource(_constants.Get(),0,nullptr,conversion.data(),0,0);
             _context->PSSetConstantBuffers(0,1,_constants.GetAddressOf());
@@ -3137,7 +3145,8 @@ class Compositor {
         _context->UpdateSubresource(_constants.Get(),0,nullptr,header.data(),0,0);
         _context->PSSetConstantBuffers(0,1,_constants.GetAddressOf());
         _context->PSSetSamplers(0,1,_sampler.GetAddressOf());
-        ID3D11ShaderResourceView* inputs[]={nullptr,filtered,nullptr,_maskGeometryView.Get(),original};
+        auto* maskBase=source.flowBaseActive && !overrideOriginal?source.flow->BaseView():original;
+        ID3D11ShaderResourceView* inputs[]={nullptr,filtered,nullptr,_maskGeometryView.Get(),maskBase};
         _context->PSSetShaderResources(0,5,inputs);
         _context->OMSetRenderTargets(1,workspace->mask.target.GetAddressOf(),nullptr);
         _context->Draw(3,0);
@@ -3235,7 +3244,7 @@ class Compositor {
         auto* coverage=(_hdrProfile || delivery)?nullptr:PrepareMask(params,header,count);
         header[9].w=(_hdrProfile && _deliveryMode)?(_transparent?1.0f:0.0f):(coverage?1.0f:0.0f);
         if(_hdrProfile && _deliveryMode)
-            header[8]=Float4{static_cast<float>((hdrAdjustment || count || params.advancedColour.w>.5f)?_hdrProfile:source.hdrProfile),static_cast<float>(_hdrProfile),
+            header[8]=Float4{static_cast<float>((hdrAdjustment || count || params.advancedColour.w>.5f)?_hdrProfile:(source.flowActive?source.flowOutputProfile:source.hdrProfile)),static_cast<float>(_hdrProfile),
                 _hdrNominalPeak,_hdrSdrWhite};
         _context->OMSetRenderTargets(1,output.target.GetAddressOf(),nullptr);
         _context->PSSetShader(_ps.Get(),nullptr,0);
@@ -3246,7 +3255,7 @@ class Compositor {
         ID3D11ShaderResourceView* resources[]={
             below.view.Get(),layerView,coverage,
             count && !coverage && !delivery?_maskGeometryView.Get():nullptr,
-            params.advancedColour.w>.5f && !source.adjustment && !delivery?(source.flowActive?source.FlowView():source.view.Get()):nullptr};
+            params.advancedColour.w>.5f && !source.adjustment && !delivery?(source.flowBaseActive?source.flow->BaseView():(source.flowActive?source.FlowView():source.view.Get())):nullptr};
         _context->PSSetShaderResources(0,5,resources);
         _context->Draw(3,0);
         ID3D11ShaderResourceView* nulls[]={nullptr,nullptr,nullptr,nullptr,nullptr};
@@ -4003,7 +4012,7 @@ public:
             _identityFresh.fill(false);
             for(int i=0;i<Count();++i) {
                 auto& source=*_sources[i];
-                source.flowActive=false;source.flowSingle=false;
+                source.flowActive=false;source.flowSingle=false;source.flowBaseActive=false;source.flowOutputProfile=source.hdrProfile;
                 if(!active[i] || layers[i].additional.w<3 || MemoryPressured())source.DropFlow();
             }
             for(int i=0;i<Count();++i)if(active[i]) {
@@ -4194,12 +4203,18 @@ public:
                             double cachedSecond=cachedFirst>=0?source.flowSecond:-1;
                             source.flowFirst=source.flowSecond=-1;
                             const double target=times[i];
+                            const bool mixedExposure=blurMode && _hdrProfile && source.hdrProfile!=_hdrProfile;
+                            bool effectMask=false;
+                            for(int mask=0;mask<std::clamp(static_cast<int>(layers[i].operation.z),0,4);mask++)
+                                effectMask|=layers[i].maskBank[mask].z==1;
+                            if(blurMode && effectMask && mixedExposure)throw std::runtime_error("Mixed-transfer optical effect mask unsupported.");
                             std::unique_ptr<LayerConstants> prefix;
-                            if(hasPrefix) {
-                                if(prefixCount<0 || prefixCount>32 || layers[i].advancedColour.w!=1 ||
-                                    layers[i].operation.z!=0 || (_hdrProfile && source.hdrProfile!=_hdrProfile))
+                            if(hasPrefix || mixedExposure) {
+                                if(prefixCount<0 || prefixCount>32 || (hasPrefix && layers[i].advancedColour.w!=1))
                                     throw std::runtime_error("Unsupported optical shutter exposure prefix.");
                                 prefix=std::make_unique<LayerConstants>(layers[i]);
+                                prefix->operation.z=0;
+                                if(!hasPrefix)prefix->advancedColour.w=0;
                                 for(int k=prefixCount;k<32;k++)prefix->ordered[k]=LayerConstants::OrderedEffect{};
                                 std::array<bool,32> assigned{};
                                 for(int slot:prefix->flowPrefixSlots)if(slot!=0) {
@@ -4224,7 +4239,7 @@ public:
                                 if(source.exportWidth) {
                                     std::array<Float4,22> header{};
                                     std::memcpy(header.data(),prefix.get(),kHeaderBytes);
-                                    return PrepareDeliveryRaster(source,*prefix,header,0,nullptr,image);
+                                    return PrepareDeliveryRaster(source,*prefix,header,0,nullptr,image,mixedExposure);
                                 }
                                 return OrderedEffects(image,*prefix);
                             };
@@ -4254,8 +4269,9 @@ public:
                             if(accumulate) {
                                 if(!source.flow->HasExposureStorage())
                                     CheckNewScratchBytes(GpuOpticalFlow::ExposureBytes(flowWidth,flowHeight));
-                                source.flow->BeginExposure(_context.Get());
+                                source.flow->BeginExposure(_context.Get(),mixedExposure?static_cast<UINT>(_hdrProfile):static_cast<UINT>(source.hdrProfile));
                             }
+                            ID3D11ShaderResourceView* lastAlpha=nullptr;
                             for(int sample=0;sample<samples;sample++) {
                                 if(!_exportEncoder && !_pngEncoder && !_transparent && std::chrono::steady_clock::now()>=flowFrameDeadline)
                                     throw std::runtime_error("Optical flow preview exceeded its frame budget; use software preview.");
@@ -4326,10 +4342,15 @@ public:
                                     crossedCut=sample>0 && (backwards?previousSample>=midpoint && at<midpoint:
                                         previousSample<midpoint && at>=midpoint);
                                 }
+                                if(blurMode && effectMask && sample==samples-1) {
+                                    if(!source.flow->HasBaseStorage())CheckNewScratchBytes(16ull*flowWidth*flowHeight);
+                                    submitted=true;source.flow->SaveBase(_context.Get(),image);source.flowBaseActive=true;
+                                }
                                 if(prefix) {
                                     submitted=true;
                                     image=applyPrefix(image,(alternate?9:0)+(integrate?sample:8));
                                 }
+                                lastAlpha=image;
                                 if(accumulate) {
                                     // If a sparse sample skipped an entire uncertified
                                     // source interval, discard old exposure conservatively.
@@ -4352,7 +4373,7 @@ public:
                                 }
                             }
                             if(accumulate) {
-                                submitted=true;source.flow->FinishExposure(_context.Get());
+                                submitted=true;source.flow->FinishExposure(_context.Get(),lastAlpha);
                                 fenceAttempted=true;WaitFence();fenceComplete=true;
                                 submitted=false;fenceAttempted=false;fenceComplete=false;
                                 source.flowSingle=false;
@@ -4376,6 +4397,7 @@ public:
                             if(_identityFresh[i] && cachedSecond>cachedFirst) {
                                 source.flowFirst=cachedFirst;source.flowSecond=cachedSecond;
                             }
+                            source.flowOutputProfile=mixedExposure?_hdrProfile:source.hdrProfile;
                             source.flowActive=true;source.repeatableFrame=false;
                             source.scrubPts=std::numeric_limits<int64_t>::min();
                             continue;
