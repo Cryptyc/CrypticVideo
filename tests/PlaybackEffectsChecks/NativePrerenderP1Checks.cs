@@ -52,7 +52,18 @@ internal static class NativePrerenderP1Checks
                 throw new InvalidOperationException("Export did not preempt decoder preparation.");
         }
         using (var again = admission.TryBeginPreviewPreparation() ??
-            throw new InvalidOperationException("Cancelled preparation did not release admission.")) { }
+            throw new InvalidOperationException("Cancelled preparation did not release admission."))
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var explicitRender = admission.AcquireAsync(GpuWorkloadAdmission.Work.ExplicitRender, timeout.Token);
+            if (!again.Token.IsCancellationRequested || explicitRender.IsCompleted ||
+                admission.TryBeginPreviewPreparation() is not null)
+                throw new InvalidOperationException("Explicit render did not preempt or wait for reservation retirement.");
+            again.Dispose();
+            using var renderLease = explicitRender.GetAwaiter().GetResult();
+            if (admission.TryBeginPreviewPreparation() is not null)
+                throw new InvalidOperationException("Lookahead bypassed admitted explicit render.");
+        }
         var scene = Scene("original.mp4");
         var original = scene.Clips[0];
         var window = ClipIntermediateRender.Plan(scene, "selected", .4, 10);
