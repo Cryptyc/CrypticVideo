@@ -529,6 +529,22 @@ internal static class GpuAdvancedContractTests
                         Math.Abs(64+876*HdrScopeMath.SdrNeutralToHdr(patch.Signal,203,true)-patch.Hlg)<=1,
                         "SDR display-gamma conversion matches neutral zscale fixture");
                 }
+                // Saturated Rec.709 primaries after linear Rec.2020 conversion,
+                // measured against the 203-nit zscale reference.
+                foreach(var primary in new (double R,double G,double B,int Y,int U,int V)[]
+                    {(.627404,.069097,.016391,401,405,687),
+                     (.329283,.919540,.088013,646,350,446),
+                     (.043313,.011362,.895595,239,765,537)})
+                {
+                    double r=HdrScopeMath.ReferenceSignalFromNits(primary.R*203,true);
+                    double g=HdrScopeMath.ReferenceSignalFromNits(primary.G*203,true);
+                    double b=HdrScopeMath.ReferenceSignalFromNits(primary.B*203,true);
+                    double y=.2627*r+.678*g+.0593*b;
+                    Require(Math.Abs(64+876*y-primary.Y)<=1 &&
+                        Math.Abs(512+896*(b-y)/(2*(1-.0593))-primary.U)<=1 &&
+                        Math.Abs(512+896*(r-y)/(2*(1-.2627))-primary.V)<=1,
+                        "HLG saturated primaries require the component-wise reference transfer");
+                }
                 bool mismatchRejected=false;
                 try { GpuCompositePlan.BuildHdrMonitor(sequence, new[]{new MediaAsset {
                     FilePath=hdrPath, HasVideo=true, Width=1920, Height=1080,
