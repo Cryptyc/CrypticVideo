@@ -31,7 +31,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
     private async Task PlayContinuouslyAsync(RenderSequence sequence, double start,
         PreviewDecodeMode mode, int generation, bool gpuFirst, CancellationToken token,
         double? endAt, RealtimeAudioMix? realtimeMix, bool streamVst3, bool loop, Vst3LiveControls? vstControls,
-        AudioGraphAdmission.Lease admission)
+        AudioGraphAdmission.Lease admission, NativeCachePlayback? rolling)
     {
         var playbackEnd = endAt ?? sequence.DurationSeconds;
         var strictAudio = endAt.HasValue;
@@ -74,12 +74,12 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         // allocations, no software video FFmpeg process or frame pipe).
         var videoWorker = loop
             ? Task.Run(() => ProduceLoopVideoAsync(sequence, origin, mode, generation,
-                gpuFirst, channel.Writer, videoCancellation.Token, playbackEnd))
+                gpuFirst, channel.Writer, videoCancellation.Token, playbackEnd, rolling))
             : gpuFirst
                 ? Task.Run(() => ProduceGpuFrameTimesAsync(sequence, origin,
                     generation, channel.Writer, videoCancellation.Token, playbackEnd))
                 : Task.Run(() => ProduceVideoAsync(sequence, origin,
-                    mode, generation, channel.Writer, videoCancellation.Token, playbackEnd));
+                    mode, generation, channel.Writer, videoCancellation.Token, playbackEnd, rolling));
 
         // A truly video-only (or completely muted) timeline needs neither
         // an FFmpeg audio mixer nor a WaveOut device. Driving its playhead
@@ -297,7 +297,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                     if (shownFrames == 0 || late < .095)
                     {
                         using var present = RendererProfiler.Measure("Frame delivery to UI");
-                        if (gpuFirst)
+                        if (frame.Pixels.Length == 0)
                         {
                             // The native compositor owns all GPU surfaces. A
                             // false result means the bounded GPU pool was busy;
@@ -351,7 +351,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                 }
                 finally
                 {
-                    if (!gpuFirst) ArrayPool<byte>.Shared.Return(frame.Pixels);
+                    if (frame.Pixels.Length != 0) ArrayPool<byte>.Shared.Return(frame.Pixels);
                 }
               }
 
@@ -448,7 +448,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
             catch (Exception ex) { DiagnosticsLog.LogIgnored("Timeline audio producer", ex); }
 
             while (channel.Reader.TryRead(out var frame))
-                if (!gpuFirst) ArrayPool<byte>.Shared.Return(frame.Pixels);
+                if (frame.Pixels.Length != 0) ArrayPool<byte>.Shared.Return(frame.Pixels);
 
             try { output?.Stop(); } catch (Exception ex) { DiagnosticsLog.LogIgnored("Timeline audio device stop", ex); }
             output?.Dispose();
@@ -506,7 +506,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
 
     private async Task ProduceLoopVideoAsync(RenderSequence sequence, double origin,
         PreviewDecodeMode mode, int generation, bool gpuFirst,
-        ChannelWriter<PreviewFrame> writer, CancellationToken token, double playbackEnd)
+        ChannelWriter<PreviewFrame> writer, CancellationToken token, double playbackEnd,
+        NativeCachePlayback? rolling)
     {
         try
         {
@@ -519,7 +520,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                     ? Task.Run(() => ProduceGpuFrameTimesAsync(sequence, origin, generation,
                         queue.Writer, passCancel.Token, playbackEnd))
                     : Task.Run(() => ProduceVideoAsync(sequence, origin, mode, generation,
-                        queue.Writer, passCancel.Token, playbackEnd));
+                        queue.Writer, passCancel.Token, playbackEnd, rolling));
                 var count = 0;
                 try
                 {
@@ -532,7 +533,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                         }
                         catch
                         {
-                            if (!gpuFirst) ArrayPool<byte>.Shared.Return(frame.Pixels);
+                            if (frame.Pixels.Length != 0) ArrayPool<byte>.Shared.Return(frame.Pixels);
                             throw;
                         }
                     }
@@ -548,7 +549,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                     finally
                     {
                         while (queue.Reader.TryRead(out var frame))
-                            if (!gpuFirst) ArrayPool<byte>.Shared.Return(frame.Pixels);
+                            if (frame.Pixels.Length != 0) ArrayPool<byte>.Shared.Return(frame.Pixels);
                     }
                 }
             }
@@ -583,7 +584,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
 
     private async Task ProduceVideoAsync(RenderSequence sequence, double start,
         PreviewDecodeMode mode, int generation,
-        ChannelWriter<PreviewFrame> writer, CancellationToken token, double playbackEnd)
+        ChannelWriter<PreviewFrame> writer, CancellationToken token, double playbackEnd,
+        NativeCachePlayback? rolling = null)
     {
         try
         {
@@ -593,6 +595,23 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
             while (!token.IsCancellationRequested &&
                    SequenceTimecode.FrameAt(position, rate) < endFrame)
             {
+                // Native spans contribute timestamp tokens only. Software
+                // windows and cache reads are bounded to the exact fallback
+                // span, so no duplicate decoder or BGRA pipe runs for GPU frames.
+                var first = SequenceTimecode.FrameAt(position, rate);
+                var span = rolling?.SpanAtFrame(first);
+                var spanEnd = span is null ? endFrame : Math.Min(endFrame, span.End);
+                if (span?.Plan is not null)
+                {
+                    for (var frame = first; frame < spanEnd; frame++)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        await writer.WriteAsync(new PreviewFrame(generation, Array.Empty<byte>(),
+                            SequenceTimecode.SecondsAt(frame, rate)), token);
+                    }
+                    position = SequenceTimecode.SecondsAt(spanEnd, rate);
+                    continue;
+                }
                 // Cached tiles are frame-accurate, lossless FFV1. Prefer
                 // them to rebuilding FFmpeg's full multi-input effect graph.
                 // Failed cache reads invalidate the tile and resume live.
@@ -601,14 +620,14 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                         out var frameOffset) && segment is not null)
                 {
                     var frames = Math.Min(segment.FrameCount - frameOffset,
-                        checked((int)Math.Min(int.MaxValue, endFrame - SequenceTimecode.FrameAt(position, rate))));
+                        checked((int)Math.Min(int.MaxValue, spanEnd - SequenceTimecode.FrameAt(position, rate))));
                     RendererProfiler.CacheHit();
                     var played = await ProduceCachedFramesAsync(cache,
                         segment, frameOffset, position, frames, generation,
                         writer, token);
                     if (played > 0)
                         position = SequenceTimecode.SecondsAt(SequenceTimecode.FrameAt(position, rate) + played, rate);
-                    if (played == frames || SequenceTimecode.FrameAt(position, rate) >= endFrame) continue;
+                    if (played == frames || SequenceTimecode.FrameAt(position, rate) >= spanEnd) continue;
                     // Any usable prefix was already sent to the audio-clock
                     // queue; pick up at exactly the next uncached frame.
                 }
@@ -621,7 +640,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                     windowSeconds = ahead.SecondsUntilNextReady(
                         sequence, position, windowSeconds);
                 var window = TimelinePreviewGraph.Slice(sequence, position,
-                    Math.Min(windowSeconds, playbackEnd - position));
+                    Math.Min(windowSeconds, SequenceTimecode.SecondsAt(spanEnd, rate) - position));
                 var expectedFrames = SequenceTimecode.VideoFrameCount(window.DurationSeconds, rate);
                 var frameIndex = 0;
                 var cuda = mode == PreviewDecodeMode.Auto &&
