@@ -120,14 +120,45 @@ internal sealed class NativeGpuCompositor : IDisposable
     // with its evaluated uniforms, never the mutable current UI plan.
     internal bool SupportsRollingRebinding => _api.SupportsRollingRebinding;
 
-    internal int ApplySourcePaths(IReadOnlyList<string> paths, bool rolling = false, NativeGpuCompositor? prepared = null)
+    internal sealed class DecoderReservation : IDisposable
+    {
+        private readonly Api _api;
+        private IntPtr _handle;
+        internal IntPtr Handle => _handle;
+        private DecoderReservation(Api api, IntPtr handle) { _api = api; _handle = handle; }
+        internal static DecoderReservation Open(int width, int height)
+        {
+            GpuWorkloadAdmission.Shared.RequireNativeGpu();
+            var api = Api.Current;
+            var handle = api.OpenReservation(width, height);
+            if (handle == IntPtr.Zero) throw new InvalidOperationException("Cannot create native decoder reservation.");
+            return new DecoderReservation(api, handle);
+        }
+        internal void Prepare(string path, double time, bool strict)
+        {
+            if (_handle == IntPtr.Zero) throw new ObjectDisposedException(nameof(DecoderReservation));
+            GpuWorkloadAdmission.Shared.RequireNativeGpu();
+            _api.AddReservation(_handle, path, time, strict);
+        }
+        public void Dispose() => DisposeUnpooled();
+        internal void DisposeUnpooled()
+        {
+            var handle = Interlocked.Exchange(ref _handle, IntPtr.Zero);
+            if (handle != IntPtr.Zero) _api.CloseReservation(handle);
+        }
+    }
+
+    internal int ApplySourcePaths(IReadOnlyList<string> paths, bool rolling = false,
+        NativeGpuCompositor? prepared = null, DecoderReservation? reservation = null)
     {
         if (_handle == IntPtr.Zero)
             throw new ObjectDisposedException(nameof(NativeGpuCompositor));
         if (rolling)
         {
-            if (prepared is null && _sourcePaths.SequenceEqual(paths, StringComparer.OrdinalIgnoreCase)) return 0;
-            int transferred = _api.RebindSources(_handle, paths, prepared?._handle ?? IntPtr.Zero);
+            if (prepared is null && reservation is null &&
+                _sourcePaths.SequenceEqual(paths, StringComparer.OrdinalIgnoreCase)) return 0;
+            int transferred = _api.RebindSources(_handle, paths, prepared?._handle ?? IntPtr.Zero,
+                reservation?.Handle ?? IntPtr.Zero);
             if (transferred < 0)
                 throw new InvalidOperationException("Native rolling source rebind failed: " + _api.Error(_handle));
             _sourcePaths = paths.ToArray();
@@ -396,7 +427,7 @@ internal sealed class NativeGpuCompositor : IDisposable
 
     private sealed class Api
     {
-        private const uint ExpectedAbi = 20;
+        private const uint ExpectedAbi = 21;
         private static readonly Lazy<Api> Loader =
             new(OpenExports, LazyThreadSafetyMode.ExecutionAndPublication);
         private readonly AbiDelegate _abi;
@@ -515,8 +546,24 @@ internal sealed class NativeGpuCompositor : IDisposable
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate int RebindPreparedDelegate(IntPtr handle, IntPtr paths, int count, IntPtr prepared);
         private readonly RebindPreparedDelegate? _rebindPrepared;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate IntPtr ReservationOpenDelegate(int width, int height);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
+        private delegate int ReservationAddDelegate(IntPtr handle,
+            [MarshalAs(UnmanagedType.LPWStr)] string path, double time, int strict);
+        private readonly ReservationOpenDelegate _reservationOpen;
+        private readonly ReservationAddDelegate _reservationAdd;
+        private readonly CloseDelegate _reservationClose;
+        private readonly RebindPreparedDelegate _rebindReservation;
+        internal IntPtr OpenReservation(int width, int height) => _reservationOpen(width, height);
+        internal void AddReservation(IntPtr handle, string path, double time, bool strict)
+        {
+            if (_reservationAdd(handle, path, time, strict ? 1 : 0) != 0)
+                throw new InvalidOperationException("Decoder reservation open, memory or boundary preparation failed.");
+        }
+        internal void CloseReservation(IntPtr handle) => _reservationClose(handle);
         internal bool SupportsRollingRebinding => _rebindSources is not null && _rebindPrepared is not null;
-        internal int RebindSources(IntPtr handle, IReadOnlyList<string> paths, IntPtr prepared)
+        internal int RebindSources(IntPtr handle, IReadOnlyList<string> paths, IntPtr prepared, IntPtr reservation)
         {
             if (_rebindSources is null || paths.Count is < 1 or > GpuCompositePlan.MaximumStages)
                 return -1;
@@ -527,6 +574,8 @@ internal sealed class NativeGpuCompositor : IDisposable
                 foreach (var path in paths) strings.Add(Marshal.StringToHGlobalUni(path));
                 array = Marshal.AllocHGlobal(IntPtr.Size * strings.Count);
                 Marshal.Copy(strings.ToArray(), 0, array, strings.Count);
+                if (reservation != IntPtr.Zero)
+                    return _rebindReservation(handle, array, strings.Count, reservation);
                 return prepared != IntPtr.Zero && _rebindPrepared is not null
                     ? _rebindPrepared(handle, array, strings.Count, prepared)
                     : _rebindSources(handle, array, strings.Count);
@@ -616,7 +665,11 @@ internal sealed class NativeGpuCompositor : IDisposable
             if (_abi() != ExpectedAbi)
                 throw new NotSupportedException(
                     "GPU compositor ABI mismatch. Rebuild the native GPU DLL " +
-                    "with -p:BuildNativeGpuDecoder=true (strict cached PTS ABI 20).");
+                    "with -p:BuildNativeGpuDecoder=true (decoder-only reservation ABI 21).");
+            _reservationOpen = Get<ReservationOpenDelegate>("cv_reservation_open");
+            _reservationAdd = Get<ReservationAddDelegate>("cv_reservation_add");
+            _reservationClose = Get<CloseDelegate>("cv_reservation_close");
+            _rebindReservation = Get<RebindPreparedDelegate>("cv_composite_rebind_reservation");
             _open = Get<OpenDelegate>("cv_composite_open");
             if (NativeLibrary.TryGetExport(dll, "cv_composite_open_alpha", out var openAlpha))
                 _openAlpha = Marshal.GetDelegateForFunctionPointer<OpenDelegate>(openAlpha);
