@@ -85,6 +85,18 @@ internal static class HdrScopeMath
         return Math.Clamp(nominalPeak*Math.Pow(scene,gamma),0,10000);
     }
 
+    // Independent neutral-patch contract for zscale's display-referred
+    // conversion, not the adjustable HLG monitor OOTF.
+    internal static double SdrNeutralToHdr(double signal,int sdrWhite,bool hlg)
+    {
+        if(!double.IsFinite(signal) || sdrWhite is <80 or >300)
+            throw new ArgumentOutOfRangeException();
+        double nits=sdrWhite*Math.Pow(Math.Clamp(signal,0,1),2.4);
+        if(!hlg)return NitsToPq(nits);
+        double scene=Math.Pow(nits/1000,1/1.2);
+        return scene<=1d/12?Math.Sqrt(3*scene):.17883277*Math.Log(12*scene-.28466892)+.55991073;
+    }
+
     internal static double PqToNits(double pq)
     {
         if (!double.IsFinite(pq)) throw new ArgumentOutOfRangeException(nameof(pq));
