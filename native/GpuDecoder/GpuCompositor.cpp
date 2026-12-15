@@ -52,6 +52,7 @@ extern "C" {
 int __cdecl cv_gpu_open_compositor(const wchar_t*, int, int, void**) noexcept;
 int __cdecl cv_gpu_open_hdr_compositor(const wchar_t*,int,int,int,void**) noexcept;
 int __cdecl cv_gpu_open_export_compositor(const wchar_t*,int,int,int,void**) noexcept;
+int __cdecl cv_gpu_open_mixed_hdr_source(const wchar_t*,int,int,int,void**) noexcept;
 int __cdecl cv_gpu_decode(void*, double, int, double*, int*) noexcept;
 int __cdecl cv_gpu_decode_export(void*, double, int, double*, int*) noexcept;
 int __cdecl cv_gpu_decode_scrub(void*,double,int,double*,int*,int,int64_t*) noexcept;
@@ -821,13 +822,42 @@ float4 PSHdr(VSOut i):SV_TARGET {
 // matrix is affine, so source-over in this space matches YUV source-over
 // apart from bounded 10-bit rounding/chroma reconstruction. No EOTF or
 // OETF is applied here; FP16 preserves intermediate code precision.
+float3 HlgDisplayLinear(float3 signal,float nominalPeak);
+float3 LinearHlg(float3 rgb,float nominalPeak) {
+    const float a=.17883277,b=.28466892,c=.55991073;
+    float gamma=1.2+.42*log10(max(nominalPeak*10.0,.001));
+    float3 display=saturate(rgb/max(nominalPeak,1e-6));
+    float lum=dot(display,float3(.2627,.6780,.0593));
+    float3 scene=saturate(display*pow(max(lum,1e-8),1.0/gamma-1.0));
+    return saturate(lerp(sqrt(3.0*scene),a*log(max(12.0*scene-b,1e-8))+c,step(1.0/12.0,scene)));
+}
+// Conversion is source-specific and occurs once, before source-over in the
+// declared project signal space. Never convert the same transfer twice.
+float3 HdrSourceSignal(float3 signal) {
+    int source=(int)Additional.x, working=(int)Additional.y;
+    if(source==working)return signal;
+    float3 light;
+    if(source==0) {
+        signal=saturate(signal);
+        float3 rec709=lerp(signal/4.5,pow((signal+.099)/1.099,1.0/.45),step(.081,signal));
+        light=float3(dot(rec709,float3(.627404,.329283,.043313)),
+            dot(rec709,float3(.069097,.919540,.011362)),
+            dot(rec709,float3(.016391,.088013,.895595)))*Additional.w;
+    } else if(source==1)light=PqLinear(signal);
+    else light=HlgDisplayLinear(signal,Additional.z);
+    return working==1?LinearPq(light):LinearHlg(light,Additional.z);
+}
 float4 PSHdrDelivery(VSOut i):SV_TARGET {
     float3 base=BaseImage.Sample(LinearSampler,i.uv).rgb;
     float2 sourceUV;
     float alpha;
     if(!DeliveryUV(i.uv,sourceUV,alpha))return float4(base,1);
-    float3 top=LayerImage.Sample(LinearSampler,sourceUV).rgb;
-    return float4(lerp(base,top,saturate(Grade.x)*alpha),1);
+    float4 sourcePixel=LayerImage.Sample(LinearSampler,sourceUV);
+    float3 top=HdrSourceSignal(sourcePixel.rgb);
+    // hue=s=0 is neutral Rec.2020 chroma, not linear-light luminance.
+    if(SpatialEffects.z>.5)top=dot(top,float3(.2627,.6780,.0593)).xxx;
+    float coverage=Operation.z>0?sourcePixel.a:1;
+    return float4(lerp(base,top,saturate(Grade.x)*alpha*coverage),1);
 }
 // Viewer-only shoulder on absolute linear Rec.2020 light. Preserve RGB
 // ratios; scope and export textures remain untouched. Use the reported
@@ -1236,7 +1266,7 @@ struct Source {
     int64_t scrubPts=std::numeric_limits<int64_t>::min();
     bool adjustment{};
     bool still{};
-    int exportWidth{},exportHeight{};
+    int exportWidth{},exportHeight{},hdrProfile{};
     ComPtr<ID3D11Texture2D> texture;
     ComPtr<ID3D11ShaderResourceView> view;
     ComPtr<IDXGIKeyedMutex> mutex;
@@ -1383,6 +1413,8 @@ class Compositor {
     ComPtr<ID3D11PixelShader> _ps, _maskPs, _stackPs, _deliveryMaskPs;
     int _hdrProfile{};
     bool _deliveryMode{};
+    bool _mixedHdrSources{};
+    float _hdrNominalPeak=.1f,_hdrSdrWhite=.0203f;
     const bool _transparent;
     ComPtr<IDXGISwapChain4> _hdrSwap;
     HWND _hdrWindow{};
@@ -1562,7 +1594,7 @@ class Compositor {
             reinterpret_cast<void**>(source.texture.GetAddressOf())),
             "Decoder and GPU compositor devices cannot share D3D11 textures");
         D3D11_TEXTURE2D_DESC desc{}; source.texture->GetDesc(&desc);
-        if(desc.Format!=(_hdrProfile?DXGI_FORMAT_R10G10B10A2_UNORM:DXGI_FORMAT_B8G8R8A8_UNORM) ||
+        if(desc.Format!=(source.hdrProfile?DXGI_FORMAT_R10G10B10A2_UNORM:DXGI_FORMAT_B8G8R8A8_UNORM) ||
            desc.Width!=static_cast<UINT>(source.exportWidth?source.exportWidth:_width) ||
            desc.Height!=static_cast<UINT>(source.exportHeight?source.exportHeight:_height))
             throw std::runtime_error("Decoder output format or dimensions do not match compositor.");
@@ -1598,8 +1630,12 @@ class Compositor {
         if(source.exportWidth) {
             // Dedicated stretched output has a different semantic identity
             // from the viewer's fitted decoder. It must never enter its pool.
-            if(cv_gpu_open_export_compositor(source.path.c_str(),source.exportWidth,
-                source.exportHeight,_hdrProfile,&source.decoder)!=0)
+            const int opened=_mixedHdrSources?
+                cv_gpu_open_mixed_hdr_source(source.path.c_str(),source.exportWidth,
+                    source.exportHeight,source.hdrProfile,&source.decoder):
+                cv_gpu_open_export_compositor(source.path.c_str(),source.exportWidth,
+                    source.exportHeight,source.hdrProfile,&source.decoder);
+            if(opened!=0)
                 throw std::runtime_error("Cannot open dedicated GPU delivery raster.");
             BindDecoder(source);
             VerifySource(source);
@@ -2610,10 +2646,8 @@ class Compositor {
 
     ID3D11ShaderResourceView* PrepareDeliveryRaster(const Source& source,const LayerConstants& params,
         std::array<Float4,22> header,int count) {
-        if(_hdrProfile) {
-            if(count || params.advancedColour.w!=0)throw std::runtime_error("HDR source effects unsupported.");
-            return source.view.Get();
-        }
+        if(_hdrProfile && params.advancedColour.w!=0)
+            throw std::runtime_error("HDR ordered source effects unsupported.");
         const int width=source.exportWidth,height=source.exportHeight;
         const bool ordered=params.advancedColour.w>.5f;
         if(!ordered && !count)return source.view.Get();
@@ -2623,7 +2657,7 @@ class Compositor {
         uint64_t resident=0;
         for(auto& entry:_deliveryScratch) {
             if(entry.width==width && entry.height==height)workspace=&entry;
-            const uint64_t bytes=uint64_t(entry.width)*entry.height*4;
+            const uint64_t bytes=uint64_t(entry.width)*entry.height*(_hdrProfile?8:4);
             for(const auto& texture:entry.effects)if(texture.texture)resident+=bytes;
             if(entry.mask.texture)resident+=bytes;
         }
@@ -2631,7 +2665,7 @@ class Compositor {
             workspace=&entry; entry.width=width; entry.height=height; break;
         }
         if(!workspace)throw std::runtime_error("Delivery scratch table exhausted.");
-        const uint64_t bytes=uint64_t(width)*height*4;
+        const uint64_t bytes=uint64_t(width)*height*(_hdrProfile?8:4);
         const int required=ordered?OrderedScratchRequired(params):0;
         uint64_t missing=count && !workspace->mask.texture?bytes:0;
         for(int k=0;k<required;k++)if(!workspace->effects[k].texture)missing+=bytes;
@@ -2648,7 +2682,7 @@ class Compositor {
         if(!count)return filtered;
         if(!workspace->mask.texture) {
             CheckNewScratchBytes(bytes);
-            InitTarget(workspace->mask,false,DXGI_FORMAT_B8G8R8A8_UNORM,width,height);
+            InitTarget(workspace->mask,false,_hdrProfile?DXGI_FORMAT_R16G16B16A16_FLOAT:DXGI_FORMAT_B8G8R8A8_UNORM,width,height);
         }
         if(!_deliveryMaskPs) {
             static const auto bytecode=CompileShader("PSDeliveryMask","ps_4_0");
@@ -2738,6 +2772,9 @@ class Compositor {
         }
         auto* coverage=(_hdrProfile || delivery)?nullptr:PrepareMask(params,header,count);
         header[9].w=coverage?1.0f:0.0f;
+        if(_hdrProfile && _deliveryMode)
+            header[8]=Float4{static_cast<float>(source.hdrProfile),static_cast<float>(_hdrProfile),
+                _hdrNominalPeak,_hdrSdrWhite};
         _context->OMSetRenderTargets(1,output.target.GetAddressOf(),nullptr);
         _context->PSSetShader(_ps.Get(),nullptr,0);
         _context->UpdateSubresource(_constants.Get(),0,nullptr,header.data(),0,0);
@@ -2759,7 +2796,14 @@ class Compositor {
 
 public:
     explicit Compositor(const wchar_t* const* paths,int count,
-        int width,int height,int profile=0,bool transparent=false,const int* rasters=nullptr):_width(width),_height(height),_hdrProfile(profile),_deliveryMode(rasters!=nullptr),_transparent(transparent) {
+        int width,int height,int profile=0,bool transparent=false,const int* rasters=nullptr,
+        const int* sourceProfiles=nullptr,int nominalPeak=1000,int sdrWhite=203):
+        _width(width),_height(height),_hdrProfile(profile),_deliveryMode(rasters!=nullptr),
+        _mixedHdrSources(sourceProfiles!=nullptr),_hdrNominalPeak(nominalPeak/10000.0f),
+        _hdrSdrWhite(sdrWhite/10000.0f),_transparent(transparent) {
+        if(sourceProfiles && (!profile || !rasters || nominalPeak<400 || nominalPeak>10000 ||
+            sdrWhite<80 || sdrWhite>300))
+            throw std::runtime_error("Invalid mixed HDR delivery colour contract.");
         if(transparent && (profile || count!=1)) throw std::runtime_error("Transparent compositor requires one SDR source.");
         if(profile<0 || profile>2) throw std::runtime_error("Invalid HDR profile");
         if(!paths || count<1 || count>kMaxStages ||
@@ -2803,6 +2847,9 @@ public:
             if(!paths[i])
                 throw std::runtime_error("GPU render plan contains null source path.");
             auto source=std::make_unique<Source>();
+            source->hdrProfile=sourceProfiles?sourceProfiles[i]:profile;
+            if(source->hdrProfile<0 || source->hdrProfile>2)
+                throw std::runtime_error("Invalid HDR source transfer profile.");
             std::wstring path(paths[i]);
             if(rasters) {
                 source->exportWidth=rasters[i*2]; source->exportHeight=rasters[i*2+1];
@@ -3635,7 +3682,7 @@ public:
                 if(acquire!=S_OK)
                     throw std::runtime_error("D3D11VA source mutex was abandoned or unavailable.");
                 source.acquired=true;
-                if((_exportEncoder || _pngEncoder || strictPts || layers[i].advancedColour.w>.5f) && bits!=(_hdrProfile?10:8))
+                if((_exportEncoder || _pngEncoder || strictPts || layers[i].advancedColour.w>.5f) && bits!=(source.hdrProfile?10:8))
                     throw std::runtime_error("Native effect/export source changed from the required bit depth.");
                 // Strict decode validated its tolerance. Loose-clock reuse
                 // is conservative: do not skip a request for an earlier
@@ -3982,11 +4029,12 @@ __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
     // ABI 21 adds lightweight decoder-only reservations.
     return 21;
 }
-static int OpenComposite(const wchar_t* const* paths,int count,int width,int height,int profile,void** result,bool transparent=false,const int* rasters=nullptr) noexcept {
+static int OpenComposite(const wchar_t* const* paths,int count,int width,int height,int profile,void** result,bool transparent=false,const int* rasters=nullptr,
+    const int* sourceProfiles=nullptr,int nominalPeak=1000,int sdrWhite=203) noexcept {
     if(!result) return -1;
     *result=nullptr;
     try {
-        auto context=std::make_unique<Compositor>(paths,count,width,height,profile,transparent,rasters);
+        auto context=std::make_unique<Compositor>(paths,count,width,height,profile,transparent,rasters,sourceProfiles,nominalPeak,sdrWhite);
         *result=context.release();
         gOpenFailure.clear();
         return 0;
@@ -4219,6 +4267,14 @@ __declspec(dllexport) int __cdecl cv_composite_open_delivery(
     const wchar_t* const* paths,int count,int width,int height,int profile,const int* rasters,void** result) noexcept {
     if(!rasters) { if(result)*result=nullptr; return -1; }
     return OpenComposite(paths,count,width,height,profile,result,false,rasters);
+}
+// Additive HDR colour contract. Legacy SDR and matching-profile clients
+// retain their original entry points and wire layout.
+__declspec(dllexport) int __cdecl cv_composite_open_hdr_delivery(
+    const wchar_t* const* paths,int count,int width,int height,int profile,const int* rasters,
+    const int* sourceProfiles,int nominalPeak,int sdrWhite,void** result) noexcept {
+    if(!rasters || !sourceProfiles || !profile) { if(result)*result=nullptr; return -1; }
+    return OpenComposite(paths,count,width,height,profile,result,false,rasters,sourceProfiles,nominalPeak,sdrWhite);
 }
 __declspec(dllexport) int __cdecl cv_composite_export_open(
     void* handle,const wchar_t* path,int hevc,int rateNum,int rateDen,int kbps) noexcept {
