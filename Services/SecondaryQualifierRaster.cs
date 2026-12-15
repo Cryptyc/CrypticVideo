@@ -18,6 +18,19 @@ internal sealed class SecondaryQualifierRaster
             throw new InvalidDataException("Qualifier raster exceeds the bounded 16-bit image size.");
         Width = width; Height = height; _rgba = rgba;
     }
+    internal static bool FitsBudget(MediaAsset asset, SequenceSettings canvas, CanvasFit fit)
+    {
+        if (canvas.Width <= 0 || canvas.Height <= 0 ||
+            (long)canvas.Width * canvas.Height > MaxPixels) return false;
+        if (fit != CanvasFit.Fill) return true;
+        if (asset.Width <= 0 || asset.Height <= 0) return false;
+        var rotate = Math.Abs(asset.RotationDegrees) % 180 == 90;
+        double w = rotate ? asset.Height : asset.Width;
+        double h = rotate ? asset.Width : asset.Height;
+        var scale = Math.Max(canvas.Width / w, canvas.Height / h);
+        // Round upward with margin for FFmpeg's divisible-by-two scaling.
+        return (Math.Ceiling(w * scale) + 2) * (Math.Ceiling(h * scale) + 2) <= MaxPixels;
+    }
     public static async Task<SecondaryQualifierRaster> ReadPamAsync(Stream stream, CancellationToken token)
     {
         // FFmpeg PAM uses a small ASCII header and big-endian samples.

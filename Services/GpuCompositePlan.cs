@@ -464,9 +464,8 @@ internal sealed class GpuCompositePlan
                 e.Kind is StackEffectKind.Vignette or StackEffectKind.LensFlare);
             bool animatedEndpoints = stack.Any(UsesEndpointAnimation);
             var secondaryCount = SecondaryColourSlots.Active(grade).Count();
-            if (secondaryCount != 0 && (!ColorGrade.IsValid(grade) || nativeHdr || preparedByFfmpeg ||
-                !SimpleGrade(grade) ||
-                stack.Length + secondaryCount + stackedSecondaries > 32))
+            if ((secondaryCount != 0 || stackedSecondaries != 0) &&
+                (!ColorGrade.IsValid(grade) || nativeHdr || preparedByFfmpeg || !SimpleGrade(grade)))
                 throw new NotSupportedException("Native secondaries require original SDR, supported upstream primary grade and bounded stack.");
             if (stack.Length + secondaryCount + stackedSecondaries > StackEffectRules.MaxPerClip)
                 throw new NotSupportedException("Expanded native colour-look descriptors exceed the ordered stack budget.");

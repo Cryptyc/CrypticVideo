@@ -25,9 +25,9 @@ public partial class MainWindow
             asset.ColourInfo.Profile != VideoColourSpace.Rec709 ||
             project.ColourSettings.WorkingSpace != VideoColourSpace.Rec709 ||
             asset.SourceSettings.EffectList.Any(e => e.Enabled && !StackEffectRules.IsAudio(e.Kind)) ||
-            clip.IsAdjustmentLayer || !clip.Grade.Enabled)
+            clip.IsAdjustmentLayer || clip.TimeRemap.Enabled || clip.Stabilization.Enabled || !clip.Grade.Enabled)
         {
-            SetStatus("Qualifier source sampling requires enabled grading on online Rec.709 footage without source effects.");
+            SetStatus("Qualifier sampling requires online Rec.709 footage without video source effects, remapping or stabilization.");
             return;
         }
         _secondarySampling = true;
@@ -44,6 +44,8 @@ public partial class MainWindow
             // This is a source-space diagnostic, not a transformed composite.
             // Decode upstream corrections on the source before downsampling.
             var canvas = project.SequenceSettings;
+            if (!SecondaryQualifierRaster.FitsBudget(asset, canvas, clip.Fit))
+                throw new NotSupportedException("Qualifier raster exceeds the 16-megapixel diagnostic budget.");
             var filter = TimelineRenderService.CanvasScale(clip.Fit, canvas.Width, canvas.Height) +
                 ",setsar=1,format=rgba" + ClipEffectFilterBuilder.ColourGrade(asset.SourceSettings.Correction?.ToGrade()) +
                 ClipEffectFilterBuilder.Preset(clip.EffectPreset) + ClipEffectFilterBuilder.ColourGrade(upstream);

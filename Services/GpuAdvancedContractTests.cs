@@ -505,6 +505,17 @@ internal static class GpuAdvancedContractTests
                 catch(NotSupportedException){gradeRefused=true;}
                 Require(gradeRefused,"Live HDR rejects unqualified grading");
                 Require(gradedPlan.Layers[0].OrderedEffects,"HDR delivery retains ordered grade and effect stages");
+                var secondaryHdr = new ColorGrade(Secondary: new SecondaryColourCorrection(HueShift: 120));
+                foreach (var effects in new[] { new ClipEffects(Grade: secondaryHdr),
+                    new ClipEffects(EffectStack: new[] { StackEffectRules.Create(StackEffectKind.ColourLook, secondaryHdr) }) })
+                {
+                    var candidate=Sequence(clip with {Effects=effects}) with {ColourSettings=sequence.ColourSettings};
+                    bool refused=false;
+                    try { GpuCompositePlan.Build(candidate,new[]{asset},nativeHdr:true,
+                        deliveryCanvas:true,deliveryWidth:1920,deliveryHeight:1080); }
+                    catch(NotSupportedException){refused=true;}
+                    Require(refused,"Unqualified base and stacked HDR secondaries must fail closed.");
+                }
                 var hdrAdjustment=adjustment with {Effects=new ClipEffects(
                     Grade:new ColorGrade(Enabled:true,Saturation:.75)),
                     Keyframes=Array.Empty<ClipKeyframe>(),VideoTransition=VideoTransitionKind.None,
