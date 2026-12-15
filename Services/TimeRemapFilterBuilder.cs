@@ -146,7 +146,7 @@ internal static class TimeRemapFilterBuilder
     // the sampled frames. The inclusive final anchor is the first output frame.
     private static string OpticalReverse(RenderClip clip,SequenceFrameRate rate,double seek)
     {
-        long count=SequenceTimecode.FrameAt(clip.Duration,rate);
+        long count=SequenceTimecode.LastExclusive(clip.Duration,rate);
         if(count<1)throw new NotSupportedException("Optical reverse requires at least one output frame.");
         double last=SequenceTimecode.SecondsAt(count-1,rate);
         double minimum=clip.TimeRemap.SourceRange(clip.SourceIn,clip.Duration).Minimum;
