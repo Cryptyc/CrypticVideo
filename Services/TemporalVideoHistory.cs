@@ -17,6 +17,7 @@ internal static class TemporalVideoHistory
             {
                 StackEffectKind.MotionTrails => 4,
                 StackEffectKind.TemporalShutterBlur => 2,
+                StackEffectKind.OpticalFlowMotionBlur => 1,
                 _ => 0
             });
 
