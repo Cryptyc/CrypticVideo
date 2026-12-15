@@ -5,12 +5,7 @@ using CrypticVideo.Models;
 
 namespace CrypticVideo.Services;
 
-/// <summary>
-/// Experimental Windows D3D11/HLSL -> NV12/P010 hardware exporter. The native
-/// video loop never reads back pixels. FFmpeg remains the authoritative
-/// audio mixer, container muxer and production fallback. Only completed,
-/// independently checked output is published.
-/// </summary>
+/// <summary>Bounded parity proof witnesses reported by actual native rendering.</summary>
 internal sealed class FlowParityWitnesses
 {
     private readonly SortedSet<long> _mandatory=new();
@@ -48,6 +43,9 @@ internal sealed class FlowParityWitnesses
     }
 }
 
+/// <summary>Experimental Windows native delivery. Only a tiny cut classifier
+/// result is read back for optical-flow proof; decoded video stays on GPU.
+/// FFmpeg remains the authoritative muxer and independent parity reference.</summary>
 internal static class NativeGpuExportService
 {
     internal const string OptInVariable = "CRYPTICVIDEO_EXPERIMENTAL_NATIVE_GPU_EXPORT";
