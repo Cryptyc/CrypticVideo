@@ -441,12 +441,13 @@ internal sealed class NativeHdrMonitorView : Grid
                                 native.SetScrubCache(true);
                                 native.OpenHdrWindow(hwnd,_colour.HdrPeakNits,_colour.ExportMaxCll,_colour.ExportMaxFall);
                                 native.SetHdrDisplayPolicy(initialReference,initialPeak);
-                                bool presented=false;
-                                if(hasNativeFrame)
-                                {
-                                    PrepareFrame(time);
-                                    presented=native.PresentHdrChecked(0,()=>!cancellation.IsCancellationRequested && Valid()?1:0);
-                                }
+                                // Exercise the swapchain's first render/fence
+                                // allocation even when the initial playhead
+                                // belongs to software. The checked presenter
+                                // recycles the slot without submitting it.
+                                PrepareFrame(hasNativeFrame?time:candidate.HdrCacheWarmTimes().First());
+                                bool presented=native.PresentHdrChecked(0,()=>hasNativeFrame &&
+                                    !cancellation.IsCancellationRequested && Valid()?1:0);
                                 cancellation.ThrowIfCancellationRequested();
                                 var result=(Renderer:native,Plan:candidate,Width:width,Height:height,Presented:presented);
                                 native=null; // ownership transfers only after transaction succeeds
