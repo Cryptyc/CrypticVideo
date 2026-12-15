@@ -105,6 +105,7 @@ internal sealed class GpuCompositePlan
     internal bool ExactFramePlayback { get; }
     public VideoColourSpace NativeHdrProfile { get; }
     private readonly Vector2 _positionSpace;
+    private int _liveLayerCount=-1;
 
     private GpuCompositePlan(IReadOnlyList<GpuCompositeLayer> layers,
         RenderExecutionGraph graph, bool preparedByFfmpeg, VideoColourSpace nativeHdrProfile,
@@ -174,8 +175,34 @@ internal sealed class GpuCompositePlan
             (!c.IsStillImage && !c.IsAdjustmentLayer &&
                 !NativeGpuExportService.IsFrameAligned(c.SourceIn, sequence.FrameRate))))
             throw new NotSupportedException("Unified HDR requires frame-aligned video edits.");
-        return Build(sequence, media, nativeHdr: true, exactFramePlayback: true,
+        var plan=Build(sequence, media, nativeHdr: true, exactFramePlayback: true,
             deliveryCanvas: true, deliveryWidth: width, deliveryHeight: height);
+        // Offline delivery has independent pixel proof. Live monitoring does
+        // not: do not silently display unqualified transfer/effect kernels.
+        foreach(var layer in plan.Layers)
+        {
+            if(layer.IsAdjustment || layer.OrderedEffects || layer.Masks.Count!=0 ||
+                layer.Clip.IsStillImage || layer.Clip.ColourInfo?.Profile!=plan.NativeHdrProfile)
+                throw new NotSupportedException("Live HDR transfer/effects require independent parity qualification; use colour-managed preview or a validated HDR cache.");
+        }
+        return plan;
+    }
+
+    // One bounded compositor owns the HWND for the whole session. Cached
+    // stages replace, rather than overlay, all live stages in their interval.
+    internal static GpuCompositePlan CombineHdrCache(GpuCompositePlan? live,
+        IReadOnlyList<GpuCompositePlan> cached)
+    {
+        if(cached.Count==0)throw new ArgumentException("No cached HDR stages.");
+        var basis=live??cached[0];
+        var layers=(live?.Layers??Array.Empty<GpuCompositeLayer>()).Concat(cached.SelectMany(p=>p.Layers)).ToArray();
+        if(cached.Any(p=>p.NativeHdrProfile!=basis.NativeHdrProfile || p._positionSpace!=basis._positionSpace ||
+                p.Layers.Count!=1 || p.Graph.Snapshot.FrameRate!=basis.Graph.Snapshot.FrameRate) ||
+            layers.Length>MaximumStages || layers.Count(l=>!l.IsAdjustment && !l.Clip.IsStillImage)>MaximumVideoSources ||
+            layers.Sum(l=>l.DeliveryGeometry is {} g?(long)g.RasterWidth*g.RasterHeight:0)>67_108_864)
+            throw new NotSupportedException("HDR cache plus live stages exceed persistent decoder/raster capacity.");
+        return new GpuCompositePlan(layers,basis.Graph,false,basis.NativeHdrProfile,true,basis._positionSpace)
+            { _liveLayerCount=live?.Layers.Count??0 };
     }
 
     public static GpuCompositePlan Build(RenderSequence sequence,
@@ -592,6 +619,9 @@ internal sealed class GpuCompositePlan
             exportIndex = SequenceTimecode.FrameAt(timelineTime,frameRate);
             exportRate = frameRate;
         }
+        bool cachedActive=_liveLayerCount>=0 && exportIndex is { } ci && exportRate is { } cr &&
+            Layers.Skip(_liveLayerCount).Any(l=>ci>=SequenceTimecode.FrameAt(l.Clip.Start,cr) &&
+                ci<SequenceTimecode.FrameAt(l.Clip.Start+l.Clip.Duration,cr));
         var times = new double[Layers.Count];
         var output = new GpuLayerConstants[Layers.Count];
         for (var i = 0; i < Layers.Count; i++)
@@ -615,6 +645,7 @@ internal sealed class GpuCompositePlan
                             (long)Math.Round(clip.SourceIn * rate.Value) + localFrame, rate);
                 }
             }
+            if(cachedActive && i<_liveLayerCount)active=false;
             times[i] = active
                 ? l.IsAdjustment || clip.IsStillImage ? 0 : sourceTime
                 : -1;
