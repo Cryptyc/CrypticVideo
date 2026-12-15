@@ -36,6 +36,7 @@ internal sealed class NativeGpuCompositingSurface : Control
     internal Func<Task>? BeforeReservationCloseForTest { get; set; }
     internal Task ReservationRetirement => Volatile.Read(ref _transferRetirement);
     internal object? PresentedSurfaceForTest => _surface;
+    internal GpuCompositePlan? PresentedRollingPlan { get; private set; }
     internal Func<Task>? BeforeStartupOpenForTest { get; set; }
     private CompositionSurfaceVisual? _visual;
     private ICompositionGpuInterop? _interop;
@@ -83,6 +84,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             InvalidateScopes();
             _lastSubmittedAudioFrame = -1;
         }
+        PresentedRollingPlan = null;
         IsVisible = false;
     }
 
@@ -1237,6 +1239,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             _lastGpuPresentationAt = Stopwatch.GetTimestamp();
             if (audioDeadline)
                 _lastPresentedAudioFrame = scheduledFrame;
+            PresentedRollingPlan = rolling ? _rollingTarget : null;
             FrameSubmitted?.Invoke(timelineTime, result.activeLayers,
                 ++_frames, currentPlan);
             if (currentPlan && stillEpoch==_stillRequestEpoch && scopeMonitorEpoch == _monitorEpoch &&
@@ -1328,6 +1331,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         _latestStillTime = null;
         _lastStillTime = null;
         _rollingTarget = null;
+        PresentedRollingPlan = null;
         _warmedPlan = null;
         _warmCancellation?.Cancel();
         _boundResidencyKnown = false;
