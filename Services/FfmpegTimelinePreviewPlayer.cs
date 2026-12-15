@@ -107,7 +107,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
 
     public int Play(RenderSequence sequence, double start,
         PreviewDecodeMode mode, bool gpuFirst = false, double? endAt = null,
-        bool streamVst3 = false, bool loop = false)
+        bool streamVst3 = false, bool loop = false, NativeCachePlayback? rolling = null)
     {
         Stop();
         // Keep all original clip geometry for source mapping, transitions
@@ -135,7 +135,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             _videoGraph = 0;
             _cancel = cancellation;
             _playing = true;
-            _gpuFirst = gpuFirst;
+            _gpuFirst = gpuFirst || rolling is not null;
             _boundedPlayback = endAt.HasValue;
             _realtimeAudioMix = realtimeMix;
             _vst3LiveControls = vstControls;
@@ -156,7 +156,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
                 limit.CancelAfter(Timeout.InfiniteTimeSpan);
                 AudioGraphAdmission.ObservePlayback();
                 await PlayContinuouslyAsync(sequence, start, mode,
-                    generation, gpuFirst, cancellation.Token, endAt, realtimeMix, streamVst3, loop, vstControls, admission);
+                    generation, gpuFirst, cancellation.Token, endAt, realtimeMix, streamVst3, loop, vstControls, admission, rolling);
             }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
             catch (Exception ex)
