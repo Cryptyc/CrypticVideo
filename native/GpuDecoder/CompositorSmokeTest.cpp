@@ -670,6 +670,21 @@ int wmain(int argc, wchar_t** argv) {
                 exactCapture(4,cold) && warm==cold &&
                 cv_composite_scrub_cache_stats(exact,&videoAfter)==0 &&
                 videoAfter.residentBytes==0;
+            p.additional.w=3;
+            const auto flowCapture=[&](int frame,float phase,std::vector<unsigned char>& pixels) {
+                p.ordered[31].flags={30,1,phase,0};
+                return exactCapture(frame,pixels);
+            };
+            // Actual decoder -> private frame pair -> flow -> compositor.
+            pass=pass && flowCapture(4,.5f,warm) && flowCapture(4,.25f,temporary) &&
+                flowCapture(4,.5f,cold) && warm==cold &&
+                flowCapture(9,.5f,temporary) && flowCapture(4,.5f,cold) && warm==cold &&
+                cv_composite_trim_paused(exact,&evictions)==0 &&
+                flowCapture(4,.5f,cold) && warm==cold;
+            pass=pass && flowCapture(4,0,warm);
+            p.additional.w=2;p.ordered[31].flags={};
+            pass=pass && exactCapture(4,cold) && warm==cold;
+            if(pass)std::puts("GPU optical flow decoder pair, phase, seek, trim and endpoint parity PASSED.");
             cv_composite_close(exact);
             if(pass) {
                 // A fixed lower strict-clock source remains reusable when
