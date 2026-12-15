@@ -59,7 +59,7 @@ internal static class NativeGpuPrerender
             c.NestedSequence is not null || c.PreviewVideoPath is not null ||
             c.PreviewIntermediate is not null ||
             (c.TimeRemap.Enabled && (!GpuOpticalFlowTiming.Enabled || c.TimeRemap.FrameInterpolation!=TimeRemapInterpolation.OpticalFlow)) ||
-            c.StableVideoClock || c.Keyframes.Count != 0 ||
+            (c.StableVideoClock && !GpuOpticalFlowTiming.WantsFlow(c)) || c.Keyframes.Count != 0 ||
             c.Effects.Grade is { Enabled: true, IsNeutral: false } ||
             c.Effects.EffectPreset is not (ClipEffectPreset.None or ClipEffectPreset.Grayscale) ||
             c.BlendMode != ClipBlendMode.Normal || c.CaptionText is not null ||
@@ -72,7 +72,7 @@ internal static class NativeGpuPrerender
             (c.SoftwareEffectStack ?? c.Effects.EffectStack)?.Any(e => e.Enabled) == true ||
             !NativeGpuExportService.IsFrameAligned(c.Start, slice.FrameRate) ||
             !NativeGpuExportService.IsFrameAligned(c.Duration, slice.FrameRate) ||
-            !NativeGpuExportService.IsFrameAligned(c.SourceIn, slice.FrameRate))) return null;
+            (!GpuOpticalFlowTiming.WantsFlow(c) && !NativeGpuExportService.IsFrameAligned(c.SourceIn, slice.FrameRate)))) return null;
         return slice with { Clips = slice.Clips.Select(c => c with
         {
             HasAudio = false, SoftwareEffectStack = null, SoftwareEffectTimeOffset = 0
