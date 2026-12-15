@@ -531,7 +531,9 @@ public partial class MainWindow
 
     /// <summary>Paused native preview also seeks on GPU without invoking the
     /// software still decoder. An occupied/lost pool falls back to FFmpeg.</summary>
-    private bool TryPresentGpuStill()
+    private bool TryPresentGpuStill() => TryPresentGpuStill(0);
+
+    private bool TryPresentGpuStill(long requestStarted)
     {
         if (_closing || _playingRequested || _project.Clips.Count == 0)
             return false;
@@ -558,7 +560,7 @@ public partial class MainWindow
             _gpuCompositeSurface.HideRollingFallback();
             return false;
         }
-        if (!_gpuCompositeSurface.RequestStillTime(time))
+        if (!_gpuCompositeSurface.RequestStillTime(time, requestStarted))
             return false;
         // In rolling mode retain the last software image underneath the
         // native surface until its generation-matched texture is presented.

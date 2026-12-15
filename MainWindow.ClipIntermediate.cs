@@ -17,6 +17,8 @@ public partial class MainWindow
 
     private void ReleaseClipIntermediates()
     {
+        _scrubSnapshots.Clear();
+        ++_scrubIntermediateEpoch;
         foreach (var intermediate in _clipIntermediates.Values) intermediate.Dispose();
         _clipIntermediates.Clear();
         _clipIntermediateProject = null;
@@ -188,6 +190,8 @@ public partial class MainWindow
                             oldest.Value.Dispose();
                         }
                         _clipIntermediates.Add(clip.ClipId, preview);
+                        ++_scrubIntermediateEpoch;
+                        _scrubSnapshots.Clear();
                         installed = true;
                         _projectEditState.InvalidateRender();
                         _clipIntermediateProject = origin;

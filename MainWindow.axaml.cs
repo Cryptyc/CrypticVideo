@@ -123,6 +123,9 @@ public partial class MainWindow : Window
     private bool _renderCacheDeferredForLiveGpu;
     private bool _playbackEditKeptAudio;
     private long _stillSeekStamp;
+    private bool _stillSeekCacheHit;
+    private bool _timelineScrubbing;
+    private long _scrubInspectorUpdatedAt;
     private bool _playingRequested;
     private int _gpuQualityStartSerial;
     private bool _closing;
@@ -171,6 +174,10 @@ public partial class MainWindow : Window
         {
             if (!_closing) Timeline.InvalidateVisual();
         };
+        _timelineMediaCache.ConsumersUpdated += consumers =>
+        {
+            if (!_closing) Timeline.InvalidateMediaConsumers(consumers);
+        };
         TimelineScroll.ScrollChanged += (_, _) => UpdateTimelineViewport();
         TimelineScroll.SizeChanged += (_, _) => UpdateTimelineViewport();
         Timeline.SelectionChanged += OnTimelineSelectionChanged;
@@ -181,6 +188,8 @@ public partial class MainWindow : Window
             SeekTo(time);
         };
         Timeline.PlayheadChanged += OnTimelineSeek;
+        Timeline.ScrubStarted += BeginTimelineScrub;
+        Timeline.ScrubCompleted += EndTimelineScrub;
         Timeline.ContextCommand += command =>
         {
             if (command == "RenderInPlace") RenderInPlace_Click(null, new RoutedEventArgs());
@@ -363,12 +372,17 @@ public partial class MainWindow : Window
     // detached event handlers watching the previous project's collections.
     private void AttachProjectEvents(EditorProject project)
     {
+        // Subscribe the indexes before synchronous view observers so a
+        // collection callback cannot read the previous spatial/asset snapshot.
+        _ = TimelineClipIndex.For(project);
+        _ = TimelineMediaLookup.For(project.Media);
         project.Clips.CollectionChanged += ProjectClipsChanged;
         project.Media.CollectionChanged += ProjectMediaChanged;
     }
 
     private void DetachProjectEvents(EditorProject project)
     {
+        _scrubSnapshots.Clear();
         CloseMulticamMonitor();
         project.Clips.CollectionChanged -= ProjectClipsChanged;
         project.Media.CollectionChanged -= ProjectMediaChanged;
@@ -1073,6 +1087,7 @@ public partial class MainWindow : Window
     {
         if (_replayingEdit || _loadingProject || _closing) return;
         if (_pendingEdit is not null) CommitEdit();
+        _scrubSnapshots.Clear();
         _liveTimelineDirty = false;
         _liveTimelineRefreshQueued = false;
         _pendingEditPlayhead = _project.PlayheadSeconds;
@@ -1683,8 +1698,8 @@ public partial class MainWindow : Window
         return PanelFrame("viewer", root);
     }
 
-    private TimelineClip? SelectedClip() =>
-        _project.Clips.FirstOrDefault(clip => clip.Id == Timeline.SelectedClipId);
+    private TimelineClip? SelectedClip() => Timeline.SelectedClipId is { } id
+        ? TimelineClipIndex.For(_project).ById(id) : null;
 
     private void StopOutdatedPlayback()
     {
@@ -2114,7 +2129,7 @@ public partial class MainWindow : Window
     private void StepFrame(int direction)
     {
         SeekTo(PreviewFrameConsistency.Step(_project.PlayheadSeconds,
-            direction, _project.ActiveSequence.DurationSeconds,
+            direction, TimelineClipIndex.For(_project).EndTime(),
             _project.SequenceSettings.FrameRate));
     }
 
@@ -2161,6 +2176,7 @@ public partial class MainWindow : Window
 
     private void PausePlayback()
     {
+        _timelineScrubbing = false;
         _reverseScrubWarmCancellation?.Cancel();
         StopVoiceoverForPause();
         StopReverseShuttle();
@@ -2222,26 +2238,53 @@ public partial class MainWindow : Window
 
     private void SeekTo(double time)
     {
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
         GlobalResourceManager.Shared.ObserveInteractive();
         PausePlayback();
         _project.PlayheadSeconds = PreviewFrameConsistency.Snap(time,
-            _project.ActiveSequence.DurationSeconds, _project.SequenceSettings.FrameRate);
+            TimelineClipIndex.For(_project).EndTime(), _project.SequenceSettings.FrameRate);
         UpdateTimecode();
-        Timeline.Refresh();
+        Timeline.ShowPlayhead();
         UpdateInspector();
-        QueueStillPreview();
+        QueueStillPreview(started);
+    }
+
+    private void BeginTimelineScrub()
+    {
+        if (_closing) return;
+        PausePlayback();
+        _timelineScrubbing = true;
+        _scrubInspectorUpdatedAt = 0;
+    }
+
+    private void EndTimelineScrub()
+    {
+        if (!_timelineScrubbing) return;
+        _timelineScrubbing = false;
+        _scrubSnapshots.Clear();
+        UpdateInspector();
+        Timeline.ShowPlayhead();
     }
 
     private void OnTimelineSeek()
     {
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
         GlobalResourceManager.Shared.ObserveInteractive();
-        PausePlayback();
+        if (!_timelineScrubbing || _playingRequested || _reverseActive)
+            BeginTimelineScrub();
         _project.PlayheadSeconds = PreviewFrameConsistency.Snap(
-            _project.PlayheadSeconds, _project.ActiveSequence.DurationSeconds,
+            _project.PlayheadSeconds, TimelineClipIndex.For(_project).EndTime(),
             _project.SequenceSettings.FrameRate);
         UpdateTimecode();
-        UpdateInspector();
-        QueueStillPreview();
+        // Keep animated inspector controls responsive without repeating all
+        // workspace/model-to-control synchronization for every pointer event.
+        if (_scrubInspectorUpdatedAt == 0 ||
+            System.Diagnostics.Stopwatch.GetElapsedTime(_scrubInspectorUpdatedAt).TotalMilliseconds >= 100)
+        {
+            UpdateInspector();
+            _scrubInspectorUpdatedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+        }
+        QueueStillPreview(started);
     }
 
     private RenderSequence CapturePreviewSequence() => CapturePreviewSequence(canonical: false);
@@ -2687,7 +2730,6 @@ public partial class MainWindow : Window
         var keepRefined = frame.Generation < 0 && RefinedStillCovers(frame.TimelineTime);
         if (!keepRefined && !ReferenceEquals(_viewerImage.Source, _previewBitmap))
             _viewerImage.Source = _previewBitmap;
-        ObservePreviewLatency(frame);
         using (RendererProfiler.Measure("Avalonia BGRA bitmap copy"))
         using (var framebuffer = _previewBitmap.Lock())
         {
@@ -2708,6 +2750,7 @@ public partial class MainWindow : Window
         _viewerImage.IsVisible = true;
         if (_previewPlaceholder is not null) _previewPlaceholder.IsVisible = false;
         _viewerImage.InvalidateVisual();
+        ObservePreviewLatency(frame);
         // The optional native decoder follows this existing audio-master
         // presentation time, without changing FFmpeg fallback frame timing.
         ScheduleNativeGpuVideo(frame);
@@ -2775,24 +2818,34 @@ public partial class MainWindow : Window
                 ? "Edit → fresh playback frame (audio kept)"
                 : "Edit → fresh playback frame (audio restarted)", ms);
         }
-        else if (_stillSeekStamp != 0)
+        else if (_stillSeekStamp != 0 &&
+            PreviewFrameConsistency.FrameAt(frame.TimelineTime, _project.SequenceSettings.FrameRate) ==
+            PreviewFrameConsistency.FrameAt(_project.PlayheadSeconds, _project.SequenceSettings.FrameRate))
         {
-            RendererProfiler.Observe("Paused seek → displayed frame",
-                System.Diagnostics.Stopwatch.GetElapsedTime(
-                    _stillSeekStamp).TotalMilliseconds);
+            var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(_stillSeekStamp).TotalMilliseconds;
+            RendererProfiler.Observe("Paused seek → displayed frame", elapsed);
+            RendererProfiler.Observe(_stillSeekCacheHit
+                ? "Timeline scrub cached software submission ms"
+                : "Timeline scrub uncached software submission ms", elapsed);
             _stillSeekStamp = 0;
         }
     }
 
-    private void QueueStillPreview()
+    private void QueueStillPreview() => QueueStillPreview(0);
+
+    private void QueueStillPreview(long requestStarted)
     {
+        if (requestStarted == 0 || _pendingEdit is not null || _liveTimelineDirty)
+            _scrubSnapshots.Clear();
         if (_playingRequested || _closing) return;
+        var started = requestStarted != 0 ? requestStarted : System.Diagnostics.Stopwatch.GetTimestamp();
         _reverseScrubWarmCancellation?.Cancel();
         NoteCacheSeek(_project.PlayheadSeconds);
         // A paused GPU-first-compatible timeline seeks directly on native
         // decoder textures. Avoid an unnecessary FFmpeg BGRA still render.
-        if (TryPresentGpuStill()) return;
-        _stillSeekStamp = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (TryPresentGpuStill(started)) { _stillSeekStamp = 0; return; }
+        _stillSeekStamp = started;
+        _stillSeekCacheHit = false;
         RequestRenderCacheSchedule();
         SetViewerPreviewFeedback("Resolving preview frame…");
         _stillCache.SetCapacity(AdaptivePreviewPolicy.StillCacheFrames());
@@ -2838,6 +2891,7 @@ public partial class MainWindow : Window
 
             if (_stillCache.TryGet(revision, frame, proxyRevision, out var cached))
             {
+                _stillSeekCacheHit = true;
                 // A cached backward frame can be displayed instantly even
                 // while the forward decoder stays hot. If the cursor moves
                 // ahead again, the session resumes from the same process.
@@ -2864,7 +2918,7 @@ public partial class MainWindow : Window
             _scrubDecoderSession?.Complete();
             _seekCancellation?.Cancel();
             _seekBurstActive = false;
-            var sequence = CapturePreviewSequence();
+            var sequence = CaptureScrubSequence(requestStarted != 0);
             if (_project.PlayheadSeconds >= sequence.DurationSeconds)
             {
                 _stillSeekStamp = 0;
@@ -2921,6 +2975,7 @@ public partial class MainWindow : Window
                 _previewPlaceholder.Text = "SOURCE OFFLINE OR UNAVAILABLE";
             }
             SetViewerPreviewFeedback("Preview unavailable · see status bar");
+            _scrubSnapshots.Clear();
             SetStatus($"Cannot preview timeline: {ex.Message}");
         }
     }

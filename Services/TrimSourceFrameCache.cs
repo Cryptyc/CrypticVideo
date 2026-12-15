@@ -13,7 +13,7 @@ internal sealed class TrimSourceFrameCache : IDisposable
     internal const int MaximumPipes = 4;
     internal const int WindowFrames = 24;
     internal sealed record DecodedSourceFrame(byte[] Pixels, double Time);
-    private readonly record struct SourceKey(string Path, long Size, long WriteTicks);
+    private readonly record struct SourceKey(string Path, long Size, long WriteTicks, string Generation);
     private readonly record struct FrameKey(SourceKey Source, long Microseconds);
     private sealed class Pipe
     {
@@ -137,9 +137,13 @@ internal sealed class TrimSourceFrameCache : IDisposable
         if (!double.IsFinite(seconds) || seconds < 0) return null;
         var file = new FileInfo(media.FilePath);
         if (!file.Exists) return null;
-        var source = new SourceKey(file.FullName, file.Length, file.LastWriteTimeUtc.Ticks);
+        var source = new SourceKey(file.FullName, file.Length, file.LastWriteTimeUtc.Ticks, media.SourceGeneration);
         foreach (var old in _pipes.Where(p => p.Source.Path == source.Path && p.Source != source).ToArray())
             ClosePipe(old);
+        foreach (var stale in _frames.Keys.Where(k => k.Source.Path == source.Path && k.Source != source).ToArray())
+            _frames.Remove(stale);
+        _failedPipes.RemoveWhere(k => k.Path == source.Path && k != source);
+        if (_failedPipes.Count >= 64) _failedPipes.Clear();
         var key = Key(source, seconds);
         if (_frames.TryGetValue(key, out var cached))
         {

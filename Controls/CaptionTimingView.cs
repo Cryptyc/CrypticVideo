@@ -45,6 +45,7 @@ internal sealed class CaptionTimingView : Control
     public void SetCaption(EditorProject project, TimelineClip? clip,
         TimelineMediaCache? cache)
     {
+        if (!ReferenceEquals(_cache, cache)) _cache?.ReleaseConsumer(this);
         _project = project;
         _clip = clip;
         _cache = cache;
@@ -79,6 +80,22 @@ internal sealed class CaptionTimingView : Control
     public override void Render(DrawingContext dc)
     {
         base.Render(dc);
+        var cache = _cache;
+        cache?.BeginConsumer(this);
+        try { RenderCaption(dc); }
+        finally { cache?.EndConsumer(this); }
+    }
+
+    internal void ReleaseMediaDemand() => _cache?.ReleaseConsumer(this);
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        ReleaseMediaDemand();
+        base.OnDetachedFromVisualTree(e);
+    }
+
+    private void RenderCaption(DrawingContext dc)
+    {
         var r = Plot;
         dc.DrawRectangle(Brush.Parse("#182337"), new Pen(_grid, 1), r);
         if (_clip is null || _project is null) return;

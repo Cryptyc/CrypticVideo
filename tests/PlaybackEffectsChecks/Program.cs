@@ -63,6 +63,29 @@ if (args.Length > 0 && args[0] == "--fidelity-v2")
     return;
 }
 
+if (args.Length > 0 && args[0] == "--timeline-vfr-smoke")
+{
+    try
+    {
+        if (args.Length != 2) throw new ArgumentException("Usage: --timeline-vfr-smoke <generated sparse VFR fixture>");
+        await TimelineVfrSmoke.RunAsync(args[1]);
+        Console.WriteLine("PASS real VFR floor, adjacent stepping and verified decode reuse");
+    }
+    catch (Exception ex) { Console.Error.WriteLine(ex); Environment.ExitCode = 1; }
+    return;
+}
+
+if (args.Length > 0 && args[0] == "--timeline-bench")
+{
+    try
+    {
+        if (args.Length != 2) throw new ArgumentException("Usage: --timeline-bench <report.json>");
+        TimelinePerformanceBenchmark.Run(args[1]);
+    }
+    catch (Exception ex) { Console.Error.WriteLine(ex); Environment.ExitCode = 1; }
+    return;
+}
+
 // Dispatch isolated stress workers before running the ordinary regression suite.
 if (ReliabilityStress.IsMode(args))
 {
@@ -2200,6 +2223,338 @@ Check("large multi-clip drags keep a live index overlay without rebuilding on ev
     var actual = index.Visible(1000, 1150, 0);
     Expect(actual.Count == 128 && index.BuildCount == builds + 1,
         "gesture completion did not rebuild spatial snapshot exactly once");
+});
+
+Check("timeline compaction only rebuilds touched lanes and extent follows live edits", () =>
+{
+    var project = new EditorProject();
+    for (var i = 0; i < 10000; i++)
+        project.Clips.Add(new TimelineClip { TrackIndex = i % 5, Start = i, Duration = 1 });
+    var index = TimelineClipIndex.For(project);
+    Expect(index.EndTime() == 10000, "initial extent wrong");
+    var builds = index.TrackBuildCount;
+    var clip = project.Clips[9999];
+    index.BeginLiveEdits();
+    clip.Start = 10;
+    Expect(index.EndTime() == 9999, "stale end after moving longest clip");
+    clip.TrackIndex = 2;
+    clip.Start = 15000;
+    Expect(index.EndTime() == 15001, "live extent missed cross-lane move");
+    Expect(index.Hit(2, 15000.5) == clip && index.Hit(4, 9999.5) is null,
+        "overlay retained stale lane");
+    index.CommitEdits();
+    Expect(index.EndTime() == 15001 && index.TrackBuildCount == builds + 2,
+        "compaction rebuilt unrelated lanes");
+    Expect(index.NearEdges(15001, null, .01).Contains(clip), "snap edge lost on compaction");
+    Expect(index.Hit(2, 15000.5) == clip && index.Hit(4, 9999.5) is null,
+        "compaction retained stale lane");
+    project.Clips.Remove(clip);
+    Expect(index.EndTime() == 9999, "removed clip retained stale extent");
+});
+
+Check("synchronous collection view observers see updated index and media identities", () =>
+{
+    var project = new EditorProject();
+    var index = TimelineClipIndex.For(project);
+    index.EndTime();
+    _ = TimelineMediaLookup.For(project.Media);
+    double observed = -1;
+    project.Clips.CollectionChanged += (_, _) => observed = index.EndTime();
+    var clip = new TimelineClip { TrackIndex = 0, Start = 12, Duration = 2 };
+    project.Clips.Add(clip);
+    Expect(observed == 14, "view observer saw stale insert extent");
+    project.Clips[0] = new TimelineClip { TrackIndex = 0, Start = 2, Duration = 1 };
+    Expect(observed == 3, "same-count replacement left stale extent");
+    project.Clips.Clear();
+    Expect(observed == 0, "view observer saw stale removal extent");
+    var media = new MediaAsset { FilePath = "fake.wav", HasAudio = true };
+    bool observedMedia = false;
+    project.Media.CollectionChanged += (_, _) =>
+        observedMedia = TimelineMediaLookup.For(project.Media).ContainsKey(media.Id);
+    project.Media.Add(media);
+    Expect(observedMedia, "view observer missed media insertion");
+    project.Media.Remove(media);
+    Expect(!observedMedia, "view observer retained removed media");
+});
+
+Check("structural timeline edits preserve unaffected lane snapshots", () =>
+{
+    var project = new EditorProject();
+    for (var i = 0; i < 1000; i++)
+        project.Clips.Add(new TimelineClip { TrackIndex = i % 5, Start = i, Duration = 1 });
+    var index = TimelineClipIndex.For(project);
+    index.EndTime();
+    var builds = index.TrackBuildCount;
+    var added = new TimelineClip { TrackIndex = 2, Start = 1001, Duration = 2 };
+    project.Clips.Add(added);
+    Expect(index.EndTime() == 1003 && index.TrackBuildCount == builds + 1, "insert rebuilt unrelated lanes");
+    project.Clips.Move(project.Clips.Count - 1, 0);
+    Expect(index.Hit(2, 1002) == added && index.TrackBuildCount == builds + 1, "reorder rebuilt spatial lanes");
+    project.Clips.Remove(added);
+    Expect(index.ById(added.Id) is null && index.EndTime() == 1000 &&
+        index.TrackBuildCount == builds + 2, "remove retained stale geometry");
+    project.Clips.Clear();
+    Expect(index.EndTime() == 0 && index.Visible(0, 2000).Count == 0, "reset retained clips");
+});
+
+Check("timeline cancelled single-flight waiter holds slot until worker retirement", () =>
+{
+    var flight = new CacheSingleFlight<int>();
+    var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var stopped = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+    using var cancel = new CancellationTokenSource();
+    var pending = flight.RunAsync("timeline", async token =>
+    {
+        started.TrySetResult(true);
+        return await stopped.Task;
+    }, cancel.Token, waitForRetiredWorker: true);
+    Expect(started.Task.Wait(5000), "worker did not start");
+    cancel.Cancel();
+    Expect(!pending.IsCompleted, "cancelled waiter returned before retirement");
+    stopped.TrySetResult(1);
+    try { pending.Wait(TimeSpan.FromSeconds(5)); }
+    catch (AggregateException ex) when (ex.InnerException is OperationCanceledException) { }
+    Expect(pending.IsCanceled, "cancelled waiter failed to retire");
+});
+
+Check("timeline media admission retains other lanes and cancels obsolete active requests", () =>
+{
+    var callbacks = new System.Collections.Concurrent.ConcurrentQueue<Action>();
+    var jobs = new System.Collections.Concurrent.ConcurrentDictionary<int,
+        (CancellationToken Token, TaskCompletionSource<float[]> Completion)>();
+    using var cache = new TimelineMediaCache((path, chunk, generation, token) =>
+    {
+        var completion = new TaskCompletionSource<float[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Deliberately ignore cancellation until the test completes the old
+        // worker: a cancelled slot must not admit a third active decoder.
+        jobs[chunk] = (token, completion);
+        return completion.Task;
+    }, callbacks.Enqueue);
+    var media = new MediaAsset { FilePath = "fake.wav", HasAudio = true };
+    void Drain() { while (callbacks.TryDequeue(out var callback)) callback(); }
+    void Wait(Func<bool> condition, string reason)
+    {
+        Expect(SpinWait.SpinUntil(() => { Drain(); return condition(); }, 5000), reason);
+    }
+    void Lane(int lane, params (int Chunk, double Priority)[] requests)
+    {
+        cache.BeginLane(lane);
+        foreach (var request in requests)
+        {
+            cache.SetRequestPriority(request.Priority);
+            cache.GetAudioPyramid(media, request.Chunk);
+        }
+        cache.EndLane(lane);
+    }
+    Lane(0, (1, 100), (2, 0), (3, 10));
+    Wait(() => jobs.ContainsKey(2) && jobs.ContainsKey(3), "nearest jobs not admitted first");
+    Expect(!jobs.ContainsKey(1) && cache.ActiveJobs == 2, "decoder admission exceeded limit");
+    Lane(1, (4, 0));
+    Expect(!jobs[2].Token.IsCancellationRequested && !jobs[3].Token.IsCancellationRequested,
+        "retained lane lost its active jobs");
+    cache.SetVisibleLanes(new[] { 1 });
+    Wait(() => jobs[2].Token.IsCancellationRequested && jobs[3].Token.IsCancellationRequested, "obsolete jobs were not cancelled");
+    Expect(jobs[2].Token.IsCancellationRequested && jobs[3].Token.IsCancellationRequested &&
+        cache.ActiveJobs == 2 && !jobs.ContainsKey(4), "obsolete worker released a slot before exit");
+    jobs[2].Completion.TrySetResult(new[] { .2f });
+    Wait(() => jobs.ContainsKey(4), "current viewport failed to acquire released slot");
+    Expect(!jobs.ContainsKey(1), "obsolete queued work was dispatched");
+    jobs[3].Completion.TrySetResult(new[] { .3f });
+    jobs[4].Completion.TrySetResult(new[] { .4f });
+    Wait(() => cache.ActiveJobs == 0, "workers failed to drain");
+    cache.BeginLane(1);
+    var peaks = cache.GetAudio(media, 4);
+    cache.EndLane(1);
+    Expect(peaks is { Length: 1 } && peaks[0] == .4f, "current result missing");
+    Expect(cache.EntryCount == 1, "obsolete results repopulated the cache");
+});
+
+Check("timeline and caption consumers arbitrate globally and retry saturated video demand", () =>
+{
+    var callbacks = new System.Collections.Concurrent.ConcurrentQueue<Action>();
+    var video = new System.Collections.Concurrent.ConcurrentDictionary<long,
+        (CancellationToken Token, TaskCompletionSource<byte[][]> Done)>();
+    var audio = new System.Collections.Concurrent.ConcurrentDictionary<int,
+        (CancellationToken Token, TaskCompletionSource<float[]> Done)>();
+    using var cache = new TimelineMediaCache((path, chunk, generation, token) =>
+    {
+        var done = new TaskCompletionSource<float[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        audio[chunk] = (token, done);
+        return done.Task;
+    }, callbacks.Enqueue, (path, chunk, ms, generation, token) =>
+    {
+        var done = new TaskCompletionSource<byte[][]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        video[ms] = (token, done);
+        return done.Task;
+    }, bitmapBudget: 1);
+    var media = new MediaAsset { FilePath = "fake.mp4", HasVideo = true, HasAudio = true };
+    var caption = new object();
+    void Drain() { while (callbacks.TryDequeue(out var action)) action(); }
+    void Wait(Func<bool> predicate, string message) =>
+        Expect(SpinWait.SpinUntil(() => { Drain(); return predicate(); }, 5000), message);
+    cache.BeginLane(0);
+    cache.SetRequestPriority(100);
+    cache.GetVideoFrame(media, 1);
+    cache.EndLane(0);
+    cache.BeginLane(1);
+    cache.SetRequestPriority(1);
+    cache.GetVideoFrame(media, 2);
+    cache.EndLane(1);
+    cache.BeginConsumer(caption);
+    cache.GetAudio(media, 7);
+    cache.EndConsumer(caption);
+    Wait(() => video.ContainsKey(2000) && audio.ContainsKey(7), "global priority or caption admission failed");
+    Expect(!video.ContainsKey(1000), "first lane bypassed global bitmap budget");
+    cache.SetVisibleLanes(new[] { 0 });
+    Wait(() => video[2000].Token.IsCancellationRequested, "departed lane did not cancel");
+    Expect(!audio[7].Token.IsCancellationRequested, "caption consumer lost demand");
+    video[2000].Done.TrySetResult(Array.Empty<byte[]>());
+    Wait(() => video.ContainsKey(1000), "previously denied demand did not retry automatically");
+    video[1000].Done.TrySetResult(Array.Empty<byte[]>());
+    audio[7].Done.TrySetResult(new[] { .7f });
+    Wait(() => cache.ActiveJobs == 0, "workers did not retire");
+    cache.BeginConsumer(caption);
+    var peaks = cache.GetAudio(media, 7);
+    cache.EndConsumer(caption);
+    Expect(peaks is { Length: 1 } && peaks[0] == .7f, "caption result missing");
+    cache.ReleaseConsumer(caption);
+    cache.Clear();
+    Drain();
+    Expect(cache.EntryCount == 0, "sequence reset retained old demand");
+});
+
+Check("scrub snapshot cache isolates revision, proxy, bypass, intermediate and project identities", () =>
+{
+    long ticks = 0;
+    var cache = new ScrubSnapshotCache(() => ticks);
+    var project = new EditorProject();
+    var key = new ScrubSnapshotCache.Key(project, project.ActiveSequenceId, 1, 0,
+        ProxyMode.Auto, false, null, null, 0);
+    var captures = 0;
+    RenderSequence Capture() => new(Array.Empty<RenderClip>(), ++captures, SequenceSettings.Default);
+    RenderSequence Read() => cache.Get(key, Capture, () => key);
+    var first = Read();
+    for (var i = 0; i < 100; i++) Expect(ReferenceEquals(first, Read()), "unchanged transport recaptured graph");
+    Expect(captures == 1, "snapshot reuse count incorrect");
+    foreach (var next in new[]
+    {
+        key with { RenderRevision = 2 },
+        key with { ProxyRevision = 1 },
+        key with { ProxyMode = ProxyMode.Off },
+        key with { Bypass = true, BypassClipId = "clip", BypassSequenceId = key.SequenceId },
+        key with { IntermediateEpoch = 1 },
+        key with { SequenceId = "other-sequence" },
+        key with { Project = new EditorProject() }
+    })
+    {
+        var prior = Read();
+        key = next;
+        Expect(!ReferenceEquals(prior, Read()), "changed dependency reused snapshot");
+    }
+    var old = Read();
+    ticks += Stopwatch.Frequency * 3;
+    Expect(!ReferenceEquals(old, Read()), "idle snapshot failed to expire");
+    old = Read();
+    for (var i = 0; i < 4; i++) { ticks += Stopwatch.Frequency; Expect(ReferenceEquals(old, Read()), "active snapshot expired early"); }
+    ticks += Stopwatch.Frequency;
+    Expect(!ReferenceEquals(old, Read()), "maximum-age source revalidation missing");
+    old = Read();
+    cache.Clear();
+    Expect(!ReferenceEquals(old, Read()), "explicit readiness invalidation failed");
+    cache.Clear();
+    var raced = cache.Get(key, () => { key = key with { ProxyRevision = 5 }; return Capture(); }, () => key);
+    Expect(!ReferenceEquals(raced, Read()), "snapshot published under a raced proxy revision");
+});
+
+Check("media completion coalesces affected consumers and ignores released lanes", () =>
+{
+    var callbacks = new System.Collections.Concurrent.ConcurrentQueue<Action>();
+    var jobs = new System.Collections.Concurrent.ConcurrentDictionary<int, TaskCompletionSource<float[]>>();
+    using var cache = new TimelineMediaCache((path, chunk, generation, token) =>
+    {
+        var done = new TaskCompletionSource<float[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        jobs[chunk] = done;
+        return done.Task;
+    }, callbacks.Enqueue);
+    var media = new MediaAsset { FilePath = "fake.wav", HasAudio = true };
+    var caption = new object();
+    var notifications = new List<object[]>();
+    var resets = 0;
+    cache.ConsumersUpdated += consumers => notifications.Add(consumers.ToArray());
+    cache.Updated += () => resets++;
+    void Demand(object consumer, params int[] chunks)
+    {
+        cache.BeginConsumer(consumer);
+        foreach (var chunk in chunks) cache.GetAudio(media, chunk);
+        cache.EndConsumer(consumer);
+    }
+    void Drain() { while (callbacks.TryDequeue(out var action)) action(); }
+    Demand(0, 1);
+    Demand(1, 1, 2);
+    Demand(2, 3);
+    Demand(caption, 2);
+    Expect(SpinWait.SpinUntil(() => { Drain(); return jobs.ContainsKey(1) && jobs.ContainsKey(2); }, 5000),
+        "shared demand did not start");
+    jobs[1].TrySetResult(new[] { .1f });
+    jobs[2].TrySetResult(new[] { .2f });
+    Expect(SpinWait.SpinUntil(() => callbacks.Count >= 4, 5000), "completion callbacks not posted");
+    cache.ReleaseConsumer(0);
+    Drain();
+    Expect(notifications.Count == 1 && notifications[0].ToHashSet().SetEquals(new object[] { 1, caption }),
+        "completion invalidated unrelated/released consumers or was not batched");
+    Expect(resets == 0, "ordinary completion performed a full reset");
+    Demand(1, 1, 2);
+    Demand(caption, 2);
+    Expect(notifications.Count == 1, "unchanged demand created spurious notification");
+    Expect(SpinWait.SpinUntil(() => { Drain(); return jobs.ContainsKey(3); }, 5000), "unrelated pending lane starved");
+    jobs[3].TrySetResult(new[] { .3f });
+    Expect(SpinWait.SpinUntil(() => { Drain(); return cache.ActiveJobs == 0; }, 5000), "remaining worker failed to retire");
+    Drain();
+    Expect(notifications.Count == 2 && notifications[1].SequenceEqual(new object[] { 2 }), "wrong lane completion target");
+    cache.Clear();
+    Drain();
+    Expect(resets == 1 && notifications.Count == 2, "generation clear leaked notifications");
+});
+
+Check("continuous scrub trace distinguishes supersession and stale final submissions", () =>
+{
+    long ticks = 0;
+    var trace = new ScrubAcceptanceTrace("test", 16, () => ticks);
+    trace.Request(5, true, 2, false, true);
+    ticks += Stopwatch.Frequency / 100;
+    trace.Request(20, false, 0, false, false);
+    ticks += Stopwatch.Frequency / 100;
+    trace.Submitted(20, "software", true);
+    var good = trace.Snapshot();
+    Expect(good.Passed && good.Completed == 1 && good.Superseded == 1 &&
+        good.FinalRequestedFrame == 20 && good.GpuPressureRequests == 1 &&
+        good.DecoderBusyRequests == 1 && good.MediaContentionRequests == 1,
+        "valid superseding requests misclassified");
+    trace.Submitted(5, "native", true);
+    var bad = trace.Snapshot();
+    Expect(!bad.Passed && !bad.FinalCompleted && bad.StaleSubmissions == 1,
+        "late wrong frame not detected");
+    trace.Submitted(20, "native", false);
+    Expect(!trace.Snapshot().Passed && !trace.Snapshot().FinalCompleted && trace.Snapshot().ObsoleteRevisionSubmissions == 1,
+        "old revision accepted as valid");
+    var timeout = new ScrubAcceptanceTrace("timeout", 16, () => ticks);
+    timeout.Request(1, false, 0, false, false);
+    timeout.Request(2, false, 0, false, false);
+    Expect(!timeout.Snapshot().Passed && !timeout.Snapshot().FinalCompleted, "missing final frame accepted");
+});
+
+Check("source timestamp index uses measured VFR floors and rejects unknown coverage", () =>
+{
+    var index = new SourceTimestampIndex();
+    index.Add("source-a", new[] { 0d, .041, .089, .101, .201 });
+    Expect(index.TryFloor("source-a", .09, out var t) && t == .089, "VFR floor incorrect");
+    Expect(index.TryFloor("source-a", .101, out t) && t == .101, "exact PTS incorrect");
+    Expect(!index.TryFloor("source-a", .201, out _) && !index.TryFloor("source-a", 1, out _),
+        "unknown probe tail treated as verified");
+    Expect(!index.TryFloor("source-b", .09, out _), "source generation crossed");
+    Expect(index.TryAdjacent("source-a", .089, 1, out t) && t == .101, "VFR next frame incorrect");
+    Expect(index.TryAdjacent("source-a", .089, -1, out t) && t == .041, "VFR previous frame incorrect");
+    Expect(!index.TryAdjacent("source-a", .201, 1, out _), "unverified next frame invented");
 });
 
 Check("indexed snap candidates preserve exclusions, secondary edges and tie order", () =>

@@ -65,7 +65,8 @@ internal sealed class TimelineDerivedCache
         var key = SHA256.HashData(Encoding.UTF8.GetBytes(identity));
         var destination = Path.Combine(_directory, Convert.ToHexString(key) + suffix);
         var value = await flights.RunAsync(destination, ct => ReadOrDecodeCoreAsync(
-            path, stamp, destination, key, limit, unpack, pack, decode, ct, token), token)
+            path, stamp, destination, key, limit, unpack, pack, decode, ct, token), token,
+                waitForRetiredWorker: true)
             .ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
         if (!stamp.Matches(path)) throw new IOException("Source changed before timeline data was returned.");

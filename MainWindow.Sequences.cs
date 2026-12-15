@@ -78,6 +78,7 @@ public partial class MainWindow
         RebuildTrackDependentPanels();
         _editHistory = _sequenceHistories.TryGetValue(id, out var history) ?
             history : new TimelineEditHistory();
+        _ = TimelineClipIndex.For(_project);
         _project.Clips.CollectionChanged += ProjectClipsChanged;
 
         _stillCache.Clear();

@@ -10,7 +10,7 @@ namespace CrypticVideo;
 public partial class MainWindow
 {
     private double TimelineContentSeconds() => Math.Max(
-        _project.Clips.Select(c => c.Start + c.Duration).DefaultIfEmpty(0).Max(),
+        TimelineClipIndex.For(_project).EndTime(),
         _project.Markers.Select(m => m.Time).DefaultIfEmpty(0).Max());
 
     /// <summary>Apply a zoom level and scroll so <paramref name="anchorSeconds"/>

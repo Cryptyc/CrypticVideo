@@ -21,12 +21,24 @@ public partial class TimelineView
     /// </summary>
     public new void InvalidateVisual()
     {
+        SyncTrackLayers();
         base.InvalidateVisual();
+        foreach (var layer in _trackLayers)
+            if (layer.IsVisible) layer.InvalidateVisual();
+        _overlayLayer.InvalidateVisual();
         _topLayer.InvalidateVisual();
     }
 
     /// <summary>The playhead moved and nothing else changed: repaint only the layer it is drawn on.</summary>
     public void ShowPlayhead() => _topLayer.InvalidateVisual();
+
+    internal void InvalidateRuler() => base.InvalidateVisual();
+
+    internal void InvalidateOverlay()
+    {
+        _overlayLayer.InvalidateVisual();
+        _topLayer.InvalidateVisual();
+    }
 
     private readonly IPen _playheadPen = new Pen(Brush.Parse("#FA6D75"), 2);
     private readonly IBrush _tooltipBackdrop = Brush.Parse("#ED0F1725");

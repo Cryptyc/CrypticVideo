@@ -102,6 +102,8 @@ public partial class TimelineView : Control
     public event Action<ClipKeyframeProperty, double>? KeyframeActivated;
     public event Action? SelectionChanged;
     public event Action? PlayheadChanged;
+    public event Action? ScrubStarted;
+    public event Action? ScrubCompleted;
     public event Action? ClipMoved;
     public event Action<TimelineClip>? AnimationDragChanged;
     /// <summary>Zoom changed by the wheel: (anchor time, anchor x inside the viewport).</summary>
@@ -132,6 +134,8 @@ public partial class TimelineView : Control
         _selectedClipPen = new Pen(_selectionBrush, 2);
         _fadeLinePen = new Pen(_fadeHandleBrush, 1.2);
         _effectDropPen = new Pen(_fadeHandleBrush, 3);
+        _overlayLayer = new OverlayLayer(this);
+        VisualChildren.Add(_overlayLayer);
         _topLayer = new TopLayer(this);
         VisualChildren.Add(_topLayer);
         MinHeight = RulerHeight + TrackHeight * TrackCount;
@@ -197,7 +201,7 @@ public partial class TimelineView : Control
         if (Project is null) return;
         MinHeight = RulerHeight + TrackHeight * TrackCount;
         var last = Math.Max(
-            Project.Clips.Select(c => c.Start + c.Duration).DefaultIfEmpty(0).Max(),
+            ClipIndex.EndTime(),
             Project.Markers.Select(m => m.Time).DefaultIfEmpty(0).Max());
         // Extend the scrollable timeline beyond 75 seconds and beyond the
         // last clip, without asking Render to decode offscreen content.
@@ -207,54 +211,68 @@ public partial class TimelineView : Control
 
     public override void Render(DrawingContext context)
     {
+        using var measurement = RendererProfiler.Measure("Timeline ruler render recording ms");
         base.Render(context);
         context.FillRectangle(_bg, new Rect(Bounds.Size));
         if (Project is null) return;
-        MediaCache?.BeginFrame();
         context.FillRectangle(_header, new Rect(0, 0, Bounds.Width, RulerHeight));
         var viewLeft = Math.Max(HeaderWidth, _viewportLeft);
         var viewRight = Math.Min(Bounds.Width, _viewportLeft + _viewportWidth + 100);
         DrawRuler(context, viewLeft, viewRight);
-
-        var firstTrack = Math.Clamp((int)Math.Floor((_viewportTop - RulerHeight) / TrackHeight), 0, TrackCount);
-        var lastTrack = double.IsFinite(_viewportHeight)
-            ? Math.Clamp((int)Math.Ceiling((_viewportTop + _viewportHeight - RulerHeight) / TrackHeight), firstTrack, TrackCount)
-            : TrackCount;
-        for (var i = firstTrack; i < lastTrack; i++)
+        // Thin coloured render-status bar below the time ruler: cached,
+        // rendering, queued or failed tiles. Only paint the visible viewport.
+        foreach (var tile in PreviewCacheRanges)
         {
-            var y = RulerHeight + i * TrackHeight;
-            context.FillRectangle(i % 2 == 0 ? _evenTrack : _bg, new Rect(0, y, Bounds.Width, TrackHeight));
-            context.FillRectangle(_header, new Rect(0, y, HeaderWidth - 1, TrackHeight - 1));
-            context.DrawLine(_borderPen, new Point(0, y + TrackHeight), new Point(Bounds.Width, y + TrackHeight));
-            var definition = Project.Tracks[i];
-            var name = definition.Name;
-            Label(context, name.Length > 18 ? name[..17] + "…" : name,
-                11, y + 13, 11,
-                definition.Visible ? _text : _muted);
-            if (!string.IsNullOrWhiteSpace(definition.GroupId))
-                Label(context, "◧ " + (definition.GroupId.Length > 11
-                    ? definition.GroupId[..11] : definition.GroupId),
-                    11, y + 25, 9, _muted);
-            if (definition.Kind == TimelineTrackKind.Video && !definition.Visible)
-                Label(context, "HIDDEN", 77, y + 14, 9, _playhead);
-            // M/S are real hit-tested track controls, not decorative symbols.
-            var strip = Project.AudioTracks[i];
-            DrawTrackHeaderButton(context, y, 0, "M", strip.Mute, _playhead);
-            DrawTrackHeaderButton(context, y, 1, "S", strip.Solo, _greenTop);
-            DrawTrackHeaderButton(context, y, 2, Project.LockedTracks[i] ? "X" : "L",
-                Project.LockedTracks[i], _lockActive);
-            DrawTrackHeaderButton(context, y, 3, "T", definition.Targeted, _greenTop);
-            DrawTrackHeaderButton(context, y, 4, "SY", definition.SyncLocked, _greenTop);
+            var x0 = Math.Max(HeaderWidth, XAt(tile.Start));
+            var x1 = Math.Min(Bounds.Width, XAt(tile.End));
+            if (x1 <= viewLeft || x0 >= viewRight || x1 <= x0) continue;
+            var brush = tile.State switch
+            {
+                PreviewCacheState.Ready => _cacheReady,
+                PreviewCacheState.Rendering => _cacheRendering,
+                PreviewCacheState.Failed => _cacheFailed,
+                _ => _cacheQueued
+            };
+            context.FillRectangle(brush,
+                new Rect(x0, RulerHeight - 5, Math.Max(1, x1 - x0), 4));
         }
+    }
 
-        using (context.PushClip(new Rect(HeaderWidth, RulerHeight, Math.Max(0, Bounds.Width - HeaderWidth), TrackHeight * TrackCount)))
+    private void RenderTrackLane(DrawingContext context, int i)
+    {
+        if (Project is null || i >= TrackCount) return;
+        using var measurement = RendererProfiler.Measure("Timeline lane render recording ms");
+        var viewLeft = Math.Max(HeaderWidth, _viewportLeft);
+        var viewRight = Math.Min(Bounds.Width, _viewportLeft + _viewportWidth + 100);
+        var headerY = RulerHeight + i * TrackHeight;
+        context.FillRectangle(i % 2 == 0 ? _evenTrack : _bg, new Rect(0, headerY, Bounds.Width, TrackHeight));
+        context.FillRectangle(_header, new Rect(0, headerY, HeaderWidth - 1, TrackHeight - 1));
+        context.DrawLine(_borderPen, new Point(0, headerY + TrackHeight), new Point(Bounds.Width, headerY + TrackHeight));
+        var definition = Project.Tracks[i];
+        var name = definition.Name;
+        Label(context, name.Length > 18 ? name[..17] + "…" : name,
+            11, headerY + 13, 11,
+            definition.Visible ? _text : _muted);
+        if (!string.IsNullOrWhiteSpace(definition.GroupId))
+            Label(context, "◧ " + (definition.GroupId.Length > 11
+                ? definition.GroupId[..11] : definition.GroupId),
+                11, headerY + 25, 9, _muted);
+        if (definition.Kind == TimelineTrackKind.Video && !definition.Visible)
+            Label(context, "HIDDEN", 77, headerY + 14, 9, _playhead);
+        // M/S are real hit-tested track controls, not decorative symbols.
+        var strip = Project.AudioTracks[i];
+        DrawTrackHeaderButton(context, headerY, 0, "M", strip.Mute, _playhead);
+        DrawTrackHeaderButton(context, headerY, 1, "S", strip.Solo, _greenTop);
+        DrawTrackHeaderButton(context, headerY, 2, Project.LockedTracks[i] ? "X" : "L",
+            Project.LockedTracks[i], _lockActive);
+        DrawTrackHeaderButton(context, headerY, 3, "T", definition.Targeted, _greenTop);
+        DrawTrackHeaderButton(context, headerY, 4, "SY", definition.SyncLocked, _greenTop);
+
+        using (context.PushClip(new Rect(HeaderWidth, RulerHeight + i * TrackHeight,
+            Math.Max(0, Bounds.Width - HeaderWidth), TrackHeight)))
         {
-            // Query only the visible tracks and time interval; keep collection paint order.
             var mediaById = TimelineMediaLookup.For(Project.Media);
-            var visible = new List<TimelineClip>();
-            for (var track = firstTrack; track < lastTrack; track++)
-                visible.AddRange(ClipIndex.Visible(TimeAt(viewLeft), TimeAt(viewRight), track));
-            // Different tracks do not overlap vertically, so only within-track order matters.
+            var visible = ClipIndex.Visible(TimeAt(viewLeft), TimeAt(viewRight), i);
             foreach (var clip in visible)
             {
                 var x = XAt(clip.Start);
@@ -424,6 +442,13 @@ public partial class TimelineView : Control
                 }
             }
         }
+    }
+
+    private void RenderTimelineOverlay(DrawingContext context)
+    {
+        if (Project is null) return;
+        var viewLeft = Math.Max(HeaderWidth, _viewportLeft);
+        var viewRight = Math.Min(Bounds.Width, _viewportLeft + _viewportWidth + 100);
 
         // Outline the destination without obscuring clips already on the track.
         if (_dropTrack >= 0)
@@ -450,23 +475,14 @@ public partial class TimelineView : Control
 
         DrawMarkers(context, viewLeft, viewRight);
         DrawReviewPins(context, viewLeft, viewRight);
-        // Thin coloured render-status bar below the time ruler: cached,
-        // rendering, queued or failed tiles. Only paint the visible viewport.
-        foreach (var tile in PreviewCacheRanges)
-        {
-            var x0 = Math.Max(HeaderWidth, XAt(tile.Start));
-            var x1 = Math.Min(Bounds.Width, XAt(tile.End));
-            if (x1 <= viewLeft || x0 >= viewRight || x1 <= x0) continue;
-            var brush = tile.State switch
-            {
-                PreviewCacheState.Ready => _cacheReady,
-                PreviewCacheState.Rendering => _cacheRendering,
-                PreviewCacheState.Failed => _cacheFailed,
-                _ => _cacheQueued
-            };
-            context.FillRectangle(brush,
-                new Rect(x0, RulerHeight - 5, Math.Max(1, x1 - x0), 4));
-        }
+
+    }
+
+    private double MediaDistance(double from, double to, double left, double right)
+    {
+        var focus = XAt(Project?.PlayheadSeconds ?? 0);
+        if (focus < left || focus > right) focus = (left + right) / 2;
+        return Math.Abs(focus - Math.Clamp(focus, from, Math.Max(from, to)));
     }
 
     private void DrawFirstThumbnail(DrawingContext context, TimelineClip clip,
@@ -480,6 +496,7 @@ public partial class TimelineView : Control
         // middle of a long clip is visible.
         if (clipX < viewportLeft || clipX >= viewportRight || clipWidth < 2)
             return;
+        MediaCache.SetRequestPriority(MediaDistance(clipX, clipX, viewportLeft, viewportRight));
         var thumbnail = MediaCache.GetVideoFrame(
             asset, clip.SourceIn, ProxyVideoLookup?.Invoke(asset));
         if (thumbnail is null) return;
@@ -517,6 +534,9 @@ public partial class TimelineView : Control
                  t < (visibleTo - clipX) / Pps; t += step)
             {
                 var sourceTime = clip.SourceAt(t);
+                var tileX = clipX + t * Pps;
+                MediaCache.SetRequestPriority(MediaDistance(tileX,
+                    Math.Min(visibleTo, tileX + step * Pps), viewportLeft, viewportRight));
                 var tile = MediaCache.GetVideoFrame(asset,
                     Math.Clamp(sourceTime, 0,
                         Math.Max(0, asset.DurationSeconds - .001)), proxy);
@@ -543,8 +563,13 @@ public partial class TimelineView : Control
         var proxyPath = ProxyVideoLookup?.Invoke(asset);
         for (var tile = firstTile; tile < lastTile; tile++)
         {
-            var frames = MediaCache.GetVideo(asset,
-                tile / TimelineMediaDecoder.ThumbnailsPerChunk, proxyPath);
+            var chunk = tile / TimelineMediaDecoder.ThumbnailsPerChunk;
+            var chunkFrom = Math.Max(visibleFrom, XAt(clip.Start + chunk *
+                TimelineMediaDecoder.VideoChunkSeconds - clip.SourceIn));
+            var chunkTo = Math.Min(visibleTo, XAt(clip.Start + (chunk + 1) *
+                TimelineMediaDecoder.VideoChunkSeconds - clip.SourceIn));
+            MediaCache.SetRequestPriority(MediaDistance(chunkFrom, chunkTo, viewportLeft, viewportRight));
+            var frames = MediaCache.GetVideo(asset, chunk, proxyPath);
             var index = tile % TimelineMediaDecoder.ThumbnailsPerChunk;
             if (frames is null || index >= frames.Count) continue;
 
@@ -582,7 +607,7 @@ public partial class TimelineView : Control
         // footprint preserves narrow transients when zoomed out (also for
         // monotonic reverse/ramped source mappings). One path per clip
         // replaces hundreds of independent drawing commands.
-        var chunks = new Dictionary<int, WaveformPeakPyramid?>();
+        var chunks = new Dictionary<int, (WaveformPeakPyramid? Peaks, double Priority)>();
         var geometry = new StreamGeometry();
         using (var path = geometry.Open())
         {
@@ -602,11 +627,18 @@ public partial class TimelineView : Control
                 {
                     var origin = chunk * (double)TimelineMediaDecoder.WaveformChunkSeconds;
                     if (origin >= asset.DurationSeconds) break;
-                    if (!chunks.TryGetValue(chunk, out var peaks))
+                    var distance = !clip.TimeRemap.Enabled
+                        ? MediaDistance(Math.Max(fromX, XAt(clip.Start + origin - clip.SourceIn)),
+                            Math.Min(toX, XAt(clip.Start + origin + TimelineMediaDecoder.WaveformChunkSeconds - clip.SourceIn)),
+                            viewportLeft, viewportRight)
+                        : MediaDistance(x, Math.Min(toX, x + 2), viewportLeft, viewportRight);
+                    if (!chunks.TryGetValue(chunk, out var requested) || distance < requested.Priority)
                     {
-                        peaks = MediaCache.GetAudioPyramid(asset, chunk);
-                        chunks.Add(chunk, peaks);
+                        MediaCache.SetRequestPriority(distance);
+                        requested = (MediaCache.GetAudioPyramid(asset, chunk), distance);
+                        chunks[chunk] = requested;
                     }
+                    var peaks = requested.Peaks;
                     if (peaks is null || peaks.Count == 0) continue;
                     var begin = (int)Math.Floor(Math.Max(0, low - origin) *
                         TimelineMediaDecoder.PeaksPerSecond);
@@ -1078,6 +1110,7 @@ public partial class TimelineView : Control
             SelectedClipId = null;
             SelectionChanged?.Invoke();
             _gesture = Gesture.Playhead;
+            ScrubStarted?.Invoke();
             UpdatePlayhead(point.X, e.KeyModifiers);
         }
         else
@@ -1190,8 +1223,9 @@ public partial class TimelineView : Control
         e.Handled = true;
     }
 
-    private void UpdatePlayhead(double x, KeyModifiers modifiers)
+    private void UpdatePlayhead(double x, KeyModifiers modifiers, bool skipUnchanged = false)
     {
+        using var measurement = RendererProfiler.Measure("Timeline pointer seek dispatch ms");
         if (Project is null) return;
         var candidate = TimeAt(x);
         var enabled = SnappingEnabled && (modifiers & KeyModifiers.Shift) == 0;
@@ -1201,7 +1235,10 @@ public partial class TimelineView : Control
             snapMarkers: SnapToMarkers, thresholdPixels: SnapStrengthPixels,
             snapBeats: SnapToBeats, clipCandidates: enabled && SnapToClipEdges
                 ? ClipIndex.NearEdges(candidate, null, SnapThreshold) : null).Time;
-        Project.PlayheadSeconds = TimelineEditing.Quantize(Project, snapped);
+        var time = PreviewFrameConsistency.Snap(snapped, ClipIndex.EndTime(),
+            Project.SequenceSettings.FrameRate);
+        if (skipUnchanged && time.Equals(Project.PlayheadSeconds)) return;
+        Project.PlayheadSeconds = time;
         PlayheadChanged?.Invoke();
         ShowPlayhead();
     }
@@ -1220,7 +1257,7 @@ public partial class TimelineView : Control
         if (MoveMarquee(point)) return;
         if (_gesture == Gesture.Playhead)
         {
-            UpdatePlayhead(point.X, e.KeyModifiers);
+            UpdatePlayhead(point.X, e.KeyModifiers, skipUnchanged: true);
             return;
         }
         if (TryHandleAdvancedMotion(e, point)) return;
@@ -1280,6 +1317,7 @@ public partial class TimelineView : Control
         if (!_original.TryGetValue(_activeClip.Id, out var active)) return;
         var movingClips = _original.Keys.Select(id => ClipIndex.ById(id)).OfType<TimelineClip>().ToArray();
         if (movingClips.Length == 0) return;
+        var previousLanes = movingClips.Select(c => c.TrackIndex).ToArray();
         var delta = (point.X - _dragOrigin.X) / Pps;
         var snap = SnappingEnabled && (e.KeyModifiers & KeyModifiers.Shift) == 0;
         var excluded = _original.Keys;
@@ -1415,11 +1453,20 @@ public partial class TimelineView : Control
              Math.Abs(c.Duration - original.Duration) > 0.00001 ||
              Math.Abs(c.SourceIn - original.SourceIn) > 0.00001 ||
              c.TrackIndex != original.Track));
-        InvalidateVisual();
+        InvalidateEditedLanes(movingClips, previousLanes);
     }
 
     private void FinishGesture()
     {
+        if (_gesture == Gesture.Playhead)
+        {
+            _gesture = Gesture.None;
+            _snapGuideTime = null;
+            _snapGuideLabel = "";
+            ScrubCompleted?.Invoke();
+            InvalidateOverlay();
+            return;
+        }
         if (_gesture == Gesture.Advanced && _editChanged)
             _advancedEdit?.Complete();
         var changed = (_gesture is Gesture.Move or Gesture.TrimStart or Gesture.TrimEnd
@@ -1474,6 +1521,8 @@ public partial class TimelineView : Control
             e.Pointer.Capture(null);
             return;
         }
+        if (_gesture == Gesture.Playhead)
+            UpdatePlayhead(e.GetPosition(this).X, e.KeyModifiers, skipUnchanged: true);
         FinishGesture();
         e.Pointer.Capture(null);
     }
@@ -1493,7 +1542,7 @@ public partial class TimelineView : Control
         var pointerX = e.GetPosition(this).X;
         var anchor = TimeAt(Math.Max(HeaderWidth, pointerX));
         var content = Math.Max(
-            Project.Clips.Select(c => c.Start + c.Duration).DefaultIfEmpty(0).Max(),
+            ClipIndex.EndTime(),
             Project.Markers.Select(m => m.Time).DefaultIfEmpty(0).Max());
         Project.ZoomPixelsPerSecond = TimelineZoom.Step(Project.ZoomPixelsPerSecond,
             Math.Sign(e.Delta.Y), content);

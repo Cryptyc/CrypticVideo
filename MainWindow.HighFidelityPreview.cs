@@ -191,6 +191,7 @@ public partial class MainWindow
                         _viewerImage.Source = bitmap;
                         _viewerImage.IsVisible = true;
                         _viewerImage.InvalidateVisual();
+                        _timelineAcceptanceSubmission?.Invoke(frame, "Refined software submission", true);
                     }
                     if (_previewPlaceholder is not null)
                         _previewPlaceholder.IsVisible = false;
