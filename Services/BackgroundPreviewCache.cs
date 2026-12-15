@@ -840,30 +840,22 @@ internal sealed class BackgroundPreviewCache : IDisposable
         generation = ManualGeneration;
         revision = ManualContentRevision;
         var total = TotalFrames(sequence);
-        var ranges = ManualRanges.OrderBy(r => r.FirstFrame).ToArray();
+        var ranges = ManualRanges.Where(r=>r.Width>960).OrderBy(r=>r.FirstFrame).ToArray();
         if (!NativeGpuPrerender.HdrEnabled || total <= 0 ||
-            total > SegmentFrames * GpuCompositePlan.MaximumVideoSources ||
             Math.Abs(sequence.Settings.AspectRatio - 16d / 9d) > .001 ||
             !NativeGpuExportService.IsFrameAligned(sequence.DurationSeconds, sequence.FrameRate))
             return Array.Empty<Segment>();
-        // Until HDR rolling handoffs are qualified, only use a complete,
-        // contiguous sequence of explicitly requested HDR tiles.
-        var cursor = 0;
-        foreach (var range in ranges)
-        {
-            if (range.FirstFrame != cursor || range.Width <= 960) return Array.Empty<Segment>();
-            cursor = range.EndFrame;
-        }
-        if (cursor != total) return Array.Empty<Segment>();
         var result = new List<Segment>();
-        for (var frame = 0; frame < total; frame += SegmentFrames)
+        foreach(var index in ranges.SelectMany(r=>r.Tiles).Distinct().OrderBy(i=>i))
         {
-            var owner = ranges.FirstOrDefault(r => r.FirstFrame <= frame && r.EndFrame > frame);
-            if (owner is null || !TryGetCore(sequence, frame / sequence.FramesPerSecond, true,
-                owner.Width, out var tile, out var offset, hdrInspection: true) ||
-                tile is null || offset != 0 || tile.StartFrame != frame ||
-                tile.FrameCount != Math.Min(SegmentFrames, total - frame))
-                return Array.Empty<Segment>();
+            var frame=checked(index*SegmentFrames);
+            var owner=ranges.Single(r=>r.ContainsTile(index,sequence.FrameRate));
+            // A tile can include context outside its requested region. The
+            // playback selector separately clips the interval to that region.
+            if(frame>=total || !TryGetCore(sequence, frame / sequence.FramesPerSecond, true,
+                owner.Width, out var tile, out var offset, hdrInspection:true) ||
+                tile is null || offset!=0 || tile.StartFrame!=frame ||
+                tile.FrameCount!=Math.Min(SegmentFrames,total-frame)) continue;
             result.Add(tile);
         }
         return HdrInspectionCurrent(generation, revision, result) ? result.ToArray() : Array.Empty<Segment>();
