@@ -1564,8 +1564,9 @@ Check("actual VFR optical flow and shutter plan preserve requested timestamps an
         Near(evaluated.Times[0],clip.SourceIn+4d/30,"shutter source clock");
         Near(evaluated.Layers[0].OrderedStack[31].Flags.Z,.75,"shutter amount");
         var software=StackEffectFilterBuilder.Video(new[]{effect},motionFlowRate:rate);
-        Expect(software.Contains("minterpolate=fps=120/1") && software.Contains("alphamerge=shortest=1"),"SDR motion fallback");
-        Expect(StackEffectFilterBuilder.Video(new[]{effect},bitDepth:10,motionFlowRate:rate).Contains("tmix=frames=3"),
+        Expect(software.Contains("minterpolate=fps=120/1") && software.Contains("maskedmerge=planes=7") && software.Contains("c3_expr=A"),"SDR motion fallback");
+        Expect(StackEffectFilterBuilder.Video(new[]{effect},bitDepth:10,motionFlowRate:rate).Contains("maskedmerge=planes=7") &&
+            !StackEffectFilterBuilder.Video(new[]{effect},bitDepth:10,motionFlowRate:rate).Contains("minterpolate"),
             "HDR must retain precision rather than use 8-bit minterpolate");
         Expect(!GpuOpticalFlowTiming.IsSupportedSourceRange(clip with {SourceIn=2.015},rate,asset.DurationSeconds),
             "source beyond duration admitted");
