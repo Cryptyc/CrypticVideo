@@ -20,6 +20,8 @@ Texture2D<float4> second : register(t1);
 Texture2D<float4> forwardFlow : register(t2);
 Texture2D<float4> backwardFlow : register(t3);
 Texture2D<float4> cutInfo : register(t4);
+Texture2D<float4> halfFirst : register(t5), halfSecond : register(t6);
+Texture2D<float4> quarterFirst : register(t7), quarterSecond : register(t8);
 RWTexture2D<float4> result : register(u0);
 SamplerState linearClamp : register(s0);
 cbuffer Parameters : register(b0) {
@@ -41,28 +43,42 @@ float Cost(int2 p, int2 d) {
     }
     return sum/9.0;
 }
-// Low-pass wider support at the coarse search scale. Bilinear samples
-// between four pixels reduce high-frequency aliasing of stride-4 searches.
-float CoarseCost(int2 p,int2 d) {
+// Build actual box-filtered GPU pyramids. Each level has ceil dimensions.
+[numthreads(8,8,1)]
+void DownsampleCS(uint3 id:SV_DispatchThreadID) {
+    uint w,h,sw,sh;result.GetDimensions(w,h);first.GetDimensions(sw,sh);
+    if(id.x>=w || id.y>=h)return;
+    float sum=0;uint count=0;
+    [unroll] for(uint y=0;y<2;y++) [unroll] for(uint x=0;x<2;x++) {
+        uint2 p=id.xy*2+uint2(x,y);
+        if(p.x<sw && p.y<sh){sum+=Luma(first.Load(int3(p,0)));count++;}
+    }
+    float l=sum/max(1u,count);result[id.xy]=float4(l,l,l,1);
+}
+float PyramidCost(int2 p,int2 d,bool quarter) {
+    uint w,h;
+    if(quarter)quarterFirst.GetDimensions(w,h);else halfFirst.GetDimensions(w,h);
     float sum=0;
-    [unroll] for(int y=-4;y<=4;y+=4) {
-        [unroll] for(int x=-4;x<=4;x+=4) {
-            float2 a=clamp(float2(p+int2(x,y))+.5,0,float2(width-1,height-1));
-            float2 b=a+float2(d);
-            if(!Inside(b)) sum+=1;
-            else {
-                float2 size=float2(width,height);
-                sum+=abs(Luma(first.SampleLevel(linearClamp,(a+.5)/size,0))-
-                         Luma(second.SampleLevel(linearClamp,(b+.5)/size,0)));
-            }
+    [unroll] for(int y=-1;y<=1;y++) [unroll] for(int x=-1;x<=1;x++) {
+        int2 a=clamp(p+int2(x,y),0,int2(w-1,h-1)),b=a+d;
+        if(any(b<0)||any(b>=int2(w,h)))sum+=1;
+        else {
+            float l=quarter?quarterFirst.Load(int3(a,0)).r:halfFirst.Load(int3(a,0)).r;
+            float m=quarter?quarterSecond.Load(int3(b,0)).r:halfSecond.Load(int3(b,0)).r;
+            sum+=abs(l-m);
         }
     }
     return sum/9;
 }
+void PyramidCandidate(int2 p,int2 d,bool quarter,inout int2 best,inout float score) {
+    if(any(abs(d)>(quarter?16:32)))return;
+    float cost=PyramidCost(p,d,quarter)+.00015*float(abs(d.x)+abs(d.y));
+    if(cost<score){best=d;score=cost;}
+}
 void Candidate(int2 p, int2 d, inout int2 best, inout float score) {
     // Prefer the smallest motion when texture is ambiguous. Bound every
     // candidate even during refinement, independently of image dimensions.
-    if(any(abs(d)>24)) return;
+    if(any(abs(d)>64)) return;
     float s=Cost(p,d)+.00015*float(abs(d.x)+abs(d.y));
     if(s<score) { score=s; best=d; }
 }
@@ -78,18 +94,22 @@ void EstimateCS(uint3 id:SV_DispatchThreadID) {
         [loop] for(int sx=-3;sx<=3;sx++)
             Candidate(p,int2(sx,sy),best,score);
     int2 coarse=0;
-    float coarseScore=CoarseCost(p,coarse);
-    [loop] for(int y=-24;y<=24;y+=4)
-        [loop] for(int x=-24;x<=24;x+=4) {
-            int2 d=int2(x,y);
-            float c=CoarseCost(p,d)+.00015*float(abs(x)+abs(y));
-            if(c<coarseScore) {coarse=d;coarseScore=c;}
-        }
-    // Refine the low-pass hypothesis at full resolution; keep the direct
-    // small-motion hypothesis as an independent candidate.
+    float coarseScore=PyramidCost(p/4,coarse,true);
+    // Search every coarse integer displacement; small textured features
+    // are refined separately on the original raster.
+    [loop] for(int y=-16;y<=16;y+=2)
+        [loop] for(int x=-16;x<=16;x+=2)
+            PyramidCandidate(p/4,int2(x,y),true,coarse,coarseScore);
+    int2 origin4=coarse;
+    [unroll] for(int y=-1;y<=1;y++) [unroll] for(int x=-1;x<=1;x++)
+        PyramidCandidate(p/4,origin4+int2(x,y),true,coarse,coarseScore);
+    int2 half=coarse*2,origin2=half;
+    float halfScore=PyramidCost(p/2,half,false)+.00015*float(abs(half.x)+abs(half.y));
+    [loop] for(int y=-2;y<=2;y++) [loop] for(int x=-2;x<=2;x++)
+        PyramidCandidate(p/2,origin2+int2(x,y),false,half,halfScore);
     [loop] for(int cy=-3;cy<=3;cy++)
         [loop] for(int cx=-3;cx<=3;cx++)
-            Candidate(p,coarse+int2(cx,cy),best,score);
+            Candidate(p,half*2+int2(cx,cy),best,score);
     [unroll] for(int level=0;level<2;level++) {
         int step=2-level;
         int2 origin=best;
@@ -114,8 +134,8 @@ void EstimateCS(uint3 id:SV_DispatchThreadID) {
         float cx0=Cost(p,best-int2(1,0)),cx1=Cost(p,best+int2(1,0));
         float cy0=Cost(p,best-int2(0,1)),cy1=Cost(p,best+int2(0,1));
         float dx=cx0+cx1-2*error,dy=cy0+cy1-2*error;
-        if(dx>.001 && abs(best.x)<24) refined.x+=clamp(.5*(cx0-cx1)/dx,-.5,.5);
-        if(dy>.001 && abs(best.y)<24) refined.y+=clamp(.5*(cy0-cy1)/dy,-.5,.5);
+        if(dx>.001 && abs(best.x)<64) refined.x+=clamp(.5*(cx0-cx1)/dx,-.5,.5);
+        if(dy>.001 && abs(best.y)<64) refined.y+=clamp(.5*(cy0-cy1)/dy,-.5,.5);
     }
     result[id.xy]=float4(refined,error,confidence);
 }
@@ -123,8 +143,24 @@ float2 ImageUV(float2 p) { return (p+.5)/float2(width,height); }
 float2 FlowUV(float2 p) {
     return ((p-4)/8+.5)/float2(gridWidth,gridHeight);
 }
-float4 F(float2 p) { return forwardFlow.SampleLevel(linearClamp,FlowUV(p),0); }
-float4 B(float2 p) { return backwardFlow.SampleLevel(linearClamp,FlowUV(p),0); }
+// Edge-aware per-pixel field reconstruction from the compact vector grid.
+float4 DenseField(float2 p,bool forward) {
+    float2 q=(p-4)/8;int2 base=int2(floor(q));float2 fracQ=frac(q);
+    float l=Luma(forward?first.SampleLevel(linearClamp,ImageUV(p),0):second.SampleLevel(linearClamp,ImageUV(p),0));
+    float4 sum=0;float weights=0;
+    [unroll] for(int y=0;y<=1;y++) [unroll] for(int x=0;x<=1;x++) {
+        int2 cell=clamp(base+int2(x,y),0,int2(gridWidth-1,gridHeight-1));
+        float4 v=forward?forwardFlow.Load(int3(cell,0)):backwardFlow.Load(int3(cell,0));
+        float2 center=min(float2(cell*8+4),float2(width-1,height-1));
+        float other=Luma(forward?first.SampleLevel(linearClamp,ImageUV(center),0):second.SampleLevel(linearClamp,ImageUV(center),0));
+        float weight=(x?fracQ.x:1-fracQ.x)*(y?fracQ.y:1-fracQ.y);
+        weight*=max(.01,1-abs(l-other))*max(.05,v.w);
+        sum+=v*weight;weights+=weight;
+    }
+    return sum/max(weights,1e-6);
+}
+float4 F(float2 p) { return DenseField(p,true); }
+float4 B(float2 p) { return DenseField(p,false); }
 float4 AColor(float2 p) { return first.SampleLevel(linearClamp,ImageUV(p),0); }
 float4 BColor(float2 p) { return second.SampleLevel(linearClamp,ImageUV(p),0); }
 float Reliability(float4 v,float4 inverse) {
@@ -236,6 +272,7 @@ GpuOpticalFlow::GpuOpticalFlow(ID3D11Device* device,UINT w,UINT h,UINT profile)
     if(!device || profile>2 || w<8 || h<8 || w>MaxWidth || h>MaxHeight ||
        device->GetFeatureLevel()<D3D_FEATURE_LEVEL_11_0)
         throw std::invalid_argument("Unsupported GPU optical flow raster or device.");
+    downsample_=Compile(device,"DownsampleCS");
     estimate_=Compile(device,"EstimateCS");
     classify_=Compile(device,"ClassifyCS");
     synthesize_=Compile(device,"SynthesizeCS");
@@ -249,6 +286,7 @@ GpuOpticalFlow::GpuOpticalFlow(ID3D11Device* device,UINT w,UINT h,UINT profile)
     Check(device->CreateSamplerState(&s,&sampler_),"Optical flow sampler allocation failed.");
     forward_=Allocate(gridWidth_,gridHeight_);
     backward_=Allocate(gridWidth_,gridHeight_);
+    for(int i=0;i<2;i++){half_[i]=Allocate((w+1)/2,(h+1)/2);quarter_[i]=Allocate((w+3)/4,(h+3)/4);}
     cut_=Allocate(1,1);
     output_=Allocate(width_,height_);
 }
@@ -305,13 +343,13 @@ void GpuOpticalFlow::Dispatch(ID3D11DeviceContext* c,ID3D11ComputeShader* shader
     c->CSSetShader(shader,nullptr,0);
     c->CSSetConstantBuffers(0,1,&cb);
     c->CSSetSamplers(0,1,&sampler);
-    c->CSSetShaderResources(0,5,inputs);
+    c->CSSetShaderResources(0,9,inputs);
     c->CSSetUnorderedAccessViews(0,1,&uav,nullptr);
     c->Dispatch((w+7)/8,(h+7)/8,1);
-    ID3D11ShaderResourceView* empty[5]{};
+    ID3D11ShaderResourceView* empty[9]{};
     uav=nullptr; cb=nullptr; sampler=nullptr;
     c->CSSetUnorderedAccessViews(0,1,&uav,nullptr);
-    c->CSSetShaderResources(0,5,empty);
+    c->CSSetShaderResources(0,9,empty);
     c->CSSetConstantBuffers(0,1,&cb);
     c->CSSetSamplers(0,1,&sampler);
     c->CSSetShader(nullptr,nullptr,0);
@@ -322,9 +360,19 @@ void GpuOpticalFlow::Estimate(ID3D11DeviceContext* c,ID3D11ShaderResourceView* a
     first_.Reset(); second_.Reset();
     ValidateContext(c); ValidateInput(a); ValidateInput(b);
     Constants p{width_,height_,gridWidth_,gridHeight_,0,0,0,profile_};
-    ID3D11ShaderResourceView* inputs[5]{a,b,nullptr,nullptr,nullptr};
+    ID3D11ShaderResourceView* inputs[9]{};
+    for(int i=0;i<2;i++) {
+        inputs[0]=i?b:a;
+        Dispatch(c,downsample_.Get(),half_[i],inputs,p,(width_+1)/2,(height_+1)/2);
+        inputs[0]=half_[i].srv.Get();
+        Dispatch(c,downsample_.Get(),quarter_[i],inputs,p,(width_+3)/4,(height_+3)/4);
+    }
+    inputs[0]=a;inputs[1]=b;
+    inputs[5]=half_[0].srv.Get();inputs[6]=half_[1].srv.Get();
+    inputs[7]=quarter_[0].srv.Get();inputs[8]=quarter_[1].srv.Get();
     Dispatch(c,estimate_.Get(),forward_,inputs,p,gridWidth_,gridHeight_);
     inputs[0]=b; inputs[1]=a;
+    std::swap(inputs[5],inputs[6]);std::swap(inputs[7],inputs[8]);
     Dispatch(c,estimate_.Get(),backward_,inputs,p,gridWidth_,gridHeight_);
     inputs[0]=a; inputs[1]=b; inputs[2]=forward_.srv.Get(); inputs[3]=backward_.srv.Get();
     Dispatch(c,classify_.Get(),cut_,inputs,p,1,1);
@@ -337,7 +385,7 @@ void GpuOpticalFlow::Synthesize(ID3D11DeviceContext* c,float t,float shutter,boo
        !std::isfinite(shutter) || shutter<0 || shutter>1)
         throw std::invalid_argument("Invalid optical flow synthesis request.");
     Constants p{width_,height_,gridWidth_,gridHeight_,t,shutter,cut?1u:0u,profile_};
-    ID3D11ShaderResourceView* inputs[5]{first_.Get(),second_.Get(),forward_.srv.Get(),backward_.srv.Get(),cut_.srv.Get()};
+    ID3D11ShaderResourceView* inputs[9]{first_.Get(),second_.Get(),forward_.srv.Get(),backward_.srv.Get(),cut_.srv.Get()};
     Dispatch(c,synthesize_.Get(),output_,inputs,p,width_,height_);
     outputReady_=true;
 }
@@ -422,7 +470,7 @@ public:
         }
         if(accepted<3 || sum<1.5f)return false;
         dx/=sum;dy/=sum;
-        return std::isfinite(dx)&&std::isfinite(dy)&&std::hypot(dx,dy)<=34;
+        return std::isfinite(dx)&&std::isfinite(dy)&&std::hypot(dx,dy)<=91;
     }
 };
 }
