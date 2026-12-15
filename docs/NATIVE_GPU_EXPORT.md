@@ -1,6 +1,6 @@
 # PR 8 — Native GPU export 2.0 (experimental Windows path)
 
-The previous NVIDIA-only native delivery path is extended to select the encoder on the compositor's actual DXGI adapter: NVIDIA NVENC, AMD AMF, or Intel Quick Sync. H.264 and HEVC use same-device D3D11 video processor conversion; Quick Sync derives a device and frame context from D3D11 and requests direct hardware mapping. No CPU video-frame transfer is introduced in the encoding loop. The worker reports the selected backend only after successful encoder initialization. Older export ABI 2 libraries fall back (preview ABI is unchanged).
+The previous NVIDIA-only native delivery path is extended to select the encoder on the compositor's actual DXGI adapter: NVIDIA NVENC, AMD AMF, or Intel Quick Sync. H.264 and HEVC use same-device D3D11 video processor conversion; Quick Sync derives a device and frame context from D3D11 and requests direct hardware mapping. No CPU video-frame transfer is introduced in the encoding loop. The worker reports the selected backend only after successful encoder initialization. Older export ABI 2/3 libraries fall back (preview ABI is unchanged).
 
 MP4 stereo and 5.1 AAC delivery use the existing audio graph. The final stream-copy mux and independent metadata gate check channel count and surround layout. Native HDR remains separately opted in, subject to driver support and existing metadata/parity gates. Unsupported combinations fall back to the established FFmpeg coordinator. No default opt-in change.
 
@@ -74,3 +74,22 @@ The smoke requires actual native H.264 and HEVC success (fallback fails the test
 ## Implementation boundaries
 
 `NativeGpuExportService` owns eligibility, source leases, staging, audio stream-copy mux and independent validation. `NativeExportWorker` owns the isolated encoder lifetime and bounded frame protocol. `GpuCompositePlan.EvaluateExport` evaluates integer frame boundaries separately from interactive preview. `NativeGpuCompositor` owns the optional managed ABI. `GpuExportEncoder.h` owns D3D11 video processor and pinned FFmpeg encoding/mux resources. `TimelineRenderService` remains the sole export coordinator, retaining its existing candidate list, VST3 preparation, resource admission and FFmpeg fallback.
+
+## Native GPU export 2.0 follow-up
+
+- SDR AV1 MP4 is available through the export and delivery interfaces, with NVENC/QSV/AMF native attempts and same-codec FFmpeg hardware/software candidates. AV1 hardware availability depends on the GPU generation and bundled runtime. HDR continues to require HEVC Main10.
+- Native delivery supports even canvas-matched portrait, square and landscape outputs within 3840x2160. Original video/PNG media must match the canvas aspect; mixed-aspect fitting and exports requiring output letterboxing continue to use FFmpeg, never stretch silently. The interactive preview admission rules are unchanged.
+- Exact parity coverage and thresholds are retained. Small proof sample sets (up to 64 MiB) avoid temporary disk I/O; larger proofs retain bounded scratch storage. Full software reference traversal still costs time. Encode, mux and parity timings are recorded separately.
+- Professional MOV/PNG output uses the established software encoder path. This milestone does not claim direct hardware ProRes/DNxHR encoding or native GPU PNG sequence delivery.
+
+### Windows hardware qualification and 4K benchmark
+
+From a clean checkout of the PR on Windows x64 PowerShell 7.2+, with the Visual Studio C++ workload and .NET SDK:
+
+```powershell
+pwsh -File scripts/Test-WindowsIntegration.ps1 -Profile short -RequireHardware -NativeExportMatrix -ExpectedNativeEncoder nvenc
+````
+
+Repeat on physical Intel (`qsv`) and AMD (`amf`) systems. Add `-NativeExportAv1` on AV1-capable hardware. The matrix generates tagged portrait, square, 4K59.94, PQ and HLG fixtures, checks native delivery without fallback, and measures identical ordinary/native automatic exports at 4K including all validation. The benchmark writes machine-readable `NATIVE_EXPORT_BENCHMARK` JSON lines to the step stdout log, with wall time, fps, encoder, bytes, CPU/working-set profiler data, phase timings and sampled process-attributed GPU memory/engine counters (null when unavailable). GPU sampling is approximate, not a driver-level peak or a zero-copy proof. Report results separately by vendor, driver and codec; do not interpret an unavailable counter as zero.
+
+Physical GPU tests and Windows builds have not been run in the implementation environment. Keep the opt-in until qualification passes. HDR fixture tags and the runtime parity gate test encoded signalling/fidelity; independent calibrated HDR patterns, audio channel identity, long-duration sync and driver/device-loss tests remain physical acceptance tasks.

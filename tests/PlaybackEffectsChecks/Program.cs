@@ -112,9 +112,10 @@ if (args.Length > 0 && args[0] == "--native-export-smoke")
 {
     try
     {
-        if (args.Length != 2)
-            throw new ArgumentException("Usage: --native-export-smoke <1080p30-SDR-with-audio.mp4>");
-        await CrypticVideo.Tests.NativeExportSmoke.RunAsync(args[1]);
+        if (args.Length < 2 || args.Skip(2).Any(a => a is not ("--av1" or "--benchmark")))
+            throw new ArgumentException("Usage: --native-export-smoke <tagged-video-with-audio.mp4> [--av1] [--benchmark]");
+        await CrypticVideo.Tests.NativeExportSmoke.RunAsync(args[1],
+            av1: args.Contains("--av1"), benchmark: args.Contains("--benchmark"));
         Console.WriteLine("PASS native GPU export hardware acceptance");
     }
     catch (Exception ex)

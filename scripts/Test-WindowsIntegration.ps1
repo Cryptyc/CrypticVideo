@@ -12,6 +12,9 @@ param(
     [ValidateSet('short','standard','extended','overnight')][string]$Profile = 'standard',
     [switch]$Hardware,
     [switch]$RequireHardware,
+    [switch]$NativeExportMatrix,
+    [switch]$NativeExportAv1,
+    [ValidateSet('nvenc','qsv','amf')][string]$ExpectedNativeEncoder,
     [string]$SubjectModel = '',
     [string]$SubjectVideo = ''
 )
@@ -23,7 +26,7 @@ if (-not $IsWindows -or -not [Environment]::Is64BitProcess -or
     [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {
     throw 'Run with x64 PowerShell 7.2+ on Windows.'
 }
-if ($RequireHardware) { $Hardware = $true }
+if ($RequireHardware -or $NativeExportMatrix -or $NativeExportAv1) { $Hardware = $true }
 if ([bool]$SubjectModel -ne [bool]$SubjectVideo) { throw 'Supply both SubjectModel and SubjectVideo.' }
 if ($SubjectModel) {
     $SubjectModel = (Resolve-Path -LiteralPath $SubjectModel).Path
@@ -289,7 +292,33 @@ try {
                 Add-Step 'gpu-fidelity-evidence' 'Passed' 'All eight scenes contain five unique software/native parity frames using the pinned FFmpeg binary.'
             } catch { Add-Step 'gpu-fidelity-evidence' 'Failed' $_.Exception.Message }
         }
-        Run-Checks 'native-export' @('--native-export-smoke',$exportFixture) -Needs ($mediaNeeds+$gpuNeeds+@('native-export-fixture')) -PassPattern 'PASS native GPU export hardware acceptance' -TimeoutSeconds 1800
+        $previousNativeBackend = $env:CRYPTICVIDEO_NATIVE_EXPORT_EXPECT_BACKEND
+        try {
+            if ($ExpectedNativeEncoder) { $env:CRYPTICVIDEO_NATIVE_EXPORT_EXPECT_BACKEND = $ExpectedNativeEncoder }
+            Run-Checks 'native-export' @('--native-export-smoke',$exportFixture) -Needs ($mediaNeeds+$gpuNeeds+@('native-export-fixture')) -PassPattern 'PASS native GPU export hardware acceptance' -TimeoutSeconds 1800
+            if ($NativeExportAv1) {
+                Run-Checks 'native-export-av1' @('--native-export-smoke',$exportFixture,'--av1') -Needs ($mediaNeeds+$gpuNeeds+@('native-export-fixture')) -PassPattern 'PASS native GPU export hardware acceptance' -TimeoutSeconds 1800
+            }
+            if ($NativeExportMatrix) {
+                $cases = @(
+                    @{ name='portrait'; size='1080x1920'; rate='30000/1001'; seconds='4'; transfer='bt709'; encoder='libx264'; pix='yuv420p'; primaries='bt709'; matrix='bt709' },
+                    @{ name='square'; size='1080x1080'; rate='25'; seconds='4'; transfer='bt709'; encoder='libx264'; pix='yuv420p'; primaries='bt709'; matrix='bt709' },
+                    @{ name='4k60'; size='3840x2160'; rate='60000/1001'; seconds='16'; transfer='bt709'; encoder='libx264'; pix='yuv420p'; primaries='bt709'; matrix='bt709' },
+                    @{ name='pq'; size='1920x1080'; rate='30'; seconds='4'; transfer='smpte2084'; encoder='libx265'; pix='yuv420p10le'; primaries='bt2020'; matrix='bt2020nc' },
+                    @{ name='hlg'; size='1920x1080'; rate='30'; seconds='4'; transfer='arib-std-b67'; encoder='libx265'; pix='yuv420p10le'; primaries='bt2020'; matrix='bt2020nc' }
+                )
+                foreach ($case in $cases) {
+                    $path = Join-Path $media ("native-export-" + $case.name + ".mp4")
+                    $fixtureStep = "native-export-fixture-" + $case.name
+                    $filter = "setparams=range=limited:color_primaries=$($case.primaries):color_trc=$($case.transfer):colorspace=$($case.matrix)"
+                    Invoke-Step $fixtureStep $ffmpeg @('-hide_banner','-loglevel','error','-nostdin','-f','lavfi','-i',"testsrc2=size=$($case.size):rate=$($case.rate)",'-f','lavfi','-i','sine=frequency=997:sample_rate=48000','-t',$case.seconds,'-map','0:v:0','-map','1:a:0','-vf',$filter,'-c:v',$case.encoder,'-preset','veryfast','-pix_fmt',$case.pix,'-color_range','tv','-colorspace',$case.matrix,'-color_trc',$case.transfer,'-color_primaries',$case.primaries,'-c:a','aac','-movflags','+write_colr',$path) -Needs @('ffmpeg-version') -TimeoutSeconds 1800
+                    Run-Checks ("native-export-" + $case.name) @('--native-export-smoke',$path) -Needs ($mediaNeeds+$gpuNeeds+@($fixtureStep)) -PassPattern 'PASS native GPU export hardware acceptance' -TimeoutSeconds 3600
+                    if ($case.name -eq '4k60') {
+                        Run-Checks 'native-export-benchmark' @('--native-export-smoke',$path,'--benchmark') -Needs ($mediaNeeds+$gpuNeeds+@($fixtureStep)) -PassPattern 'PASS native GPU export hardware acceptance' -TimeoutSeconds 3600
+                    }
+                }
+            }
+        } finally { $env:CRYPTICVIDEO_NATIVE_EXPORT_EXPECT_BACKEND = $previousNativeBackend }
         Run-Checks 'audio-device' @('--audio-device-smoke') -Needs $mediaNeeds -PassPattern 'PASS persistent audio integration'
     } else {
         foreach ($name in @('gpu-decode','gpu-composite','gpu-fidelity','native-export','audio-device')) {

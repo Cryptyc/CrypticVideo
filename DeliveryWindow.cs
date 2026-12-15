@@ -116,7 +116,7 @@ internal sealed partial class DeliveryWindow : Window
         _preset.ItemsSource = _profiles;
         _preset.SelectedIndex = initialProfile;
         _resolution.ItemsSource = Resolutions;
-        _codec.ItemsSource = new[] { "H.264 / AVC", "H.265 / HEVC" };
+        _codec.ItemsSource = new[] { "H.264 / AVC", "H.265 / HEVC", "AV1" };
         _audioBitrate.ItemsSource = new[] { "128 kbps AAC", "192 kbps AAC",
             "256 kbps AAC", "320 kbps AAC" };
         _preset.SelectionChanged += (_, _) =>
@@ -128,13 +128,13 @@ internal sealed partial class DeliveryWindow : Window
             "Software only" };
         _mode.SelectedIndex = defaultEncoding == ExportEncodingPreference.SoftwareOnly
             ? 2 : 0;
-        _colour.ItemsSource = new[] { "Rec.709 SDR / 8-bit H.264 or HEVC",
+        _colour.ItemsSource = new[] { "Rec.709 SDR / 8-bit H.264, HEVC or AV1",
             "Rec.2020 HDR10 PQ / 10-bit HEVC",
             "Rec.2020 HLG / 10-bit HEVC" };
         _colour.SelectedIndex = 0;
         _professionalFormat.ItemsSource = new[]
         {
-            "MP4 • H.264 / HEVC", "MOV • ProRes intermediate",
+            "MP4 • H.264 / HEVC / AV1", "MOV • ProRes intermediate",
             "MOV • DNxHR intermediate", "PNG frame sequence"
         };
         _professionalFormat.SelectedIndex = 0;
@@ -429,7 +429,7 @@ internal sealed partial class DeliveryWindow : Window
                 throw new InvalidOperationException("An active queued export already targets that file.");
             var colour = (VideoColourSpace)Math.Clamp(_colour.SelectedIndex, 0, 2);
             var codec = colour == VideoColourSpace.Rec709
-                ? (ExportVideoCodec)Math.Clamp(_codec.SelectedIndex, 0, 1)
+                ? (ExportVideoCodec)Math.Clamp(_codec.SelectedIndex, 0, 2)
                 : ExportVideoCodec.Hevc;
             var subtitleFile = (_subtitleFile.Text ?? "").Trim();
             var delivery = (SubtitleDeliveryMode)Math.Clamp(
@@ -551,7 +551,7 @@ internal sealed partial class DeliveryWindow : Window
                 "PNG frames are delivered in a NEW *_frames folder, beginning at " +
                 "frame_000001.png. No audio or embedded subtitles; the existing " +
                 "destination folder will never be overwritten.",
-            _ => "MP4 offers normal hardware/software H.264/HEVC, " +
+            _ => "MP4 offers normal hardware/software H.264/HEVC/AV1, " +
                 "optional two-pass x264, and selectable mov_text subtitles. " +
                 "Choose Burn-in, selectable MP4 subtitles, or an SRT sidecar. " +
                 "Selectable/sidecar exports omit burned-in caption graphics."
@@ -607,7 +607,7 @@ internal sealed partial class DeliveryWindow : Window
             var profile = new ExportProfile(Guid.NewGuid().ToString("N"), label,
                 "User-defined delivery settings.", resolution.Width,
                 resolution.Height, ParseVideoBitrate(), SelectedAudioBitrate(),
-                (ExportVideoCodec)Math.Clamp(_codec.SelectedIndex, 0, 1),
+                (ExportVideoCodec)Math.Clamp(_codec.SelectedIndex, 0, 2),
                 SelectedProfessionalFormat(),
                 (ProfessionalMasterProfile)Math.Clamp(_masterProfile.SelectedIndex, 0, 2),
                 _twoPass.IsChecked == true);

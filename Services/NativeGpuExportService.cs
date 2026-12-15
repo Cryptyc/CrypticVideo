@@ -225,8 +225,8 @@ internal static class NativeGpuExportService
                     !double.IsFinite(asset.NominalFramesPerSecond) ||
                     Math.Abs(asset.FramesPerSecond - sequence.FramesPerSecond) > .001 ||
                     Math.Abs(asset.NominalFramesPerSecond - sequence.FramesPerSecond) > .001)
-                    throw new NotSupportedException("Native export requires 8-bit, unrotated, " +
-                        "sequence-rate SDR video. FFmpeg handles high precision and other cadences.");
+                    throw new NotSupportedException("Native export requires matching colour profile, bit depth, " +
+                        "unrotated original video and sequence cadence. Other sources use FFmpeg.");
                 media.Add(asset);
             }
             // WIC converts PNGs to BGRA8. Reject high-precision originals
@@ -459,7 +459,7 @@ internal static class NativeGpuExportService
             Math.Abs(Real(audios[0], "start_time")) > .001 ||
             !double.IsFinite(Real(audios[0], "duration")) ||
             Real(audios[0], "duration") <= 0 ||
-            Real(audios[0], "duration") > duration + 1024d / 48000 + .001))
+            Math.Abs(Real(audios[0], "duration") - duration) > 1024d / 48000 + .001))
             throw new InvalidOperationException("Native delivery failed audio stream validation.");
     }
 
