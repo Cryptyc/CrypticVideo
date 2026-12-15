@@ -105,6 +105,12 @@ internal static class NativeExportP1Checks
                 StackEffectRules.Create(StackEffectKind.Blur) }) };
         await RenderNativeAsync(seq with { Clips = new[] { graded, back } },
             settings with { Destination = Path.Combine(directory, "mixed-ordered-rotation.mp4") });
+        var masked = front with { Effects = new ClipEffects(
+            Grade: new ColorGrade(Exposure: .1),
+            Masks: new[] { new ClipMask("visible", Width: .7, Height: .8),
+                new ClipMask("effect", Application: MaskApplication.Effects, Width: .5, Height: .6) }) };
+        await RenderNativeAsync(seq with { Clips = new[] { masked, back } },
+            settings with { Destination = Path.Combine(directory, "mixed-grade-masks.mp4") });
         var slide = front with { VideoTransition = VideoTransitionKind.SlideLeft, VideoFadeIn = 1 };
         await RenderNativeAsync(seq with { Clips = new[] { slide, back } },
             settings with { Destination = Path.Combine(directory, "mixed-slide.mp4") });

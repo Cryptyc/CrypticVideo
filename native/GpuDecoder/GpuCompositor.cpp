@@ -382,9 +382,10 @@ float4 SampleEffectSource(float2 uv,bool adjustment) {
     return adjustment?BaseImage.Sample(LinearSampler,uv):
         LayerImage.Sample(LinearSampler,uv);
 }
-float4 ExpandedSpatialSample(float2 uv,float2 texel,bool adjustment,float4 effect) {
-    // Amounts are reference-canvas pixels, independent of output resolution.
-    float2 referenceTexel=Additional.x>0?Additional.x*texel:float2(1.0/960.0,1.0/540.0);
+float4 ExpandedSpatialSample(float2 uv,float2 texel,bool adjustment,float4 effect,float sourceScale) {
+    // The scale is explicit: viewer Additional.x is a monitoring mode,
+    // not a source pixel scale.
+    float2 referenceTexel=sourceScale>0?sourceScale*texel:float2(1.0/960.0,1.0/540.0);
     float4 original=SampleEffectSource(uv,adjustment);
     int kind=(int)effect.x;
     float amount=effect.y;
@@ -484,7 +485,7 @@ float4 PSStack(VSOut i):SV_TARGET {
     }
     if(abs(amount)<.000001 && kind!=5)return original;
     if(kind>=12 && kind<=15)
-        return ExpandedSpatialSample(uv,texel,false,effect);
+        return ExpandedSpatialSample(uv,texel,false,effect,Additional.x);
     float2 d=uv-.5*texel-effect.zw;
     if(kind==10)original.rgb*=1-amount*min(1,2*dot(d,d));
     if(kind==11) {
@@ -768,7 +769,8 @@ bool DeliveryUV(float2 uv,out float2 sampleUV,out float alpha) {
     float motionZoom=1;
     if(kind==15)motionZoom=(.82+.18*Transition.y)*(1+.18*(1-Transition.z));
     if(kind==16)motionZoom=(1.22-.22*Transition.y)*(1-.20*(1-Transition.z));
-    if(kind==15 || kind==16)transformed=max(2,trunc(transformed*motionZoom*.5)*2);
+    if((kind==15 || kind==16) && Polygon[1].w>.5)
+        transformed=max(2,trunc(transformed*motionZoom*.5)*2);
     float2 origin=trunc((canvasSize-transformed)*.5+
         (Transform.xy+ShiftForMotion(kind,Transition.y,Transition.z))*canvasSize);
     float2 pixel=local-origin;
@@ -892,7 +894,7 @@ float4 PSMain(VSOut i) : SV_TARGET {
     float2 texel=1.0/float2(max(1,canvasWidth),max(1,canvasHeight));
     float2 effectUV=(adjust?uv:sourceUV)-.5*texel;
     if(!ordered && (int)Effects[0].x>=12 && (int)Effects[0].x<=15) {
-        image=ExpandedSpatialSample(adjust?uv:sourceUV,texel,adjust,Effects[0]);
+        image=ExpandedSpatialSample(adjust?uv:sourceUV,texel,adjust,Effects[0],0);
         rgb=image.rgb;
     }
     if(!ordered)rgb=SimpleColour(rgb,effectUV);
@@ -1398,9 +1400,13 @@ class Compositor {
     static constexpr uint64_t kEffectCacheBytes=64ull*1024*1024;
     static constexpr int kEffectCacheLimit=2;
     std::array<RenderTexture, 4> _effectScratch;
-    std::array<RenderTexture, 4> _deliveryEffectScratch;
-    RenderTexture _deliveryMask;
-    int _deliveryScratchWidth{},_deliveryScratchHeight{};
+    struct DeliveryScratch {
+        std::array<RenderTexture,4> effects;
+        RenderTexture mask;
+        int width{},height{};
+    };
+    std::array<DeliveryScratch,kMaxStages> _deliveryScratch;
+    static constexpr uint64_t kDeliveryScratchBytes=128ull*1024*1024;
     std::array<RenderTexture, 2> _historyScratch;
     struct HistoryFrame {
         RenderTexture raster;
@@ -2144,9 +2150,7 @@ class Compositor {
         _historyIdle=0;
     }
     void DropDeliveryScratch() noexcept {
-        for(auto& surface:_deliveryEffectScratch)surface=RenderTexture{};
-        _deliveryMask=RenderTexture{};
-        _deliveryScratchWidth=_deliveryScratchHeight=0;
+        for(auto& scratch:_deliveryScratch)scratch=DeliveryScratch{};
     }
     void DropEffectScratch() noexcept {
         DropDeliveryScratch();
@@ -2399,12 +2403,12 @@ class Compositor {
     }
 
     ID3D11ShaderResourceView* OrderedEffects(ID3D11ShaderResourceView* input,
-        const LayerConstants& params,int rasterWidth=0,int rasterHeight=0,float pixelScale=0) {
-        const bool delivery=rasterWidth>0 && rasterHeight>0;
-        const int effectWidth=delivery?rasterWidth:_width;
-        const int effectHeight=delivery?rasterHeight:_height;
+        const LayerConstants& params,DeliveryScratch* deliveryScratch=nullptr,float pixelScale=0) {
+        const bool delivery=deliveryScratch!=nullptr;
+        const int effectWidth=delivery?deliveryScratch->width:_width;
+        const int effectHeight=delivery?deliveryScratch->height:_height;
         const float scale=delivery?pixelScale:effectWidth/960.0f;
-        auto& scratch=delivery?_deliveryEffectScratch:_effectScratch;
+        auto& scratch=delivery?deliveryScratch->effects:_effectScratch;
         if(_hdrProfile || !input || (params.operation.y<0 && !delivery))
             throw std::runtime_error("Invalid ordered SDR effect stage.");
         EnsureStackShader();
@@ -2581,27 +2585,40 @@ class Compositor {
             return source.view.Get();
         }
         const int width=source.exportWidth,height=source.exportHeight;
-        if(_deliveryScratchWidth!=width || _deliveryScratchHeight!=height) {
-            DropDeliveryScratch();
-            _deliveryScratchWidth=width; _deliveryScratchHeight=height;
-        }
         const bool ordered=params.advancedColour.w>.5f;
         if(!ordered && !count)return source.view.Get();
+        // Stable size-keyed workspaces avoid reallocating on every layer of
+        // every frame. All sizes share one hard resident scratch budget.
+        DeliveryScratch* workspace=nullptr;
+        uint64_t resident=0;
+        for(auto& entry:_deliveryScratch) {
+            if(entry.width==width && entry.height==height)workspace=&entry;
+            const uint64_t bytes=uint64_t(entry.width)*entry.height*4;
+            for(const auto& texture:entry.effects)if(texture.texture)resident+=bytes;
+            if(entry.mask.texture)resident+=bytes;
+        }
+        if(!workspace)for(auto& entry:_deliveryScratch)if(!entry.width) {
+            workspace=&entry; entry.width=width; entry.height=height; break;
+        }
+        if(!workspace)throw std::runtime_error("Delivery scratch table exhausted.");
         const uint64_t bytes=uint64_t(width)*height*4;
         const int required=ordered?OrderedScratchRequired(params):0;
-        if(bytes*(required+(count?1:0))>128ull*1024*1024)
-            throw std::runtime_error("Delivery source effects exceed bounded scratch memory.");
+        uint64_t missing=count && !workspace->mask.texture?bytes:0;
+        for(int k=0;k<required;k++)if(!workspace->effects[k].texture)missing+=bytes;
+        if(resident+missing>kDeliveryScratchBytes)
+            throw std::runtime_error("Delivery source effects exceed aggregate scratch memory.");
+        CheckNewScratchBytes(missing);
         D3D11_VIEWPORT viewport{};
         viewport.Width=static_cast<float>(width); viewport.Height=static_cast<float>(height);
         viewport.MaxDepth=1;
         _context->RSSetViewports(1,&viewport);
         auto* filtered=source.view.Get();
-        if(ordered) filtered=OrderedEffects(filtered,params,width,height,params.polygon[1].z);
+        if(ordered) filtered=OrderedEffects(filtered,params,workspace,params.polygon[1].z);
         _effectScratchUsed=true;
         if(!count)return filtered;
-        if(!_deliveryMask.texture) {
+        if(!workspace->mask.texture) {
             CheckNewScratchBytes(bytes);
-            InitTarget(_deliveryMask,false,DXGI_FORMAT_B8G8R8A8_UNORM,width,height);
+            InitTarget(workspace->mask,false,DXGI_FORMAT_B8G8R8A8_UNORM,width,height);
         }
         if(!_deliveryMaskPs) {
             static const auto bytecode=CompileShader("PSDeliveryMask","ps_4_0");
@@ -2616,13 +2633,13 @@ class Compositor {
         _context->PSSetSamplers(0,1,_sampler.GetAddressOf());
         ID3D11ShaderResourceView* inputs[]={nullptr,filtered,nullptr,_maskGeometryView.Get(),source.view.Get()};
         _context->PSSetShaderResources(0,5,inputs);
-        _context->OMSetRenderTargets(1,_deliveryMask.target.GetAddressOf(),nullptr);
+        _context->OMSetRenderTargets(1,workspace->mask.target.GetAddressOf(),nullptr);
         _context->Draw(3,0);
         ID3D11ShaderResourceView* empty[]={nullptr,nullptr,nullptr,nullptr,nullptr};
         _context->PSSetShaderResources(0,5,empty);
         ID3D11RenderTargetView* target=nullptr;
         _context->OMSetRenderTargets(1,&target,nullptr);
-        return _deliveryMask.view.Get();
+        return workspace->mask.view.Get();
     }
 
     bool Draw(const Source& source,const LayerConstants& params,

@@ -1550,6 +1550,8 @@ Check("native GPU export admission preserves software, HDR, professional and fra
         "Output letterbox must preserve sequence aspect");
     var uhd = GpuDeliveryGeometry.Create(SequenceSettings.Default, 3840, 2160, 1080, 1920, CanvasFit.Fill);
     Expect(uhd.RasterWidth == 3840 && uhd.RasterHeight == 6826, "4K portrait Fill was incorrectly rejected");
+    var near = GpuDeliveryGeometry.Create(SequenceSettings.Default, 1920, 1080, 1919, 1080, CanvasFit.Fill);
+    Expect(near.RasterWidth == 1920 && near.RasterHeight == 1080, "Fill divisibility rounding must match FFmpeg");
     var odd = GpuDeliveryGeometry.Create(SequenceSettings.Default, 1920, 1080, 1000, 1002, CanvasFit.Fit);
     Expect(odd.RasterHeight == 1080 && odd.RasterWidth == 1078,
         "Fit raster must follow integral FFmpeg scaling");

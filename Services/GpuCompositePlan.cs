@@ -668,7 +668,8 @@ internal sealed class GpuCompositePlan
                         clip.Keyframes.Any(k => k.Property == ClipKeyframeProperty.Rotation) ? 1 : 0,
                     Math.Abs(fx.Zoom - 1) > .0001 ||
                         clip.Keyframes.Any(k => k.Property == ClipKeyframeProperty.Zoom) ? 1 : 0,
-                    geometry.RasterWidth / geometry.Layer.Z / _positionSpace.X, 0);
+                    geometry.RasterWidth / geometry.Layer.Z / _positionSpace.X,
+                    clip.VideoFadeIn > 1e-6 || clip.VideoFadeOut > 1e-6 ? 1 : 0);
                 if (ProfessionalTransitionLibrary.IsProfessional(clip.VideoTransition))
                 {
                     var originalLength = clip.TransitionFullDuration > 0 ? clip.TransitionFullDuration : clip.Duration;
