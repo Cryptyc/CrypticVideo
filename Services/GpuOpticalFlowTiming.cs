@@ -9,6 +9,25 @@ internal static class GpuOpticalFlowTiming
     internal const string OptInVariable = "CRYPTICVIDEO_EXPERIMENTAL_GPU_OPTICAL_FLOW";
     internal static bool Enabled => Environment.GetEnvironmentVariable(OptInVariable)=="1";
 
+    internal static bool HasShutter(RenderClip clip) =>
+        clip.Effects.EffectStack?.Any(e=>e.Enabled && e.Kind==StackEffectKind.OpticalFlowMotionBlur)==true;
+    internal static bool WantsFlow(RenderClip clip) => !clip.IsAudio &&
+        (clip.TimeRemap.Enabled && clip.TimeRemap.FrameInterpolation==TimeRemapInterpolation.OpticalFlow || HasShutter(clip));
+
+    // The decoder certifies actual timestamps; average/nominal rate is not
+    // a source frame index. Only bound the requested interval by known media duration.
+    internal static bool IsSupportedSourceRange(RenderClip clip, SequenceFrameRate rate, double duration)
+    {
+        if (!rate.IsValid || !double.IsFinite(duration) || duration<=0 || duration>86400 ||
+            !ClipTimeRemap.IsValid(clip.TimeRemap) ||
+            !NativeGpuExportService.IsFrameAligned(clip.Start,rate) ||
+            !NativeGpuExportService.IsFrameAligned(clip.Duration,rate) || clip.Duration<=0) return false;
+        double lastLocal=SequenceTimecode.SecondsAt(SequenceTimecode.FrameAt(clip.Duration,rate)-1,rate);
+        double a=clip.TimeRemap.Enabled?clip.TimeRemap.SourceAt(clip.SourceIn,0):clip.SourceIn;
+        double b=clip.TimeRemap.Enabled?clip.TimeRemap.SourceAt(clip.SourceIn,lastLocal):clip.SourceIn+lastLocal;
+        return double.IsFinite(a) && double.IsFinite(b) && Math.Min(a,b)>=0 && Math.Max(a,b)<duration;
+    }
+
     internal readonly record struct Pair(double First, double Second, float Phase);
 
     internal static bool TrySourceLastFrame(double duration, SequenceFrameRate rate, out long last)
