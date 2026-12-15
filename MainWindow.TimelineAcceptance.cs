@@ -9,6 +9,8 @@ namespace CrypticVideo;
 
 public partial class MainWindow
 {
+    private Action<long, string, bool>? _timelineAcceptanceSubmission;
+
     // Opt-in, current-project acceptance. Exercise the actual Avalonia lane
     // controls and current preview backend, not a simulated renderer.
     private async Task<string> RunTimelineUiAcceptanceAsync(CancellationToken token)
@@ -27,11 +29,15 @@ public partial class MainWindow
             throw new InvalidOperationException("Open a populated disposable timeline first.");
         var surface = _gpuCompositeSurface;
         var nativeFrame = -1L;
+        ScrubAcceptanceTrace? activeTrace = null;
         void Submitted(double time, int layers, long frames, bool current)
         {
-            if (current) nativeFrame = SequenceTimecode.FrameAt(time, project.SequenceSettings.FrameRate);
+            var frame = SequenceTimecode.FrameAt(time, project.SequenceSettings.FrameRate);
+            if (current) nativeFrame = frame;
+            activeTrace?.Submitted(frame, "Native texture submission", current);
         }
         if (surface is not null) surface.FrameSubmitted += Submitted;
+        _timelineAcceptanceSubmission = (frame, backend, current) => activeTrace?.Submitted(frame, backend, current);
         void Check()
         {
             token.ThrowIfCancellationRequested();
@@ -43,6 +49,7 @@ public partial class MainWindow
         var scroll = new List<double>();
         var seeks = new List<object>();
         var completed = 0;
+        var bursts = new List<ScrubAcceptanceTrace.Report>();
         try
         {
             RendererProfiler.Clear();
@@ -89,6 +96,65 @@ public partial class MainWindow
                 }
                 EndTimelineScrub();
             }
+            // Exercise latest-target semantics without waiting for each
+            // request to settle. Use real UI cadence and actual decoder
+            // contention; do not manufacture a GPU-pressure flag.
+            var maxFrame = SequenceTimecode.LastExclusive(end, project.SequenceSettings.FrameRate) - 1;
+            if (maxFrame < 3) throw new InvalidOperationException("Need at least four sequence frames for burst tests.");
+            long Clamp(long frame) => Math.Clamp(frame, 0L, maxFrame);
+            var middle = maxFrame / 2;
+            var span = Math.Max(1L, Math.Min(48L, maxFrame / 2));
+            async Task Burst(string name, int count, int cadenceMs, Func<int, long> frameAt, bool scrollDuring)
+            {
+                Check();
+                BeginTimelineScrub();
+                var trace = new ScrubAcceptanceTrace(name, cadenceMs);
+                activeTrace = trace;
+                var started = Stopwatch.GetTimestamp();
+                long? last = null;
+                for (var i = 0; i < count; i++)
+                {
+                    Check();
+                    var frame = Clamp(frameAt(i));
+                    if (frame == last) continue;
+                    last = frame;
+                    if (scrollDuring && i % 4 == 0)
+                    {
+                        var max = Math.Max(0, TimelineScroll.Extent.Width - TimelineScroll.Viewport.Width);
+                        TimelineScroll.Offset = new Vector(max * ((i / 4) % 12) / 11d, offset.Y);
+                    }
+                    trace.Request(frame, _stillDecodeGate.CurrentCount == 0,
+                        _timelineMediaCache.ActiveJobs, AdaptivePreviewPolicy.HighMemoryPressure(),
+                        _gpuCompositeSurface?.GpuMemoryPressured == true);
+                    project.PlayheadSeconds = SequenceTimecode.SecondsAt(frame, project.SequenceSettings.FrameRate);
+                    OnTimelineSeek();
+                    Timeline.ShowPlayhead();
+                    var delay = (i + 1) * cadenceMs - Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                    if (delay > 0) await Task.Delay(TimeSpan.FromMilliseconds(delay), token);
+                    else await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+                }
+                EndTimelineScrub();
+                var settle = Stopwatch.GetTimestamp();
+                while (!trace.LatestCompleted && Stopwatch.GetElapsedTime(settle).TotalSeconds < 3)
+                {
+                    Check();
+                    await Task.Delay(5, token);
+                }
+                // Observe late output after settling, so a stale submitted
+                // texture cannot be hidden by a momentary correct result.
+                await Task.Delay(200, token);
+                Check();
+                bursts.Add(trace.Snapshot());
+                activeTrace = null;
+            }
+            await Burst("Forward 60 Hz", 48, 16, i => middle - span + i * span / 47, false);
+            await Burst("Reverse 120 Hz", 48, 8, i => middle + span - i * span / 47, false);
+            await Burst("Alternating distant jumps", 64, 12,
+                i => i % 2 == 0 ? maxFrame / 8 + i / 2 : maxFrame * 7 / 8 - i / 2, false);
+            await Burst("Sustained scrub with viewport/media contention", 240, 16,
+                i => (i / 30) % 2 == 0
+                    ? maxFrame / 4 + (i % 30) * (maxFrame / 2) / 29
+                    : maxFrame * 3 / 4 - (i % 30) * (maxFrame / 2) / 29, true);
             var profiler = RendererProfiler.Capture();
             var laneSamples = profiler.Stages.FirstOrDefault(stage =>
                 stage.Stage == "Timeline lane render recording ms")?.TotalSamples ?? 0;
@@ -98,13 +164,15 @@ public partial class MainWindow
             {
                 ClipCount = project.Clips.Count, CompletedSeeks = completed, RequestedSeeks = seeks.Count,
                 LaneRecordingSamples = laneSamples,
-                ValidRun = laneSamples > 0 && completed == seeks.Count,
-                ScrollDispatcherMs = scroll, Seeks = seeks, Profiler = profiler,
+                ValidRun = laneSamples > 0 && completed == seeks.Count && bursts.All(b => b.Passed),
+                GPU_MEMORY_PRESSURE_OBSERVED = bursts.Any(b => b.GpuPressureRequests > 0),
+                ScrollDispatcherMs = scroll, Seeks = seeks, Bursts = bursts, Profiler = profiler,
                 Scope = "Actual UI recording and submission; polling adds latency, not monitor scanout FPS. Run separately with GPU FX enabled/disabled."
             }, new JsonSerializerOptions { WriteIndented = true });
         }
         finally
         {
+            _timelineAcceptanceSubmission = null;
             if (surface is not null) surface.FrameSubmitted -= Submitted;
             if (!_closing && ReferenceEquals(project, _project) && sequence == project.ActiveSequenceId &&
                 revision == _revision && !_playingRequested && !_reverseActive)

@@ -345,6 +345,7 @@ public partial class MainWindow
         var captureAvailabilityChanged =
             _viewerDisplayedFrameValid != currentRevision;
         _viewerDisplayedFrameValid = currentRevision;
+        _timelineAcceptanceSubmission?.Invoke(_viewerDisplayedFrame, "Software submission", currentRevision);
         RefreshViewerComparisonValidity(_viewerDisplayedFrame);
         if (captureAvailabilityChanged)
             UpdateViewerToolButtons();
