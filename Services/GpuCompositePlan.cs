@@ -313,8 +313,8 @@ internal sealed class GpuCompositePlan
             bool flow = clip.TimeRemap.Enabled || shutter;
             if (flow && (!GpuOpticalFlowTiming.Enabled || (nativeHdr && !deliveryCanvas) || preparedByFfmpeg || adjustment || clip.IsStillImage || clockEffects ||
                 (clip.TimeRemap.Enabled && (shutter || clip.TimeRemap.FrameInterpolation != TimeRemapInterpolation.OpticalFlow)) ||
-                !ClipTimeRemap.IsValid(clip.TimeRemap) || ++flowStages > 1))
-                throw new NotSupportedException("Native optical flow requires one original time-remapped video stage.");
+                !ClipTimeRemap.IsValid(clip.TimeRemap) || ++flowStages > MaximumVideoSources))
+                throw new NotSupportedException("Native optical flow requires original supported video stages.");
             // Native timestamp requests do not implement the phase-preserving
             // software resampling lattice. Prepared CFR media is the only
             // exception: its frames have already been selected by FFmpeg.
@@ -381,7 +381,7 @@ internal sealed class GpuCompositePlan
                 throw new NotSupportedException(
                     "Adjustment layers may not transform their accumulated composite.");
 
-            var stack = fx.EffectStack?.Where(e => e.Enabled).ToArray() ??
+            var stack = fx.EffectStack?.Where(e => e.Enabled && (e.Kind!=StackEffectKind.OpticalFlowMotionBlur || shutter)).ToArray() ??
                 Array.Empty<StackEffect>();
             if (stack.Any(e => !StackEffectRules.IsValid(e, isAudio: false)))
                 throw new NotSupportedException("Invalid native effect parameters.");
@@ -501,7 +501,7 @@ internal sealed class GpuCompositePlan
             if ((secondaryCount != 0 || stackedSecondaries != 0) &&
                 (!ColorGrade.IsValid(grade) || nativeHdr || preparedByFfmpeg || !SupportedGrade(grade,experimentalGrade)))
                 throw new NotSupportedException("Native secondaries require original SDR, supported upstream primary grade and bounded stack.");
-            if (stack.Length + secondaryCount + stackedSecondaries > StackEffectRules.MaxPerClip)
+            if (stack.Length + secondaryCount + stackedSecondaries > StackEffectRules.MaxPerClip - (flow?1:0))
                 throw new NotSupportedException("Expanded native colour-look descriptors exceed the ordered stack budget.");
             bool orderedEffects = secondaryCount != 0 || stackedSecondaries != 0 || stack.Length > 4 || animatedEndpoints || stack.Any(e => NewRasterEffect(e.Kind)) ||
                 (expandedKind && (!grade.IsNeutral || fx.EffectPreset != ClipEffectPreset.None)) ||
@@ -515,12 +515,12 @@ internal sealed class GpuCompositePlan
             if ((geometry is not null || nativeHdr && adjustment) &&
                 (stack.Length != 0 || fx.EffectPreset != ClipEffectPreset.None || !grade.IsNeutral))
                 orderedEffects = true;
-            if (flow && (orderedEffects || stack.Length != 0 || clip.SoftwareEffectStack is not null ||
+            if (flow && (clip.SoftwareEffectStack is not null ||
                 Math.Abs(clip.SoftwareEffectTimeOffset)>1e-8 ||
                 (geometry is { } raster && (raster.RasterWidth < 8 || raster.RasterHeight < 8 ||
-                    raster.RasterWidth > 4096 || raster.RasterHeight > 2160)) || pin is not null ||
-                fx.EffectPreset != ClipEffectPreset.None || !grade.IsNeutral))
-                throw new NotSupportedException("Native optical flow with ordered effects, grades or oversized rasters requires software rendering.");
+                    raster.RasterWidth > 4096 || raster.RasterHeight > 2160)) || (shutter &&
+                (fx.EffectPreset != ClipEffectPreset.None || !grade.IsNeutral))))
+                throw new NotSupportedException("Native optical flow requires bounded rasters and a neutral upstream shutter stage.");
             bool expanded = orderedEffects || expandedKind;
             if (expanded && ((!nativeHdr && clip.ColourInfo?.BitDepth > 8) || clip.SoftwareEffectStack is not null ||
                 Math.Abs(clip.SoftwareEffectTimeOffset) > 1e-8))
@@ -868,11 +868,11 @@ internal sealed class GpuCompositePlan
             {
                 // ABI 27: decoder obtains real adjacent presentation timestamps.
                 // Reserved descriptor stores sequence rate and causal shutter controls.
-                var rate=Graph.Snapshot.FrameRate;
+                var flowRate=Graph.Snapshot.FrameRate;
                 var shutter=clip.Effects.EffectStack?.FirstOrDefault(e=>e.Enabled && e.Kind==StackEffectKind.OpticalFlowMotionBlur);
                 times[i]=clip.TimeRemap.Enabled?clip.TimeRemap.SourceAt(clip.SourceIn,local):clip.SourceIn+local;
                 param.Additional.W=shutter is null?4:5;
-                param.OrderedStack[31].Flags=new Vector4(rate.Numerator,rate.Denominator,
+                param.OrderedStack[31].Flags=new Vector4(flowRate.Numerator,flowRate.Denominator,
                     (float)(shutter?.Amount??0),shutter is null?(clip.TimeRemap.Freeze?1:0):(float)Math.Clamp(local,0,2));
             }
             if (mask is { Shape: ClipMaskShape.Polygon, RingCount:1 } && (l.MaskPlans?[0].Sum() ?? mask.OutlineVertexCount) <= 16)
