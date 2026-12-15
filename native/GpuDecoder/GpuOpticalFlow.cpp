@@ -320,7 +320,7 @@ void ResetExposureCS(uint3 id:SV_DispatchThreadID) {
 void FinishCS(uint3 id:SV_DispatchThreadID) {
     if(id.x>=width || id.y>=height)return;
     float4 total=first.Load(int3(id.xy,0));
-    result[id.xy]=float4(EncodeSignal(total.rgb/max(1,total.w)),1);
+    result[id.xy]=float4(EncodeSignal(total.rgb/max(1,total.w)),cut!=0?second.Load(int3(id.xy,0)).a:1);
 }
 [numthreads(8,8,1)]
 void CopyEndpointCS(uint3 id:SV_DispatchThreadID) {
@@ -514,8 +514,10 @@ void GpuOpticalFlow::Synthesize(ID3D11DeviceContext* c,float t,float shutter,boo
 }
 
 
-void GpuOpticalFlow::BeginExposure(ID3D11DeviceContext* c) {
+void GpuOpticalFlow::BeginExposure(ID3D11DeviceContext* c,UINT exposureProfile) {
     ValidateContext(c);exposureOpen_=false;outputReady_=false;
+    exposureProfile_=exposureProfile==UINT(-1)?profile_:exposureProfile;
+    if(exposureProfile_>2)throw std::invalid_argument("Invalid exposure transfer profile.");
     if(!HasExposureStorage()) {
         auto a=Allocate(width_,height_),b=Allocate(width_,height_);
         accum_[0]=std::move(a);accum_[1]=std::move(b);
@@ -531,7 +533,7 @@ void GpuOpticalFlow::AccumulateExposure(ID3D11DeviceContext* c,ID3D11ShaderResou
     if(sample!=output_.srv.Get())ValidateInput(sample);
     const unsigned next=1-exposureIndex_;
     Constants p{width_,height_,gridWidth_,gridHeight_,crossedCut?1.f:0.f,
-        exposureSamples_?0.f:1.f,forceReset?1u:0u,profile_};
+        exposureSamples_?0.f:1.f,forceReset?1u:0u,exposureProfile_};
     ID3D11ShaderResourceView* inputs[11]{sample,exposureSamples_?accum_[exposureIndex_].srv.Get():nullptr,
         nullptr,nullptr,crossedCut?cut_.srv.Get():nullptr};
     Dispatch(c,accumulate_.Get(),accum_[next],inputs,p,width_,height_);
@@ -563,16 +565,29 @@ void GpuOpticalFlow::ResetExposureOnCut(ID3D11DeviceContext* c) {
     Dispatch(c,reset_.Get(),accum_[next],inputs,p,width_,height_);
     exposureIndex_=next;
 }
-void GpuOpticalFlow::FinishExposure(ID3D11DeviceContext* c) {
+void GpuOpticalFlow::FinishExposure(ID3D11DeviceContext* c,ID3D11ShaderResourceView* alpha) {
     ValidateContext(c);outputReady_=false;
     if(!exposureOpen_ || !exposureSamples_)throw std::invalid_argument("Empty optical flow exposure.");
     exposureOpen_=false;
-    Constants p{width_,height_,gridWidth_,gridHeight_,0,0,0,profile_};
-    ID3D11ShaderResourceView* inputs[11]{accum_[exposureIndex_].srv.Get()};
+    // When the last prefix sample owns distinct straight alpha, retain it.
+    // A synthesized opaque sample aliases the destination and needs no SRV.
+    if(alpha==output_.srv.Get())alpha=nullptr;
+    if(alpha)ValidateInput(alpha);
+    Constants p{width_,height_,gridWidth_,gridHeight_,0,0,alpha?1u:0u,exposureProfile_};
+    ID3D11ShaderResourceView* inputs[11]{accum_[exposureIndex_].srv.Get(),alpha};
     Dispatch(c,finish_.Get(),output_,inputs,p,width_,height_);
     outputReady_=true;
 }
 
+void GpuOpticalFlow::SaveBase(ID3D11DeviceContext* c,ID3D11ShaderResourceView* sample) {
+    ValidateContext(c);
+    if(!sample || (sample==output_.srv.Get() && !outputReady_))throw std::invalid_argument("Missing shutter base.");
+    if(sample!=output_.srv.Get())ValidateInput(sample);
+    if(!HasBaseStorage())base_=Allocate(width_,height_);
+    Constants p{width_,height_,gridWidth_,gridHeight_,0,0,0,profile_};
+    ID3D11ShaderResourceView* inputs[11]{sample};
+    Dispatch(c,copy_.Get(),base_,inputs,p,width_,height_);
+}
 void GpuOpticalFlow::SaveEndpoint(ID3D11DeviceContext* c,ID3D11ShaderResourceView* sample) {
     ValidateContext(c);
     if(!sample || (sample==output_.srv.Get() && !outputReady_))
