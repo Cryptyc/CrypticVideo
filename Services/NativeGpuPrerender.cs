@@ -220,6 +220,57 @@ internal static class NativeGpuPrerender
         }
     }
 
+    internal static async Task ValidateHdrAlphaFormatAsync(BackgroundPreviewCache.Segment segment,
+        string destination,CancellationToken token)
+    {
+        var asset=await FfmpegMediaService.ProbeAsync(destination,token).ConfigureAwait(false);
+        if(!asset.HasVideo || asset.HasAudio || asset.VideoCodec!="ffv1" ||
+            asset.PixelFormat!="yuva444p10le" || asset.Width!=segment.Width || asset.Height!=segment.Height ||
+            asset.ColourInfo.BitDepth!=10 || asset.ColourInfo.Profile!=segment.Slice.ColourSettings?.WorkingSpace ||
+            asset.ColourInfo.FullRange || !double.IsFinite(asset.FramesPerSecond) ||
+            Math.Abs(asset.FramesPerSecond-segment.Fps)>.001 ||
+            !double.IsFinite(asset.DurationSeconds) ||
+            Math.Abs(asset.DurationSeconds-segment.FrameCount/segment.Fps)>1/segment.Fps)
+            throw new InvalidDataException("HDR intermediate lost its transfer, precision, alpha or frame duration.");
+    }
+
+    internal static async Task<bool> TryRenderHdrAlphaAsync(BackgroundPreviewCache.Segment segment,
+        ProcessStartInfo softwareInputs,string script,string destination,long maximum,CancellationToken token,bool requireNative)
+    {
+        if(!HdrEnabled)
+        {
+            if(requireNative)throw new NotSupportedException("Native HDR alpha rendering is not enabled.");
+            return false;
+        }
+        try
+        {
+            var candidate=segment.Slice;
+            var clip=candidate.Clips.Single();
+            if(clip.IsAudio || clip.IsAdjustmentLayer || clip.NestedSequence is not null ||
+                clip.HasAudio || clip.PreviewIntermediate is not null ||
+                !NativeGpuExportService.IsFrameAligned(candidate.DurationSeconds,candidate.FrameRate))
+                throw new NotSupportedException("HDR alpha requires one original independent clip.");
+            var asset=await FfmpegMediaService.ProbeAsync(clip.SourcePath,token).ConfigureAwait(false);
+            var plan=GpuCompositePlan.BuildHdrMonitor(candidate,new[]{asset},segment.Width,segment.Height);
+            var settings=new ExportSettings(destination,"ffv1",segment.Width,segment.Height,20000,
+                Codec:ExportVideoCodec.Hevc,OutputColour:plan.NativeHdrProfile);
+            await NativeExportWorker.EncodeAsync(plan,candidate,settings,destination,segment.FrameCount,
+                null,token,maximum,transparent:true).ConfigureAwait(false);
+            await ValidateHdrAlphaFormatAsync(segment,destination,token).ConfigureAwait(false);
+            await ValidateSamplesAsync(segment,softwareInputs,script,destination,token,hdrAlpha:true).ConfigureAwait(false);
+            return true;
+        }
+        catch(Exception ex) when(!requireNative && (ex is NotSupportedException or InvalidOperationException or
+            IOException or InvalidDataException or UnauthorizedAccessException or TimeoutException or
+            ArgumentException or System.Text.Json.JsonException or System.ComponentModel.Win32Exception))
+        {
+            token.ThrowIfCancellationRequested();
+            if(File.Exists(destination))File.Delete(destination);
+            DiagnosticsLog.LogIgnored("HDR alpha native parity fallback",ex);
+            return false;
+        }
+    }
+
     internal static int[] SampleFrames(int count)
     {
         if (count < 1 || count > NativeExportWorker.MaximumClipFrames)
@@ -228,13 +279,14 @@ internal static class NativeGpuPrerender
     }
 
     private static async Task ValidateSamplesAsync(BackgroundPreviewCache.Segment segment,
-        ProcessStartInfo softwareInputs, string script, string destination, CancellationToken token)
+        ProcessStartInfo softwareInputs, string script, string destination, CancellationToken token,bool hdrAlpha=false)
     {
         var frames = SampleFrames(segment.FrameCount);
         var expression = string.Join("+", frames.Select(f =>
             "eq(n," + f.ToString(CultureInfo.InvariantCulture) + ")"));
         const int width = 960, height = 540;
-        var filter = $"select='{expression}',scale={width}:{height}:flags=bilinear,format=bgra";
+        var format=hdrAlpha?"yuva444p10le":"bgra";
+        var filter = $"select='{expression}',scale={width}:{height}:flags=bilinear,format={format}";
         var sampleScript = script + ".samples";
         try
         {
@@ -247,15 +299,22 @@ internal static class NativeGpuPrerender
             reference.ArgumentList.Add(sampleScript);
             reference.ArgumentList.Add("-map");
             reference.ArgumentList.Add("[nativecheck]");
-            Finish(reference);
+            Finish(reference,format);
             var actual = NewTool(softwareInputs.FileName);
             foreach (var arg in new[] { "-hide_banner", "-loglevel", "error", "-nostdin",
                 "-i", destination, "-vf", filter }) actual.ArgumentList.Add(arg);
-            Finish(actual);
-            var expected = await ReadSamplesAsync(reference, frames.Length, width * height * 4, token);
-            var captured = await ReadSamplesAsync(actual, frames.Length, width * height * 4, token);
+            Finish(actual,format);
+            var bytes=width*height*(hdrAlpha?8:4);
+            var expected = await ReadSamplesAsync(reference, frames.Length, bytes, token);
+            var captured = await ReadSamplesAsync(actual, frames.Length, bytes, token);
             for (int i = 0; i < frames.Length; i++)
             {
+                if(hdrAlpha)
+                {
+                    if(!HdrScopeMath.PassesTenBitAlphaParity(expected[i],captured[i],width,height))
+                        throw new InvalidDataException($"Native HDR straight-alpha parity failed at frame {frames[i]}.");
+                    continue;
+                }
                 var diff = RenderingFidelityService.Compare(expected[i], captured[i],
                     RenderingFidelityService.Limits.Native);
                 if (!diff.Passed || !AlphaMatches(expected[i], captured[i]))
@@ -279,10 +338,10 @@ internal static class NativeGpuPrerender
         RedirectStandardOutput = true, RedirectStandardError = true
     };
 
-    private static void Finish(ProcessStartInfo info)
+    private static void Finish(ProcessStartInfo info,string format)
     {
         foreach (var arg in new[] { "-an", "-fps_mode", "passthrough",
-            "-threads", "2", "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1" })
+            "-threads", "2", "-pix_fmt", format, "-f", "rawvideo", "pipe:1" })
             info.ArgumentList.Add(arg);
     }
 
