@@ -55,7 +55,8 @@ internal sealed class ColorGradePanel : UserControl
                     Curves = grade.Curves,
                     Wheels = grade.Wheels,
                     CubeLutPath = grade.CubeLutPath,
-                    Secondary = grade.Secondary
+                    Secondary = grade.Secondary,
+                    AdditionalSecondaries = grade.AdditionalSecondaries
                 });
         };
         Grid.SetColumn(_look, 1);

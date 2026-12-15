@@ -443,6 +443,30 @@ float4 DiffusionSample(float2 uv,float2 axis,float sigma) {
     }
     return sum/total;
 }
+float QualifierRange(float x,float lo,float hi,float feather) {
+    if(feather<=0) return x>=lo && x<=hi ? 1.0 : 0.0;
+    return min(lo==0 ? 1.0 : saturate((x-lo+feather)/feather),
+               hi==1 ? 1.0 : saturate((hi-x+feather)/feather));
+}
+float3 QualifierSecondary(float3 rgb,float4 effect,float4 q,float4 correction) {
+    float hi=max(rgb.r,max(rgb.g,rgb.b)),lo=min(rgb.r,min(rgb.g,rgb.b));
+    float d=hi-lo,light=(hi+lo)*.5;
+    float sat=d>0 ? saturate(d/max(.000001,1-abs(2*light-1))) : 0;
+    float hue=0;
+    if(d>0) hue=fmod(360+60*(hi==rgb.r ? (rgb.g-rgb.b)/d :
+        hi==rgb.g ? 2+(rgb.b-rgb.r)/d : 4+(rgb.r-rgb.g)/d),360.0);
+    float distance=abs(hue-effect.z);
+    distance=min(distance,360-distance);
+    float weight=effect.w>=180 ? 1.0 : q.x<=0 ?
+        (distance<=effect.w ? 1.0 : 0.0) : saturate((effect.w+q.x-distance)/q.x);
+    weight*=QualifierRange(sat,q.y,q.z,q.w)*QualifierRange(light,correction.x,correction.y,q.w);
+    light=saturate(light+effect.y);
+    sat=saturate(sat*correction.w);
+    hue=fmod(hue+correction.z+360,360.0);
+    float3 k=fmod(float3(0,8,4)+hue/30,12.0);
+    float3 changed=light-sat*min(light,1-light)*clamp(min(k-3,9-k),-1,1);
+    return saturate(lerp(rgb,changed,weight));
+}
 float4 PSStack(VSOut i):SV_TARGET {
     float2 uv=i.uv;
     float2 texel=1.0/MaskControl.zw;
@@ -452,6 +476,7 @@ float4 PSStack(VSOut i):SV_TARGET {
     int kind=(int)effect.x;
     float amount=effect.y;
     float4 original=LayerImage.Sample(LinearSampler,uv);
+    if(kind==32)return float4(QualifierSecondary(original.rgb,effect,Polygon[0],Polygon[1]),original.a);
     if(kind==31)return lerp(BaseImage.Sample(LinearSampler,uv),original,amount);
     if(kind==30) {
         // Internal history accumulation: running weighted mean in FP16.
@@ -2436,11 +2461,19 @@ class Compositor {
         for(const auto& entry:params.ordered) {
             const auto& effect=entry.value;
             if(effect.x==0)continue;
-            if(effect.x<1 || effect.x>29 || !std::isfinite(effect.x) ||
+            if(effect.x<1 || (effect.x>29 && effect.x!=32) || !std::isfinite(effect.x) ||
                 effect.x!=std::floor(effect.x) || !std::isfinite(effect.y) ||
                 !std::isfinite(effect.z) || !std::isfinite(effect.w) ||
                 (entry.flags.x!=0 && entry.flags.x!=1))
                 throw std::runtime_error("Unsupported ordered GPU effect.");
+            if(effect.x==32) {
+                auto in=[](float v,float lo,float hi){return std::isfinite(v) && v>=lo && v<=hi;};
+                const auto& q=entry.first; const auto& c=entry.second;
+                if(entry.flags.x!=0 || !in(effect.y,-.5f,.5f) || !in(effect.z,0,360) || !in(effect.w,1,180) ||
+                    !in(q.x,0,180) || !in(q.y,0,1) || !in(q.z,q.y,1) || !in(q.w,0,.5f) ||
+                    !in(c.x,0,1) || !in(c.y,c.x,1) || !in(c.z,-180,180) || !in(c.w,0,2))
+                    throw std::runtime_error("Invalid GPU secondary qualifier.");
+            }
             // Estimate a conservative upper bound before issuing any stack
             // draws. A 32-slot stack must not imply unbounded GPU time.
             const bool animated=entry.flags.x==1;
@@ -2494,7 +2527,7 @@ class Compositor {
         };
         auto renderEffect=[&](ID3D11ShaderResourceView* src,const Float4& effect,
             const Float4& look,const Float4& extra,int slot,ID3D11ShaderResourceView* protectedView) -> ID3D11ShaderResourceView* {
-            if(effect.x==0 || (effect.x!=5 && std::abs(effect.y)<.000001f))return src;
+            if(effect.x==0 || (effect.x!=5 && effect.x!=32 && std::abs(effect.y)<.000001f))return src;
             if(effect.x==22) {
                 if(effect.y<0 || effect.y>4)throw std::runtime_error("Invalid GPU median radius.");
                 const int radius=std::max(1,static_cast<int>(std::floor(effect.y*scale+.5f)));
@@ -2542,8 +2575,8 @@ class Compositor {
         for(int slot=0;slot<32;slot++) {
             const auto& entry=params.ordered[slot];
             const auto& effect=entry.value;
-            const Float4 look=effect.x==27?entry.first:Float4{};
-            const Float4 extra=effect.x==27?entry.second:Float4{};
+            const Float4 look=(effect.x==27 || effect.x==32)?entry.first:Float4{};
+            const Float4 extra=(effect.x==27 || effect.x==32)?entry.second:Float4{};
             if(entry.flags.x==0) {
                 runEffect(effect,look,extra,slot);
                 continue;
@@ -3943,7 +3976,8 @@ __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
     // ABI 15 adds ordered raster effect opcodes and the AdvancedColour.w flag.
     // ABI 20 adds strict cached PTS (Additional.w == 2) and reclaimed-source handoff.
     // ABI 21 adds lightweight decoder-only reservations.
-    return 21;
+    // ABI 22 adds the ordered secondary qualifier opcode (unchanged wire size).
+    return 22;
 }
 static int OpenComposite(const wchar_t* const* paths,int count,int width,int height,int profile,void** result,bool transparent=false,const int* rasters=nullptr) noexcept {
     if(!result) return -1;

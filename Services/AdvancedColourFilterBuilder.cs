@@ -55,7 +55,8 @@ internal static class AdvancedColourFilterBuilder
         }
 
         // Secondary qualification sees the corrected image, before the creative LUT.
-        filters += SecondaryColourFilterBuilder.Build(grade.Secondary);
+        foreach (var secondary in SecondaryColourSlots.Active(grade))
+            filters += SecondaryColourFilterBuilder.Build(secondary);
 
         if (!string.IsNullOrEmpty(grade.CubeLutPath))
         {

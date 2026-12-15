@@ -84,7 +84,8 @@ public partial class MainWindow
                     Curves = clip.Grade.Curves,
                     Wheels = clip.Grade.Wheels,
                     CubeLutPath = clip.Grade.CubeLutPath,
-                    Secondary = clip.Grade.Secondary
+                    Secondary = clip.Grade.Secondary,
+                    AdditionalSecondaries = clip.Grade.AdditionalSecondaries
                 };
             ApplyWorkspaceGrade(clip, grade);
         };
@@ -276,7 +277,7 @@ public partial class MainWindow
             if (clip is not null)
                 ApplyWorkspaceGrade(clip, clip.Grade with
                 {
-                    Curves = null, Wheels = null, CubeLutPath = null, Secondary = null
+                    Curves = null, Wheels = null, CubeLutPath = null, Secondary = null, AdditionalSecondaries = null
                 });
         };
         body.Children.Add(resetAdvanced);
@@ -382,13 +383,16 @@ public partial class MainWindow
 
     private void SetWorkspaceGrade(Func<ColorGrade, ColorGrade> transform)
     {
-        if (_updatingEffects) return;
+        if (_updatingEffects || _syncSecondaryControls) return;
         var clip = ColorTarget();
         if (clip is null) return;
-        var next = transform(clip.Grade);
+        var previous = clip.Grade;
+        var next = transform(previous);
         if (next == clip.Grade) return;
         BeginEffectEdit();
         clip.Grade = next with { Look = ColorLook.Custom };
+        if (next.Secondary != previous.Secondary || next.AdditionalSecondaries != previous.AdditionalSecondaries)
+            SyncSecondaryColourPanel(clip.Grade, true);
         MarkDirty();
         QueueEffectRefresh(clip);
     }
@@ -494,7 +498,7 @@ public partial class MainWindow
             _workspaceResetAdvanced.IsEnabled = editable &&
                 (!(grade.Curves?.IsNeutral ?? true) ||
                  !(grade.Wheels?.IsNeutral ?? true) ||
-                 grade.Secondary is not null ||
+                 grade.Secondary is not null || grade.AdditionalSecondaries is not null ||
                  !string.IsNullOrEmpty(grade.CubeLutPath));
         if (_workspaceResetGrade is not null)
             _workspaceResetGrade.IsEnabled = editable &&

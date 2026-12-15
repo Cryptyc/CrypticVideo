@@ -273,7 +273,7 @@ internal sealed class GpuCompositePlan
                 temporalCount != 1 || !StackEffectRules.IsTemporal(stack[0].Kind) || ++temporalStages > 1))
                 throw new NotSupportedException("Native temporal effects require one first-pass video effect in the timeline.");
             if (stack.Any(e => e.Kind == StackEffectKind.ColourLook &&
-                (e.Grade is null || !SimpleGrade(e.Grade) || !e.Grade.Enabled)))
+                (e.Grade is null || !SimpleGrade(e.Grade) || !e.Grade.Enabled || SecondaryColourSlots.Active(e.Grade).Any())))
                 throw new NotSupportedException("Native Colour Look requires an enabled basic grade without LUTs, curves, wheels, secondary corrections, shadows or highlights.");
 
             var activeMasks = fx.Masks?.Where(m => m.Enabled).ToArray() ??
@@ -343,7 +343,12 @@ internal sealed class GpuCompositePlan
             bool expandedKind = stack.Any(e => ExpandedSpatial(e.Kind) || NewRasterEffect(e.Kind) ||
                 e.Kind is StackEffectKind.Vignette or StackEffectKind.LensFlare);
             bool animatedEndpoints = stack.Any(UsesEndpointAnimation);
-            bool orderedEffects = stack.Length > 4 || animatedEndpoints || stack.Any(e => NewRasterEffect(e.Kind)) ||
+            var secondaryCount = SecondaryColourSlots.Active(grade).Count();
+            if (secondaryCount != 0 && (!ColorGrade.IsValid(grade) || nativeHdr || preparedByFfmpeg ||
+                !SecondaryColourSlots.Without(grade).IsNeutral || fx.EffectPreset != ClipEffectPreset.None ||
+                stack.Length + secondaryCount > 32))
+                throw new NotSupportedException("Native secondaries currently require an original SDR clip, neutral upstream grade and bounded stack.");
+            bool orderedEffects = secondaryCount != 0 || stack.Length > 4 || animatedEndpoints || stack.Any(e => NewRasterEffect(e.Kind)) ||
                 (expandedKind && (!grade.IsNeutral || fx.EffectPreset != ClipEffectPreset.None)) ||
                 legacySpatialConflict ||
                 (stack.Length > 1 && stack.Any(e => ExpandedSpatial(e.Kind))) ||
@@ -387,7 +392,7 @@ internal sealed class GpuCompositePlan
                 throw new NotSupportedException("Combined legacy and stack spatial effects require software parity.");
             if (!SimpleGrade(grade))
                 throw new NotSupportedException(
-                    "Complex LUTs, curves, three-way colour wheels and secondary corrections " +
+                    "Complex LUTs, curves and three-way colour wheels " +
                     "still require the colour-managed FFmpeg backend.");
 
             if (adjustment && letterboxed)
@@ -487,11 +492,17 @@ internal sealed class GpuCompositePlan
             StackEffectKind.Vibrance or StackEffectKind.Blur or StackEffectKind.Sharpen or
             StackEffectKind.Vignette or StackEffectKind.LensFlare;
 
+    internal static GpuOrderedEffect NativeSecondaryDescriptor(SecondaryColourCorrection q) => new()
+    {
+        Value = new Vector4(32, (float)q.LightnessShift, (float)(q.Hue % 360), (float)q.HueWidth),
+        First = new Vector4((float)q.HueFeather, (float)q.SaturationMin, (float)q.SaturationMax, (float)q.RangeFeather),
+        Second = new Vector4((float)q.LightnessMin, (float)q.LightnessMax, (float)q.HueShift, (float)q.SaturationScale)
+    };
+
     private static bool SimpleGrade(ColorGrade grade) =>
         !grade.Enabled || (
             (grade.Curves?.IsNeutral ?? true) &&
             (grade.Wheels?.IsNeutral ?? true) &&
-            (grade.Secondary?.IsNeutral ?? true) &&
             string.IsNullOrEmpty(grade.CubeLutPath) &&
             Math.Abs(grade.Shadows) < 1e-6 &&
             Math.Abs(grade.Highlights) < 1e-6);
@@ -758,6 +769,10 @@ internal sealed class GpuCompositePlan
 
             var enabled = fx.EffectStack?.Where(e => e.Enabled).ToArray() ??
                 Array.Empty<StackEffect>();
+            int secondaryOffset = 0;
+            if (l.OrderedEffects)
+                foreach (var secondary in SecondaryColourSlots.Active(grade))
+                    param.OrderedStack[secondaryOffset++] = NativeSecondaryDescriptor(secondary);
             for (var j = 0; j < enabled.Length; j++)
             {
                 var effect = enabled[j];
@@ -858,7 +873,7 @@ internal sealed class GpuCompositePlan
                     descriptor.Second=second;
                 }
                 descriptor.Value=effectValue;
-                if(l.OrderedEffects)param.OrderedStack[j]=descriptor;
+                if(l.OrderedEffects)param.OrderedStack[j+secondaryOffset]=descriptor;
                 switch (j)
                 {
                     case 0: param.Effect0 = effectValue; break;

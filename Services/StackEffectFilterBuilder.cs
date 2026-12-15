@@ -143,7 +143,7 @@ internal static class StackEffectFilterBuilder
             Highlights = grade.Highlights * strength,
             Vibrance = grade.Vibrance * strength
         };
-        return ClipEffectFilterBuilder.ColourGrade(mixed);
+        return ClipEffectFilterBuilder.ColourGrade(SecondaryColourSlots.Scale(grade, mixed, strength));
     }
 
     public static string Audio(IEnumerable<StackEffect>? effects)

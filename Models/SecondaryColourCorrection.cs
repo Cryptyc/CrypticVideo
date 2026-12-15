@@ -34,3 +34,77 @@ public sealed record SecondaryColourCorrection(
             In(value.SaturationScale, 0, 2) && In(value.LightnessShift, -.5, .5);
     }
 }
+
+/// <summary>Fixed bounded slots preserve value equality across undo, JSON and cache snapshots.</summary>
+public sealed record AdditionalSecondaryCorrections(
+    SecondaryColourCorrection? Second = null,
+    SecondaryColourCorrection? Third = null,
+    SecondaryColourCorrection? Fourth = null)
+{
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool IsNeutral => (Second?.IsNeutral ?? true) &&
+        (Third?.IsNeutral ?? true) && (Fourth?.IsNeutral ?? true);
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool IsValid => (Second is null || SecondaryColourCorrection.IsValid(Second)) &&
+        (Third is null || SecondaryColourCorrection.IsValid(Third)) &&
+        (Fourth is null || SecondaryColourCorrection.IsValid(Fourth));
+}
+
+public static class SecondaryColourSlots
+{
+    public const int Count = 4;
+    public static SecondaryColourCorrection? Get(ColorGrade grade, int slot) => slot switch
+    {
+        0 => grade.Secondary, 1 => grade.AdditionalSecondaries?.Second,
+        2 => grade.AdditionalSecondaries?.Third, 3 => grade.AdditionalSecondaries?.Fourth,
+        _ => throw new ArgumentOutOfRangeException(nameof(slot))
+    };
+
+    public static ColorGrade With(ColorGrade grade, int slot, SecondaryColourCorrection? correction)
+    {
+        if (slot == 0) return grade with { Secondary = correction };
+        var more = grade.AdditionalSecondaries ?? new();
+        more = slot switch
+        {
+            1 => more with { Second = correction }, 2 => more with { Third = correction },
+            3 => more with { Fourth = correction }, _ => throw new ArgumentOutOfRangeException(nameof(slot))
+        };
+        return grade with { AdditionalSecondaries = more == new AdditionalSecondaryCorrections() ? null : more };
+    }
+
+    public static IEnumerable<SecondaryColourCorrection> Active(ColorGrade grade)
+    {
+        if (!grade.Enabled) yield break;
+        for (int slot = 0; slot < Count; slot++)
+            if (Get(grade, slot) is { IsNeutral: false } correction) yield return correction;
+    }
+
+    public static ColorGrade Without(ColorGrade grade) => grade with
+        { Secondary = null, AdditionalSecondaries = null };
+
+    public static ColorGrade Scale(ColorGrade original, ColorGrade result, double strength)
+    {
+        for (int slot = 0; slot < Count; slot++)
+            if (Get(original, slot) is { } correction)
+                result = With(result, slot, correction with
+                {
+                    HueShift = correction.HueShift * strength,
+                    SaturationScale = 1 + (correction.SaturationScale - 1) * strength,
+                    LightnessShift = correction.LightnessShift * strength
+                });
+        return result;
+    }
+
+    public static SecondaryColourCorrection Preset(int index, SecondaryColourCorrection current) => index switch
+    {
+        1 => current with { Hue = 28, HueWidth = 22, HueFeather = 20,
+            SaturationMin = .12, SaturationMax = .85, LightnessMin = .12, LightnessMax = .88 },
+        2 => current with { Hue = 210, HueWidth = 35, HueFeather = 20,
+            SaturationMin = .15, SaturationMax = 1, LightnessMin = .15, LightnessMax = .9 },
+        3 => current with { Hue = 110, HueWidth = 40, HueFeather = 20,
+            SaturationMin = .15, SaturationMax = 1, LightnessMin = .05, LightnessMax = .95 },
+        4 => current with { Hue = 0, HueWidth = 25, HueFeather = 20,
+            SaturationMin = .2, SaturationMax = 1, LightnessMin = 0, LightnessMax = 1 },
+        _ => current
+    };
+}

@@ -31,6 +31,21 @@ internal static class SecondaryColourChecks
             "Inverted saturation range accepted");
         Expect(!ColorGrade.IsValid(grade with { Secondary = secondary with { LightnessMin = .8, LightnessMax = .1 } }),
             "Inverted lightness range accepted");
+        var multi = SecondaryColourSlots.With(grade, 2, new SecondaryColourCorrection(Hue: 120, HueShift: 120));
+        Expect(SecondaryColourSlots.Active(multi).Count() == 2, "Active secondary order/slot count");
+        Expect(SecondaryColourSlots.Get(multi, 2)?.Hue == 120 && SecondaryColourSlots.Get(multi, 1) is null,
+            "Independent slot assignment");
+        Expect(JsonSerializer.Deserialize<ColorGrade>(JsonSerializer.Serialize(multi)) == multi, "Multiple secondary round-trip");
+        Expect(ClipEffectFilterBuilder.ColourGrade(multi).Split("format=gbrap16le,geq=").Length == 3,
+            "Multiple secondary filters missing");
+        var native = GpuCompositePlan.NativeSecondaryDescriptor(secondary);
+        Expect(native.Value.X == 32 && native.Value.Y == 0 && native.Value.Z == 350 &&
+            native.Second.Z == 120 && native.Flags.X == 0, "Native secondary opcode packing");
+        var red = SecondaryQualifierMath.Hsl(1, 0, 0);
+        Expect(SecondaryQualifierMath.Weight(secondary, red.Hue, red.Saturation, red.Lightness) == 1,
+            "Circular CPU matte qualification");
+        Expect(SecondaryColourSlots.Preset(1, secondary).HueShift == secondary.HueShift,
+            "Preset must preserve existing correction");
         var saved = JsonSerializer.Serialize(grade);
         Expect(JsonSerializer.Deserialize<ColorGrade>(saved) == grade, "Secondary JSON round-trip failed");
         Expect(JsonSerializer.Deserialize<ColorGrade>("{}") is { Secondary: null, IsNeutral: true },

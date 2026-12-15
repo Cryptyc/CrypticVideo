@@ -29,7 +29,8 @@ internal static class TimelineMediaDecoder
     /// per source chunk and remains available as an explicit option.
     /// </summary>
     public static async Task<byte[]> ReadVideoFrameAsync(
-        string filePath, double sourceSeconds, CancellationToken token)
+        string filePath, double sourceSeconds, CancellationToken token,
+        string? qualifierInput = null)
     {
         var info = NewStartInfo();
         if (GraphicOverlayService.IsImageFile(filePath))
@@ -47,8 +48,10 @@ internal static class TimelineMediaDecoder
         foreach (var arg in new[]
         {
             "-map", "0:v:0", "-an", "-sn", "-dn",
-            "-vf", $"scale={ThumbnailWidth}:{ThumbnailHeight}:force_original_aspect_ratio=decrease," +
-                   $"pad={ThumbnailWidth}:{ThumbnailHeight}:(ow-iw)/2:(oh-ih)/2,setsar=1",
+            "-vf", qualifierInput is null ?
+                $"scale={ThumbnailWidth}:{ThumbnailHeight}:force_original_aspect_ratio=decrease," +
+                $"pad={ThumbnailWidth}:{ThumbnailHeight}:(ow-iw)/2:(oh-ih)/2,setsar=1" :
+                qualifierInput + $",scale={ThumbnailWidth}:{ThumbnailHeight},setsar=1",
             "-pix_fmt", "bgra", "-frames:v", "1",
             "-f", "rawvideo", "pipe:1"
         })
