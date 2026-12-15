@@ -78,6 +78,7 @@ internal sealed class NativeHdrMonitorView : Grid
     internal bool ShowingHdr { get; private set; }
     internal bool IsCurrent => !_stopping && _time() is not null;
     internal event Action? Ready;
+    internal event Action? PresentationModeChanged;
     internal event Action<string?>? Withdrawn;
     internal event Action<ColorScopeSample>? ScopesReady;
     internal event Action? ScopesInvalidated;
@@ -147,7 +148,7 @@ internal sealed class NativeHdrMonitorView : Grid
             if (_host.Handle == IntPtr.Zero) return;
             if (_externalClock())
             {
-                if (!_work.IsCompleted) return;
+                if (!_work.IsCompleted || !ShowingHdr) return;
                 // The audio-master callback owns video selection. This
                 // timer never renders a duplicate transport frame.
                 if (_waitingScope || _lastDisplayCheckAt==0 ||
@@ -218,6 +219,7 @@ internal sealed class NativeHdrMonitorView : Grid
             ShowingHdr=false;
             ResetScopeTracking();
             _host.IsVisible=false;
+            PresentationModeChanged?.Invoke();
         }
         _latestRequested=time;
     }
@@ -225,8 +227,10 @@ internal sealed class NativeHdrMonitorView : Grid
     private void RevealPresentedHdr()
     {
         if(_stopping)return;
+        var changed=!ShowingHdr;
         ShowingHdr=true;
         _host.IsVisible=true;
+        if(changed)PresentationModeChanged?.Invoke();
     }
 
     internal void InvalidateTransport()
