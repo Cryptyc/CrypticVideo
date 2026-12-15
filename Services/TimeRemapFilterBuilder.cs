@@ -155,7 +155,7 @@ internal static class TimeRemapFilterBuilder
         // Retain source padding on both sides of the fractional anchor.
         // fps normalizes the destination lattice, not the original VFR clock.
         // Padding after interpolation drains a short or EOF-truncated source.
-        return $"settb=AVTB,setpts=({Precise(lead+last)}-({inverse}))/TB,"+
+        return $"settb=AVTB,setpts='({Precise(lead+last)}-({inverse}))/TB',"+
             $"minterpolate=fps={rate.Ffmpeg}:mi_mode=mci,"+
             $"fps={rate.Ffmpeg}:start_time={Precise(lead)},setpts=PTS-STARTPTS,"+
             $"tpad=stop_mode=clone:stop_duration={Precise(clip.Duration+2/rate.Value)},"+
