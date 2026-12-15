@@ -30,8 +30,9 @@ struct alignas(16) LayerConstants {
     Float4 polygon[8], effects[4];
     Float4 maskBank[3640];
     struct OrderedEffect { Float4 value,first,second,flags; } ordered[32];
+    Float4 flowTiming,flowControl,flowSamples0,flowSamples1,flowAltSamples0,flowAltSamples1;
 };
-static_assert(sizeof(LayerConstants)==60640, "HLSL parameter layout must be stable");
+static_assert(sizeof(LayerConstants)==60736, "HLSL parameter layout must be stable");
 struct FrameMetrics {
     double gpuMs, decodeMs;
     uint64_t usageBytes, budgetBytes;
@@ -455,7 +456,7 @@ int wmain(int argc, wchar_t** argv) {
     GetEnvironmentVariableW(L"CV_GPU_CACHE_TEST_MODE",mode,32);
     const bool required=_wcsicmp(mode,L"optional")!=0;
     std::puts(required?"GPU cache qualification: REQUIRED":"GPU cache qualification: OPTIONAL (parity only if denied)");
-    if(cv_composite_abi()!=27) {
+    if(cv_composite_abi()!=28) {
         std::fputs("Phase 7 fidelity capture compositor ABI mismatch.\n",stderr);
         return 3;
     }
@@ -618,11 +619,11 @@ int wmain(int argc, wchar_t** argv) {
                     cv_composite_capture(vfr,0,pixels.data(),static_cast<int>(pixels.size()))==0;
             };
             // Fixture retains source frames 0,1,3,4,...,34 at 30 fps.
-            p.additional.w=3;p.ordered[31].flags={15,1,.5f,0};
+            p.additional.w=3;p.flowTiming={15,1,.5f,0};
             pass=capture(1/30.0,a);
             uint64_t coldEvictions=0;
             pass=pass && cv_composite_trim_paused(vfr,&coldEvictions)==0;
-            p.additional.w=4;p.ordered[31].flags={30,1,0,0};
+            p.additional.w=4;p.flowTiming={30,1,0,0};
             pass=pass && capture(2/30.0,b) && a==b && capture(11/30.0,c) &&
                 capture(2/30.0,b) && a==b;
             pass=pass && capture(34/30.0,a) && capture(34.5/30.0,b) && a==b;
@@ -702,7 +703,7 @@ int wmain(int argc, wchar_t** argv) {
             cv_composite_disable_optional_caches(exact,0);
             p.additional.w=3;
             const auto flowCapture=[&](int frame,float phase,std::vector<unsigned char>& pixels) {
-                p.ordered[31].flags={30,1,phase,0};
+                p.flowTiming={30,1,phase,0};
                 return exactCapture(frame,pixels);
             };
             // Actual decoder -> private frame pair -> flow -> compositor.
@@ -712,16 +713,16 @@ int wmain(int argc, wchar_t** argv) {
                 cv_composite_trim_paused(exact,&evictions)==0 &&
                 flowCapture(4,.5f,cold) && warm==cold;
             pass=pass && flowCapture(4,0,warm);
-            p.additional.w=2;p.ordered[31].flags={};
+            p.additional.w=2;p.flowTiming={};
             pass=pass && exactCapture(4,cold) && warm==cold;
-            p.additional.w=4;p.ordered[31].flags={30,1,0,0};
+            p.additional.w=4;p.flowTiming={30,1,0,0};
             pass=pass && exactCapture(4,cold) && warm==cold;
-            p.additional.w=5;p.ordered[31].flags={30,1,1,.5f};
+            p.additional.w=5;p.flowTiming={30,1,1,.5f};
             pass=pass && exactCapture(9,warm) && exactCapture(5,temporary) &&
                 exactCapture(9,cold) && warm==cold &&
                 cv_composite_trim_paused(exact,&evictions)==0 &&
                 exactCapture(9,cold) && warm==cold;
-            p.additional.w=2;p.ordered[31].flags={};
+            p.additional.w=2;p.flowTiming={};
             if(pass)std::puts("GPU optical flow decoder pair, phase, seek, trim, shutter and endpoint parity PASSED.");
             cv_composite_close(exact);
             if(pass) {
