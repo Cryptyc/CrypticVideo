@@ -281,6 +281,12 @@ internal sealed class GpuCompositePlan
         bool clockEffects = !nativeHdr && !preparedByFfmpeg && sequence.Clips.Any(c =>
             c.Effects.EffectStack?.Any(e => e.Enabled && (StackEffectRules.IsTemporal(e.Kind) || StackEffectRules.HasParameterKeys(e) ||
                 e.Kind == StackEffectKind.AnimatedFilmGrain)) == true);
+        if (sequence.Clips.Any(c => !c.IsAudio && c.TimeRemap.Enabled) &&
+            sequence.Clips.Any(c => !c.IsAudio && (!NativeGpuExportService.IsFrameAligned(c.Start, sequence.FrameRate) ||
+                !NativeGpuExportService.IsFrameAligned(c.Duration, sequence.FrameRate) ||
+                (!c.TimeRemap.Enabled && !c.IsStillImage && !c.IsAdjustmentLayer &&
+                 !NativeGpuExportService.IsFrameAligned(c.SourceIn, sequence.FrameRate)))))
+            throw new NotSupportedException("Native optical flow requires frame-aligned timeline stages.");
         int temporalStages = 0;
         int flowStages = 0;
         var list = new List<GpuCompositeLayer>();
