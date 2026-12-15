@@ -506,7 +506,7 @@ public partial class MainWindow
     private void UpdateVideoScopes(PreviewFrame frame)
     {
         RefreshProfessionalScopesStatus();
-        if (HasEligibleHdrFirstPlan() || ProfessionalGpuDisplayActive() ||
+        if ((HasEligibleHdrFirstPlan() && _embeddedHdr!.ShowingHdr) || ProfessionalGpuDisplayActive() ||
             !_colourWorkspaceVisible || _videoScopes is null) return;
         var current = (int)Math.Round(frame.TimelineTime * _project.FrameRate);
         if (frame.Generation >= 0)
