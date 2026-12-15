@@ -387,10 +387,12 @@ internal static class NativeGpuPrerender
                 deliveryCanvas:true,deliveryWidth:segment.Width,deliveryHeight:segment.Height);
             var settings=new ExportSettings(destination,"ffv1",segment.Width,segment.Height,20000,
                 Codec:ExportVideoCodec.Hevc,OutputColour:plan.NativeHdrProfile);
+            var witnesses=new FlowParityWitnesses();
             await NativeExportWorker.EncodeAsync(plan,candidate,settings,destination,segment.FrameCount,
-                null,token,maximum,transparent:true).ConfigureAwait(false);
+                null,token,maximum,transparent:true,witnesses:witnesses).ConfigureAwait(false);
             await ValidateHdrAlphaFormatAsync(segment,destination,token).ConfigureAwait(false);
-            await ValidateSamplesAsync(segment,softwareInputs,script,destination,token,hdrAlpha:true).ConfigureAwait(false);
+            await ValidateSamplesAsync(segment,softwareInputs,script,destination,token,hdrAlpha:true,
+                requiredFrames:witnesses.Merge(NativeGpuExportService.ParityFrames(segment.Slice,segment.Width,segment.Height),segment.FrameCount)).ConfigureAwait(false);
             return true;
         }
         catch(Exception ex) when(!requireNative && (ex is NotSupportedException or InvalidOperationException or
