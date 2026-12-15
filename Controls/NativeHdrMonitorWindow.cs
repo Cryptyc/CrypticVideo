@@ -10,9 +10,9 @@ using CrypticVideo.Services;
 
 namespace CrypticVideo.Controls;
 
-// Independent, opt-in HDR confidence monitor. The ordinary SDR viewer and
-// audio clock remain authoritative. Never imports RGB10 into Avalonia.
-internal sealed class NativeHdrMonitorWindow : Window
+// Shared native HWND surface. The embedded viewer receives audio-master
+// deadlines; the detached confidence monitor follows the editor playhead.
+internal sealed class NativeHdrMonitorView : Grid
 {
     internal const int RenderWidth = 1920;
     internal const int RenderHeight = 1080;
@@ -61,9 +61,16 @@ internal sealed class NativeHdrMonitorWindow : Window
     private readonly GpuCompositePlan _plan;
     private readonly ColourManagementSettings _colour;
     private readonly Func<double?> _time;
+    private readonly Func<bool> _externalClock;
+    private int _generation = int.MinValue;
+    private long _epoch;
+    internal bool IsReady { get; private set; }
+    internal event Action? Ready;
+    internal event Action<string?>? Withdrawn;
+    internal event Action<ColorScopeSample>? ScopesReady;
     private NativeGpuCompositor? _renderer;
     private Task _work = Task.CompletedTask;
-    private bool _stopping, _closeAllowed;
+    private bool _stopping;
     private Task? _shutdown;
     private double _last = double.NaN;
     private double _lastScopeTime=double.NaN;
@@ -71,14 +78,14 @@ internal sealed class NativeHdrMonitorWindow : Window
     private double _pendingScopeTime=double.NaN;
     private long _lastScopeRequestAt, _lastDisplayCheckAt;
 
-    internal NativeHdrMonitorWindow(GpuCompositePlan plan, ColourManagementSettings colour,
-        Func<double?> time)
+    internal NativeHdrMonitorView(GpuCompositePlan plan, ColourManagementSettings colour,
+        Func<double?> time, bool embedded = false, Func<bool>? externalClock = null)
     {
         _plan = plan; _colour = colour; _time = time;
-        Title = "Unified native HDR10 confidence monitor (experimental)";
-        Width = 1000; Height = 850; MinWidth = 520; MinHeight = 420;
-        var grid = new Grid { RowDefinitions = new RowDefinitions("*,Auto,200,Auto"), Margin = new Thickness(10) };
-        var aspect=new AspectPanel(); aspect.Children.Add(_host); grid.Children.Add(aspect);
+        _externalClock = externalClock ?? (() => false);
+        RowDefinitions = new RowDefinitions(embedded ? "*" : "*,Auto,200,Auto");
+        if (!embedded) Margin = new Thickness(10);
+        var aspect=new AspectPanel(); aspect.Children.Add(_host); Children.Add(aspect);
         var picker = new ComboBox
         {
             ItemsSource = new[] { "Luminance waveform (nits)", "PQ RGB histogram", "Rec.2020 vectorscope", "PQ RGB parade" },
@@ -89,17 +96,35 @@ internal sealed class NativeHdrMonitorWindow : Window
             1 => ScopeDisplayMode.Histogram, 2 => ScopeDisplayMode.Vectorscope,
             3 => ScopeDisplayMode.Parade, _ => ScopeDisplayMode.Waveform
         };
-        Grid.SetRow(picker, 1); grid.Children.Add(picker);
-        Grid.SetRow(_scopes, 2); grid.Children.Add(_scopes);
-        Grid.SetRow(_status, 3); grid.Children.Add(_status);
-        Content = grid;
-        Opened += (_, _) => _timer.Start();
+        if (!embedded)
+        {
+            SetRow(picker, 1); Children.Add(picker);
+            SetRow(_scopes, 2); Children.Add(_scopes);
+            SetRow(_status, 3); Children.Add(_status);
+        }
+        AttachedToVisualTree += (_, _) => { if (!_stopping) _timer.Start(); };
+        DetachedFromVisualTree += (_, _) => { if (!_stopping) _ = ShutdownAsync(); };
         _timer.Tick += (_, _) =>
         {
             if (_stopping) return;
             var next = _time();
-            if (next is null) { _ = ShutdownAsync(); return; }
+            if (next is null) { _ = WithdrawAsync(null); return; }
             if (!_work.IsCompleted || _host.Handle == IntPtr.Zero) return;
+            if (_externalClock())
+            {
+                // The audio-master callback owns video selection. This
+                // timer never renders a duplicate transport frame.
+                if (_waitingScope || _lastDisplayCheckAt==0 ||
+                    Stopwatch.GetElapsedTime(_lastDisplayCheckAt)>=TimeSpan.FromMilliseconds(250))
+                    _work=CheckDisplayAsync();
+                return;
+            }
+            if (_generation != int.MinValue)
+            {
+                _generation=int.MinValue;
+                Interlocked.Increment(ref _epoch);
+                _forceRefresh=true;
+            }
             // Same playhead is still revalidated periodically: moving the
             // window to an SDR monitor must not keep a stale HDR display.
             var fps=_plan.Graph.Snapshot.FrameRate.Value;
@@ -111,14 +136,43 @@ internal sealed class NativeHdrMonitorWindow : Window
                     _work = CheckDisplayAsync();
                 return;
             }
-            _work = RenderAsync(time, _host.Handle);
+            _work = RenderAsync(time, _host.Handle, Interlocked.Read(ref _epoch));
         };
-        Closing += (_, args) =>
+    }
+
+    internal bool RequestTime(double time, int generation)
+    {
+        if (_stopping || !IsReady || _time() is null || _host.Handle == IntPtr.Zero)
+            return false;
+        if (_generation != generation)
         {
-            if (_closeAllowed) return;
-            args.Cancel = true;
-            _ = ShutdownAsync();
-        };
+            _generation=generation;
+            Interlocked.Increment(ref _epoch);
+            _forceRefresh=true;
+        }
+        if (!_work.IsCompleted) return false;
+        if (_last == time && !_forceRefresh) return true;
+        _work=RenderAsync(time,_host.Handle,Interlocked.Read(ref _epoch));
+        return true;
+    }
+
+    internal void Invalidate()
+    {
+        if (!_stopping) _ = WithdrawAsync(null);
+    }
+
+    private async Task WithdrawAsync(string? reason)
+    {
+        // Notify the editor before waiting on native retirement. The HWND
+        // is hidden, but remains attached until the worker has returned.
+        if (_stopping) return;
+        _stopping=true;
+        IsReady=false;
+        Interlocked.Increment(ref _epoch);
+        _timer.Stop();
+        _host.IsVisible=false;
+        Withdrawn?.Invoke(reason);
+        await ShutdownAsync();
     }
 
     internal Task ShutdownAsync() => _shutdown ??= ShutdownCoreAsync();
@@ -126,12 +180,22 @@ internal sealed class NativeHdrMonitorWindow : Window
     private async Task ShutdownCoreAsync()
     {
         _stopping=true;
+        IsReady=false;
+        Interlocked.Increment(ref _epoch);
         _timer.Stop();
-        // Yield before Close so an in-progress Window.Closing event can return.
+        _host.IsVisible=false;
+        // Yield before observing _work: failure may have originated inside
+        // that same task. The failure callback must not await its own task.
         await Task.Yield();
-        try { await _work; await ReleaseRendererAsync(); }
-        catch (Exception ex) { DiagnosticsLog.LogIgnored("HDR monitor teardown",ex); }
-        finally { _closeAllowed=true; Close(); }
+        var drain=DrainAsync();
+        GpuWorkloadAdmission.Shared.TrackActiveRetirement(drain);
+        await drain;
+    }
+
+    private async Task DrainAsync()
+    {
+        try { await _work; }
+        finally { await ReleaseRendererAsync(); }
     }
 
     private async Task CheckDisplayAsync()
@@ -151,7 +215,7 @@ internal sealed class NativeHdrMonitorWindow : Window
                 {
                     _waitingScope=false;
                     if(Math.Abs(_last-_pendingScopeTime)<=.25)
-                    { _scopes.Update(sample); _lastScopeTime=_pendingScopeTime; UpdateStatus(); }
+                    { PublishScopes(sample); _lastScopeTime=_pendingScopeTime; UpdateStatus(); }
                 }
                 if (_waitingScope && Stopwatch.GetElapsedTime(_lastScopeRequestAt)>TimeSpan.FromMilliseconds(500))
                 { _waitingScope=false; _scopes.Reset(); _lastScopeTime=double.NaN; UpdateStatus(); }
@@ -162,7 +226,7 @@ internal sealed class NativeHdrMonitorWindow : Window
         catch (Exception ex) { await FailAsync(ex); }
     }
 
-    private async Task RenderAsync(double time, IntPtr hwnd)
+    private async Task RenderAsync(double time, IntPtr hwnd, long epoch)
     {
         try
         {
@@ -196,21 +260,31 @@ internal sealed class NativeHdrMonitorWindow : Window
                 renderer.RequestScopes(requestScopes);
                 if (renderer.Render(times, layers, 0, out _) == NativeGpuCompositor.FrameStatus.Busy)
                     return (Presented: false, Sample: (ColorScopeSample?)null, Prior:prior);
+                if (epoch != Interlocked.Read(ref _epoch))
+                {
+                    renderer.DiscardFrame(0);
+                    return (Presented:false,Sample:(ColorScopeSample?)null,Prior:prior);
+                }
                 if(!renderer.PresentHdr(0)) return (Presented:false,Sample:(ColorScopeSample?)null,Prior:prior);
                 return (Presented: true, Sample: requestScopes?renderer.ReadScopes():null,Prior:prior);
             });
-            if (_stopping || _time() is null) return;
+            if (_stopping || _time() is null || epoch != Interlocked.Read(ref _epoch)) return;
             if(requestScopes || result.Prior is not null) _waitingScope=false;
             if (result.Presented)
             {
                 _last = time;
                 _forceRefresh=false;
-                if (result.Sample is { } sample) { _scopes.Update(sample); _lastScopeTime=time; }
+                if (!IsReady)
+                {
+                    IsReady=true;
+                    Ready?.Invoke();
+                }
+                if (result.Sample is { } sample) { PublishScopes(sample); _lastScopeTime=time; }
                 else
                 {
                     if(requestScopes) { _waitingScope=true; _pendingScopeTime=time; }
                     if (result.Prior is { } prior && Math.Abs(time-pendingTime)<=.25)
-                    { _scopes.Update(prior); _lastScopeTime=pendingTime; }
+                    { PublishScopes(prior); _lastScopeTime=pendingTime; }
                     else if(!double.IsFinite(_lastScopeTime) || Math.Abs(time-_lastScopeTime)>.25)
                     { _scopes.Reset(); _lastScopeTime=double.NaN; }
                 }
@@ -231,14 +305,51 @@ internal sealed class NativeHdrMonitorWindow : Window
         if(renderer is not null) await Task.Run(renderer.DisposeUnpooled);
     }
 
-    private async Task FailAsync(Exception ex)
+    private void PublishScopes(ColorScopeSample sample)
     {
-        if (_stopping) return;
-        _timer.Stop();
-        try { await ReleaseRendererAsync(); }
-        catch (Exception cleanup) { DiagnosticsLog.LogIgnored("HDR monitor failure cleanup",cleanup); }
-        _host.IsVisible = false;
+        _scopes.Update(sample);
+        ScopesReady?.Invoke(sample);
+    }
+
+    private Task FailAsync(Exception ex)
+    {
+        if (_stopping) return Task.CompletedTask;
         _scopes.Reset();
-        _status.Text = "Native HDR unavailable: " + ex.Message + " Main SDR viewer is unchanged. Close and reopen to retry.";
+        _status.Text = "Native HDR unavailable: " + ex.Message;
+        // The current render/check task must finish before retirement.
+        _ = WithdrawAsync(ex.Message);
+        return Task.CompletedTask;
+    }
+}
+
+internal sealed class NativeHdrMonitorWindow : Window
+{
+    internal const int RenderWidth = NativeHdrMonitorView.RenderWidth;
+    internal const int RenderHeight = NativeHdrMonitorView.RenderHeight;
+    private readonly NativeHdrMonitorView _view;
+    private Task? _shutdown;
+    private bool _closeAllowed;
+    internal NativeHdrMonitorWindow(GpuCompositePlan plan, ColourManagementSettings colour,
+        Func<double?> time)
+    {
+        Title="Unified native HDR10 confidence monitor (experimental)";
+        Width=1000; Height=850; MinWidth=520; MinHeight=420;
+        _view=new NativeHdrMonitorView(plan,colour,time);
+        Content=_view;
+        _view.Withdrawn += reason => { _ = ShutdownAsync(); };
+        Closing += (_,args) =>
+        {
+            if (_closeAllowed) return;
+            args.Cancel=true;
+            _ = ShutdownAsync();
+        };
+    }
+    internal Task ShutdownAsync() => _shutdown ??= CloseCoreAsync();
+    private async Task CloseCoreAsync()
+    {
+        await Task.Yield();
+        try { await _view.ShutdownAsync(); }
+        catch(Exception ex) { DiagnosticsLog.LogIgnored("HDR monitor teardown",ex); }
+        finally { _closeAllowed=true; Close(); }
     }
 }
