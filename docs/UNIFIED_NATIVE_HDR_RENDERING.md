@@ -13,7 +13,7 @@
 - HDR ordered effects normalize sources into the working transfer before FP16 processing. Supported basic grades, selected effect-stack operations, adjustment layers and SDR PNG overlays are admitted only on offline parity-gated paths. Live HDR rejects unqualified mixed transfers/effects/masks/adjustments/stills until Windows pixel parity is established. Cached video that has passed independent parity can be monitored.
 - Neutral full-duration nested wrappers with identical canvas, cadence and colour settings can be lowered to the child video graph. Original audio and the independent export reference retain the nested structure.
 - Independent HDR clip intermediates use straight-alpha RGBA16 native offline capture and lossless 10-bit YUVA444 FFV1 encoding, with a high-precision FFmpeg fallback. Metadata and full-resolution edit/animation-aware colour/alpha samples gate native publication; a bounded sequential reference spool avoids retaining a frame array in RAM. Preview substitution preserves the original HDR transfer.
-- Viewer quality modes select 540p, 1080p or UHD at session creation. Adaptive checks timeline complexity and memory pressure; native startup allocation failure can downshift before opening the swapchain. A managed FP16 scratch preflight rejects impossible offline raster requests without silently reducing delivery resolution. The detached confidence monitor exposes reference PQ (no application shoulder), DXGI-adaptive and explicit display-target modes, which do not affect export or pre-display scopes. GPU/decode timing and VRAM-budget ratio are recorded through renderer diagnostics.
+- Viewer quality modes select 540p, 1080p or UHD at session creation. Adaptive checks timeline complexity and memory pressure; native startup allocation failure can downshift across the decoder, warm-up, swapchain and first-frame transaction. A managed FP16 scratch preflight rejects impossible offline raster requests without silently reducing delivery resolution. The detached confidence monitor exposes reference PQ (no application shoulder), DXGI-adaptive and explicit display-target modes, which do not affect export or pre-display scopes. GPU/decode timing and VRAM-budget ratio are recorded through renderer diagnostics.
 
 ## Enable and try
 
@@ -29,11 +29,21 @@
 - Embedded preparation is joined on close; active independent FFV1 clip previews explicitly prevent incompatible native HDR activation. The native HWND is retained until native work drains.
 - Native alpha proof samples at delivery resolution and follows the existing export boundary/effect/animation sampler. Software HDR cache fallback uses explicitly tagged Main10 and verifies exact metadata and sampled pixels before publication.
 
+## Follow-up P1 remediation
+
+- Offline HDR alpha and export share exact edit/cadence admission; unknown source cadence rejects native delivery. Native strict decoding remains authoritative for source timestamps.
+- The audio-master scheduler propagates an absolute monotonic deadline. A synchronous native validity callback checks expiry and supersession immediately before Present, after the GPU fence. Older DLLs require a rebuild for this checked presenter.
+- Embedded and detached startup use the common preview-preparation reservation. The startup transaction owns decoders, cache warm-up, swapchain and first-frame preparation; allocation failures can downshift. Explicit editor seeks/pause supersede pending frames; failed or expired presentations expire scope measurements.
+- On explicit application exit, if native shutdown remains unresponsive after 15 seconds, log and terminate the editor process rather than destroy an HWND still in use. Ordinary viewer withdrawal continues to await verified native retirement. This is a last-resort shutdown policy, not successful native cleanup.
+- Canonical software Main10 tile preparation retains sliced automation and nested/temporal graph data; native-ineligible graphs can now use software encoding. Software validation uses edit-aware samples or bounded distributed samples when structural coverage exceeds the native comparison budget.
+
+Follow-up static review still identifies three high-priority gaps: independently viewing partially cached complex regions when live native rendering is unavailable; invalidating every transport replacement path before an old HDR presentation; and accounting for full-resolution parity spools within the tile disk allowance. Keep draft until resolved and qualified.
+
 ## Remaining limitations
 
 - UHD selection is session-based, not a continuously adapting frame-by-frame policy. Cached/live stage changes no longer recreate the renderer. Decoder residency is bounded to four sources and memory pressure can still cause decoder reopens; gapless playback and sustained 4K60 have not been demonstrated.
 - Complex grading (LUTs, curves, wheels, temperature/tint and other unsupported controls), unsupported animated/temporal effect stacks, non-neutral nested subgraphs, arbitrary still formats and other unsupported blend/mask/key modes remain on the established colour-managed software path. This is not a scene-linear grading workflow.
-- Main10 disk cache tiles remain bounded, lossy, static video-only intermediates. Lossless HDR alpha clips are separate FFV1 files; preview decoding of those files remains on the software path. Native rendering of alpha clips involves offline CPU readback, not an all-GPU encode.
+- Main10 disk cache tiles remain bounded, lossy, video-only intermediates. The canonical software preparation path admits complex effects independently of native lowering. Partial coverage of a complex graph with no eligible live HDR plan remains unsupported. Lossless HDR alpha clips are separate FFV1 files; preview decoding of those files remains on the software path. Native rendering of alpha clips involves offline CPU readback, not an all-GPU encode.
 - Explicit peak targets and reference PQ are display controls, not measured physical calibration. Cross-vendor parity, performance and long-running stability remain unmeasured.
 
 ## Qualification
