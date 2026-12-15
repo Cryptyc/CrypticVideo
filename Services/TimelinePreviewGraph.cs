@@ -54,8 +54,9 @@ internal static class TimelinePreviewGraph
                      clip.TrackIndex < 0 ||
                      clip.TrackIndex >= sequence.Tracks.Count ||
                      sequence.Tracks[clip.TrackIndex].Visible))
-                .Select(clip => clip.NestedSequence is null ? clip :
-                    clip with { NestedSequence = ForVideo(clip.NestedSequence) })
+                .Select(clip => clip.NestedSequence is null
+                    ? ClipIntermediateReference.ForVideo(clip)
+                    : clip with { NestedSequence = ForVideo(clip.NestedSequence) })
                 .ToArray()
         };
     }

@@ -32,7 +32,8 @@ internal sealed record RenderClip(
     SourceAudioMapping SourceAudioMapping = SourceAudioMapping.Original,
     IReadOnlyList<StackEffect>? SourceEffects = null,
     string ClipId = "", string SourceGeneration = "", bool StableVideoClock = false,
-    double MaskTimelineDuration = 0, double MaskSourceAspect = 0)
+    double MaskTimelineDuration = 0, double MaskSourceAspect = 0,
+    [property: System.Text.Json.Serialization.JsonIgnore] ClipIntermediateReference? PreviewIntermediate = null)
 {
     public ClipTimeRemap TimeRemap => Remap ?? new();
     public double FullMaskDuration => MaskTimelineDuration>0 ? MaskTimelineDuration : MaskLocalStart+Duration;
@@ -542,8 +543,14 @@ internal static class TimelineRenderService
     internal static string BuildPlainFilterGraph(RenderSequence sequence, ExportSettings settings,
         bool includeVideo = true, bool includeAudio = true,
         bool padAudio = false, bool hardwareVideo = false,
-        bool cudaCompositing = false, bool letterbox = true)
+        bool cudaCompositing = false, bool letterbox = true, bool transparent = false)
     {
+        if (transparent && (!includeVideo || includeAudio || cudaCompositing || hardwareVideo ||
+            sequence.Clips.Count != 1 || sequence.Clips[0].IsAdjustmentLayer ||
+            sequence.Clips[0].NestedSequence is not null || sequence.Clips[0].BlendMode != ClipBlendMode.Normal ||
+            (sequence.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709) != VideoColourSpace.Rec709 ||
+            settings.OutputColour != VideoColourSpace.Rec709))
+            throw new NotSupportedException("Transparent intermediate requires one independent SDR clip.");
         if (hardwareVideo && cudaCompositing)
             throw new ArgumentException("D3D11 hardware frames cannot be passed to CUDA compositing.");
         var output = new StringBuilder();
@@ -590,7 +597,7 @@ internal static class TimelineRenderService
         var pixelScale = canvasWidth / (double)positionSpace.Width;
         if (includeVideo)
         {
-        output.Append($"color=c=black:s={canvasWidth}x{canvasHeight}:r={sequence.FrameRate.Ffmpeg}:d={seconds}," +
+        output.Append($"color=c={(transparent ? "black@0" : "black")}:s={canvasWidth}x{canvasHeight}:r={sequence.FrameRate.Ffmpeg}:d={seconds}," +
             (cudaCompositing ? "format=yuv420p,hwupload[base0];" :
                 VideoColourManagement.CompositorBase(working)));
 
@@ -753,10 +760,10 @@ internal static class TimelineRenderService
         output.Append($"[base{sorted.Length}]");
         if (cudaCompositing) output.Append("hwdownload,format=yuv420p,");
         if (letterbox && (canvasWidth != settings.Width || canvasHeight != settings.Height))
-            output.Append($"pad={settings.Width}:{settings.Height}:(ow-iw)/2:(oh-ih)/2:color=black,");
+            output.Append($"pad={settings.Width}:{settings.Height}:(ow-iw)/2:(oh-ih)/2:color={(transparent ? "black@0" : "black")},");
         if (sequence.VideoPrerollFrames > 0)
             output.Append($"trim=start_frame={sequence.VideoPrerollFrames},setpts=PTS-STARTPTS,");
-        output.Append(VideoColourManagement.Final(working, outputProfile, colour));
+        output.Append(transparent ? "format=bgra[vout];" : VideoColourManagement.Final(working, outputProfile, colour));
         }
 
         if (includeAudio)
@@ -928,6 +935,12 @@ internal static class TimelineRenderService
             ? await GpuWorkloadAdmission.Shared.AcquireAsync(
                 GpuWorkloadAdmission.Work.ExplicitRender, token)
             : GpuWorkloadAdmission.Shared.BeginExport();
+        // The foreground export lease prevents new lookahead, but a previous
+        // reservation may still own its native device. Wait for the logical
+        // withdrawal (successful close or fault quarantine) before choosing
+        // GPU/software; this does not wait indefinitely for a hung driver.
+        if (!background)
+            await GpuWorkloadAdmission.Shared.WaitForPreviewWithdrawalAsync(token);
         // Prepare plug-in clips/track buses/master exactly once for *every*
         // export format and every FFmpeg encoder retry. The isolated worker
         // may fail, in which case export stops instead of silently losing
@@ -965,6 +978,11 @@ internal static class TimelineRenderService
         token.ThrowIfCancellationRequested();
         var available = await DetectEncodersAsync(token);
         var candidates = ExportProfiles.Candidates(settings, available);
+        if (!GpuWorkloadAdmission.Shared.NativeGpuAllowed)
+        {
+            candidates = candidates.Where(e => !ExportProfiles.NeedsProbe(e.Name)).ToArray();
+            if (candidates.Count == 0) GpuWorkloadAdmission.Shared.RequireNativeGpu();
+        }
         if (candidates.Count == 0)
             throw new InvalidOperationException(settings.Mode switch
             {
@@ -982,6 +1000,13 @@ internal static class TimelineRenderService
         {
             token.ThrowIfCancellationRequested();
             var candidate = candidates[index];
+            // Quarantine may occur while a preceding attempt is draining.
+            if (ExportProfiles.NeedsProbe(candidate.Name) &&
+                !GpuWorkloadAdmission.Shared.NativeGpuAllowed)
+            {
+                lastFailure = GpuWorkloadAdmission.Shared.NativeQuarantineReason;
+                continue;
+            }
             if (ExportProfiles.NeedsProbe(candidate.Name))
             {
                 progress?.Report(new RenderProgress(0,
@@ -1000,6 +1025,8 @@ internal static class TimelineRenderService
 
             try
             {
+                if (ExportProfiles.NeedsProbe(candidate.Name))
+                    GpuWorkloadAdmission.Shared.RequireNativeGpu();
                 progress?.Report(new RenderProgress(0,
                     $"Encoding with {candidate.Label}" +
                     (index == 0 ? "…" : " (fallback)…")));
@@ -1085,6 +1112,8 @@ internal static class TimelineRenderService
         {
             await File.WriteAllTextAsync(filterScript,
                 BuildFilterGraph(sequence, settings, cudaCompositing: cudaCompositing), token);
+            if (cudaCompositing || ExportProfiles.NeedsProbe(settings.Encoder))
+                GpuWorkloadAdmission.Shared.RequireNativeGpu();
 
             var info = new ProcessStartInfo
             {

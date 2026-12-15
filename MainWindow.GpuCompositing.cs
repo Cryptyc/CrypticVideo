@@ -83,6 +83,7 @@ public partial class MainWindow
         control.Failed += error =>
         {
             var wasGpuFirst = _activeGpuFirstPlayback;
+            if (_nativeCachePlayback is not null) _ = StopGpuCompositingAsync();
             _activeGpuFirstPlayback = false;
             _gpuPreparedMonitorHighQuality = false;
             _gpuCompositePlan = null;
@@ -216,6 +217,12 @@ public partial class MainWindow
                 if (_nativeGpuSurface?.IsReady == true)
                     await StopNativeGpuVideoAsync();
 
+                // Edits may invalidate ownership while another renderer
+                // is draining. Never start its obsolete captured plan.
+                if (_closing || !ReferenceEquals(project, _project) ||
+                    sequenceId != _project.ActiveSequenceId || revision != _revision ||
+                    proxyRevision != _proxies.Revision || !ReferenceEquals(_gpuCompositePlan, plan))
+                    throw new OperationCanceledException("GPU compositor startup was superseded.");
                 _gpuCompositeSurface.ConfigureQuality(_previewResolutionMode,
                     _project.SequenceSettings, paused: !_playingRequested);
                 if (await _gpuCompositeSurface.StartAsync(plan))
@@ -431,6 +438,8 @@ public partial class MainWindow
 
     private async Task StopGpuCompositingAsync()
     {
+        var cachePlayback = _nativeCachePlayback;
+        _nativeCachePlayback = null;
         _gpuPreparedMonitorHighQuality = false;
         _gpuLiveSnapshot = null;
         _gpuCompositePlan = null;
@@ -440,8 +449,36 @@ public partial class MainWindow
         _gpuCompositeProxyRevision = -1;
         if (_gpuCompositeNotice is not null)
             _gpuCompositeNotice.IsVisible = false;
-        if (_gpuCompositeSurface is not null)
-            await _gpuCompositeSurface.StopAsync();
+        var surface = _gpuCompositeSurface;
+        Task retirement = surface?.ResourceRetirement ?? Task.CompletedTask;
+        try
+        {
+            if (surface is not null)
+            {
+                surface.RollingPlan = null;
+                surface.UpcomingRollingPlan = null;
+                surface.RollingSoftwareFallback = false;
+                var withdrawal = surface.StopAsync();
+                // Capture this session's fence before yielding to a
+                // subsequent project or renderer transition.
+                retirement = surface.ResourceRetirement;
+                await withdrawal;
+            }
+        }
+        catch (Exception ex)
+        {
+            // A synchronous shutdown failure is not a close acknowledgement.
+            retirement = Task.WhenAll(retirement, Task.FromException(ex));
+            throw;
+        }
+        finally
+        {
+            if (cachePlayback is not null)
+            {
+                if (retirement.IsCompletedSuccessfully) cachePlayback.Dispose();
+                else _ = GpuRetirementOwnership.ReleaseAfterAsync(retirement, cachePlayback);
+            }
+        }
         _gpuPreparedCachePath = null;
         UpdateGpuCompositeButton();
     }
@@ -457,6 +494,7 @@ public partial class MainWindow
             _gpuCompositeRevision, _revision,
             _gpuCompositeProxyRevision, _proxies.Revision) &&
         !IsCurrentFidelityRejected() &&
+        (_nativeCachePlayback is null || !_viewerBypassEffects && _nativeCachePlayback.IsCurrent) &&
         _nativeGpuSurface?.IsReady != true;
 
     /// <summary>Called once per audio-master frame deadline by the shared
@@ -495,25 +533,43 @@ public partial class MainWindow
     /// software still decoder. An occupied/lost pool falls back to FFmpeg.</summary>
     private bool TryPresentGpuStill()
     {
-        if (_closing || _playingRequested || !HasEligibleGpuFirstPlan() ||
-            _project.Clips.Count == 0)
+        if (_closing || _playingRequested || _project.Clips.Count == 0)
             return false;
         var time = SequenceTimecode.SnapSeconds(_project.PlayheadSeconds,
             _project.SequenceSettings.FrameRate);
+        // A software still requested during native resize/startup must
+        // supersede the previously captured native retry target as well.
+        if (_nativeCachePlayback is { } rolling &&
+            (rolling.PlanAt(time) is null || _gpuCompositeSurface?.IsReady != true))
+        {
+            _gpuCompositeSurface?.HideRollingFallback();
+            return false;
+        }
+        if (!HasEligibleGpuFirstPlan()) return false;
         _gpuCompositeSurface!.ConfigureQuality(
-            _gpuCompositePlan?.PreparedByFfmpeg == true
+            (_nativeCachePlayback is not null || _gpuCompositePlan?.PreparedByFfmpeg == true)
                 ? _gpuPreparedMonitorHighQuality
                     ? PreviewResolutionMode.Balanced
                     : PreviewResolutionMode.Performance
                 : _previewResolutionMode,
             _project.SequenceSettings, paused: true);
+        if (_nativeCachePlayback is { } cache && cache.PlanAt(time) is null)
+        {
+            _gpuCompositeSurface.HideRollingFallback();
+            return false;
+        }
         if (!_gpuCompositeSurface.RequestStillTime(time))
             return false;
-        // A GPU still supersedes any earlier software UHD bitmap and seek.
-        ClearHighFidelityStill(releaseMemory: true);
+        // In rolling mode retain the last software image underneath the
+        // native surface until its generation-matched texture is presented.
+        // A queued GPU request alone is not proof that a frame is visible.
+        if (_nativeCachePlayback is null)
+        {
+            ClearHighFidelityStill(releaseMemory: true);
+            if (_viewerImage is not null) _viewerImage.IsVisible = false;
+        }
         _seekCancellation?.Cancel();
         _seekBurstActive = false;
-        if (_viewerImage is not null) _viewerImage.IsVisible = false;
         _viewerDisplayedFrameValid = false;
         SetViewerPreviewFeedback("GPU-first still • native D3D11VA/HLSL");
         UpdateViewerToolButtons();

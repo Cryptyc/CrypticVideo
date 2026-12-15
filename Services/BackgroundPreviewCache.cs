@@ -96,6 +96,8 @@ internal sealed class BackgroundPreviewCache : IDisposable
     {
         internal IReadOnlyList<InputStamp> Inputs { get; init; } = Array.Empty<InputStamp>();
         internal string? ContentIdentity { get; init; }
+        internal bool PreferNative { get; init; }
+        internal bool NativePlayback { get; init; }
         internal string? GraphIdentity { get; init; }
         internal long VerifiedAt { get; init; }
         public double Fps => Rate.Value;
@@ -119,6 +121,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
         ConcurrentDictionary<(int Index, int Quality), Segment>> _descriptors = new();
     private readonly object _gate = new();
     private readonly object _diskGate = new();
+    private readonly ConcurrentDictionary<string, (InputStamp Media, InputStamp Manifest)> _verifiedOutputs = new();
     private readonly Dictionary<int, Segment> _inspection = new();
     private readonly Dictionary<int, string> _planningFailures = new();
     private readonly Dictionary<string, string> _failureDetails = new(StringComparer.Ordinal);
@@ -126,6 +129,8 @@ internal sealed class BackgroundPreviewCache : IDisposable
     private string? _captureFailure;
     private bool _clearing;
     private bool _manualMemoryPressure;
+    // Hardware smoke must fail rather than silently qualify software fallback.
+    internal bool RequireNativePrerender { get; init; }
     internal bool ManualMemoryPressure { get { lock (_gate) return _manualMemoryPressure; } }
     private bool _manualViewerBypass;
     private long _manualContentRevision;
@@ -789,6 +794,46 @@ internal sealed class BackgroundPreviewCache : IDisposable
     }
 
     /// <summary>End the live FFmpeg window before the next ready cache tile.</summary>
+    // Snapshot ownership is checked again after asynchronous probe/open.
+    // The actual media files and source inputs are pinned by the playback lease.
+    internal Segment[] NativePlaybackTiles(RenderSequence sequence, out long generation,
+        out long contentRevision)
+    {
+        generation = ManualGeneration;
+        contentRevision = ManualContentRevision;
+        int frames = TotalFrames(sequence);
+        if (!NativeGpuPrerender.PlaybackEnabled || frames <= 0 ||
+            !NativeGpuExportService.IsFrameAligned(sequence.DurationSeconds, sequence.FrameRate))
+            throw new NotSupportedException("GPU cached playback requires an aligned SDR sequence.");
+        // Only inspect explicitly requested tiles, not every six seconds of
+        // an arbitrarily long sequence. Unavailable tiles stay live.
+        var ranges = ManualRanges;
+        var result = new List<Segment>();
+        foreach (var index in ranges.SelectMany(r => r.Tiles).Distinct().OrderBy(i => i))
+        {
+            int start = checked(index * SegmentFrames);
+            if (start >= frames) continue;
+            if (TryGetManual(sequence, SequenceTimecode.SecondsAt(start, sequence.FrameRate),
+                    out var tile, out var offset) &&
+                tile is { NativePlayback: true } && offset == 0 &&
+                tile.StartFrame == start && tile.FrameCount == Math.Min(SegmentFrames, frames - start))
+                result.Add(tile);
+        }
+        if (result.Count == 0 || !NativePlaybackCurrent(generation, contentRevision, result))
+            throw new NotSupportedException("No current native H264 pre-render tiles are ready.");
+        return result.ToArray();
+    }
+
+    internal bool NativePlaybackCurrent(long generation, long contentRevision,
+        IReadOnlyList<Segment> tiles)
+    {
+        lock (_gate)
+            return _enabled && !_disposed && !_clearing && !_manualViewerBypass &&
+                generation == _manualGeneration && contentRevision == _manualContentRevision &&
+                tiles.Count != 0 && tiles.All(s => s.NativePlayback &&
+                    CurrentSegmentLocked(s) && Ready(s));
+    }
+
     public double SecondsUntilNextReady(RenderSequence sequence,
         double position, double maximumSeconds)
     {
@@ -945,6 +990,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
         var inputs = TimelineNestedGraph.LeafInputs(slice).Select(clip =>
             InputStamp.Read(Path.GetFullPath(clip.PreviewVideoPath is { Length: > 0 }
                 ? clip.PreviewVideoPath : clip.SourcePath)))
+            .Concat(IntermediateDependencies.EffectPaths(slice).Select(InputStamp.Read))
             .Distinct().ToArray();
         var hash = Fingerprint(slice, sequence.FrameRate, graph, quality != 0,
             start, count, width, height);
@@ -963,11 +1009,38 @@ internal sealed class BackgroundPreviewCache : IDisposable
             .GetAwaiter().GetResult();
         if (!descriptor.Inputs.All(stamp => stamp == InputStamp.Read(stamp.Path)))
             throw new IOException("A source changed while validating the pre-render.");
+        // A GPU-preferred policy never reuses an existing software-only
+        // tile. A validated native tile or its canonical fallback is usable
+        // by the same FFV1 playback path; the key denotes the policy, not
+        // proof that GPU execution occurred.
+        bool preferNative = NativeGpuPrerender.Enabled &&
+            NativeGpuPrerender.Candidate(descriptor.Slice) is not null;
+        if (RequireNativePrerender && !preferNative)
+            throw new NotSupportedException("Required native pre-render is not eligible.");
+        bool nativePlayback = preferNative && descriptor.Width == 960 &&
+            NativeGpuPrerender.PlaybackEnabled && !RequireNativePrerender;
+        var policy = nativePlayback ? "\n" + NativeGpuPrerender.PlaybackPolicyVersion :
+            preferNative ? "\n" + NativeGpuPrerender.CachePolicyVersion +
+            (RequireNativePrerender ? "-required" : "") : "";
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
-            descriptor.Key + "\ncontent-v1|" + identity))).ToLowerInvariant();
-        return descriptor with { Key = key, FilePath = Path.Combine(_folder, key + ".mkv"),
-            GraphIdentity = descriptor.Key, ContentIdentity = identity,
+            descriptor.Key + "\ncontent-v1|" + identity + policy))).ToLowerInvariant();
+        var verified = descriptor with { Key = key, FilePath = Path.Combine(_folder, key + (nativePlayback ? ".mp4" : ".mkv")),
+            GraphIdentity = descriptor.Key, ContentIdentity = identity, PreferNative = preferNative,
+            NativePlayback = nativePlayback,
             VerifiedAt = Stopwatch.GetTimestamp() };
+        // Forced digest verification stays on the background planner.
+        // A legacy file without a manifest is rendered again.
+        lock (_diskGate)
+        {
+            var media = InputStamp.Read(verified.FilePath);
+            var manifest = InputStamp.Read(IntermediateManifest.PathFor(verified.FilePath));
+            if (IntermediateManifest.Verify(verified, token) &&
+                media == InputStamp.Read(verified.FilePath) &&
+                manifest == InputStamp.Read(IntermediateManifest.PathFor(verified.FilePath)))
+                _verifiedOutputs[verified.Key] = (media, manifest);
+            else _verifiedOutputs.TryRemove(verified.Key, out _);
+        }
+        return verified;
     }
 
     private static RenderSequence WithoutProxies(RenderSequence sequence) =>
@@ -1005,6 +1078,11 @@ internal sealed class BackgroundPreviewCache : IDisposable
             fingerprint.Append('|').Append(file.Exists ? file.Length : -1)
                 .Append('|').Append(file.Exists ? file.LastWriteTimeUtc.Ticks : 0);
         }
+        foreach (var path in IntermediateDependencies.EffectPaths(slice).OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+        {
+            var stamp = InputStamp.Read(path);
+            fingerprint.Append("\nresource|").Append(path).Append('|').Append(stamp.Length).Append('|').Append(stamp.WriteTicks);
+        }
         return Convert.ToHexString(SHA256.HashData(
             Encoding.UTF8.GetBytes(fingerprint.ToString()))).ToLowerInvariant();
     }
@@ -1012,7 +1090,14 @@ internal sealed class BackgroundPreviewCache : IDisposable
     private bool Ready(Segment segment)
     {
         lock (_gate) if (_quarantined.Contains(segment.Key)) return false;
-        try { return new FileInfo(segment.FilePath) is { Exists: true, Length: > 1024 }; }
+        try
+        {
+            if (segment.Manual)
+                return _verifiedOutputs.TryGetValue(segment.Key, out var verified) &&
+                    verified.Media == InputStamp.Read(segment.FilePath) &&
+                    verified.Manifest == InputStamp.Read(IntermediateManifest.PathFor(segment.FilePath));
+            return new FileInfo(segment.FilePath) is { Exists: true, Length: > 1024 };
+        }
         catch (IOException) { return false; }
         catch (UnauthorizedAccessException) { return false; }
     }
@@ -1138,7 +1223,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
                     {
                         // Foreground preemption pauses, rather than loses,
                         // an explicit request; superseded jobs are never retried.
-                        var retry = job.Manual && cancellation.IsCancellationRequested &&
+                        var retry = job.Manual && (cancellation.IsCancellationRequested || admissionPreempted) &&
                             CurrentSegmentLocked(job) ||
                             admissionPreempted && !job.Manual &&
                             KnownSegmentsLocked().Any(s => s.Key == job.Key);
@@ -1184,8 +1269,11 @@ internal sealed class BackgroundPreviewCache : IDisposable
             throw new IOException("A source changed before pre-render; render again.");
         Directory.CreateDirectory(_folder);
         var temp = Path.Combine(_folder,
-            segment.Key + "." + Guid.NewGuid().ToString("N") + ".partial.mkv");
+            segment.Key + "." + Guid.NewGuid().ToString("N") +
+            (segment.NativePlayback ? ".partial.mp4" : ".partial.mkv"));
         string? script = null;
+        var manifestTemp = IntermediateManifest.PathFor(temp);
+        using var dependencies = segment.Manual ? new IntermediateDependencies(segment.Inputs.Select(i => i.Path), token) : null;
         ChildProcess? child = null;
         Task<string>? progressDrain = null;
         try
@@ -1233,9 +1321,9 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 info.ArgumentList.Add("-i");
                 info.ArgumentList.Add(input);
             }
+            long maximum = 0;
             if (segment.Manual)
             {
-                long maximum;
                 lock (_gate)
                 {
                     var used = KnownSegmentsLocked().Where(s => s.Manual &&
@@ -1247,53 +1335,73 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 maximum = Math.Min(maximum, free - 128L * 1024 * 1024);
                 if (maximum < 1024 * 1024)
                     throw new IOException("Insufficient disk space for render in place.");
-                foreach (var arg in new[] { "-progress", "pipe:1", "-nostats",
-                    "-fs", maximum.ToString(CultureInfo.InvariantCulture), "-threads", "2" })
-                    info.ArgumentList.Add(arg);
             }
-            foreach (var arg in new[] {
-                "-/filter_complex", script, "-map", "[vout]", "-an",
-                "-c:v", "ffv1", "-level", "3", "-pix_fmt", "bgra",
-                "-frames:v", segment.FrameCount.ToString(CultureInfo.InvariantCulture),
-                "-f", "matroska", "-y", temp })
-                info.ArgumentList.Add(arg);
 
-            token.ThrowIfCancellationRequested();
-            child = await ChildProcess.StartScheduledAsync(info, "preview cache FFmpeg", token,
-                segment.Manual ? GlobalResourceManager.Priority.Normal : GlobalResourceManager.Priority.Low,
-                cpu: 2, disk: 2);
-            token = child.ExecutionToken;
-            var process = child.Process;
-            try { process.PriorityClass = ProcessPriorityClass.BelowNormal; }
-            catch (Exception ex) when (ex is InvalidOperationException or
-                System.ComponentModel.Win32Exception) { }
-            var progress = progressDrain = segment.Manual
-                ? ChildProcess.ReadTailAsync(process.StandardOutput, 8192) : Task.FromResult("");
-            await process.WaitForExitAsync(token);
-            var message = await child.Errors.WaitAsync(token);
-            var report = await progress.WaitAsync(token);
-            token.ThrowIfCancellationRequested();
-            if (process.ExitCode != 0 || !File.Exists(temp) ||
-                new FileInfo(temp).Length <= 1024)
-                throw new InvalidOperationException(
-                    "Background preview render failed: " + message);
+            // The native worker owns a single scheduled lease and exits
+            // before software parity validation or fallback starts. Reuse
+            // this method's final source checks and atomic publication.
+            var nativeRendered = segment.PreferNative &&
+                await NativeGpuPrerender.TryRenderAsync(segment, info, script, temp,
+                    maximum, token, RequireNativePrerender || segment.NativePlayback,
+                    gpuEncode: segment.NativePlayback);
+            if (!nativeRendered)
+            {
+                if (segment.Manual)
+                    foreach (var arg in new[] { "-progress", "pipe:1", "-nostats",
+                        "-fs", maximum.ToString(CultureInfo.InvariantCulture), "-threads", "2" })
+                        info.ArgumentList.Add(arg);
+                foreach (var arg in new[] {
+                    "-/filter_complex", script, "-map", "[vout]", "-an",
+                    "-c:v", "ffv1", "-level", "3", "-pix_fmt", "bgra",
+                    "-frames:v", segment.FrameCount.ToString(CultureInfo.InvariantCulture),
+                    "-f", "matroska", "-y", temp })
+                    info.ArgumentList.Add(arg);
 
+                token.ThrowIfCancellationRequested();
+                child = await ChildProcess.StartScheduledAsync(info, "preview cache FFmpeg", token,
+                    segment.Manual ? GlobalResourceManager.Priority.Normal : GlobalResourceManager.Priority.Low,
+                    cpu: 2, disk: 2);
+                token = child.ExecutionToken;
+                var process = child.Process;
+                try { process.PriorityClass = ProcessPriorityClass.BelowNormal; }
+                catch (Exception ex) when (ex is InvalidOperationException or
+                    System.ComponentModel.Win32Exception) { }
+                var progress = progressDrain = segment.Manual
+                    ? ChildProcess.ReadTailAsync(process.StandardOutput, 8192) : Task.FromResult("");
+                await process.WaitForExitAsync(token);
+                var message = await child.Errors.WaitAsync(token);
+                var report = await progress.WaitAsync(token);
+                token.ThrowIfCancellationRequested();
+                if (process.ExitCode != 0 || !File.Exists(temp) ||
+                    new FileInfo(temp).Length <= 1024)
+                    throw new InvalidOperationException(
+                        "Background preview render failed: " + message);
+
+                if (segment.Manual)
+                {
+                    var finalFrame = report.Split('\n').Select(line => line.Trim())
+                        .LastOrDefault(line => line.StartsWith("frame=", StringComparison.Ordinal));
+                    if (finalFrame is null ||
+                        !int.TryParse(finalFrame.AsSpan(6), NumberStyles.Integer,
+                            CultureInfo.InvariantCulture, out var written) ||
+                        written != segment.FrameCount ||
+                        !report.Contains("progress=end", StringComparison.Ordinal))
+                        throw new IOException("Incomplete pre-render (disk limit or short input).");
+                }
+            }
             if (segment.Manual)
             {
-                var finalFrame = report.Split('\n').Select(line => line.Trim())
-                    .LastOrDefault(line => line.StartsWith("frame=", StringComparison.Ordinal));
-                if (finalFrame is null ||
-                    !int.TryParse(finalFrame.AsSpan(6), NumberStyles.Integer,
-                        CultureInfo.InvariantCulture, out var written) ||
-                    written != segment.FrameCount ||
-                    !report.Contains("progress=end", StringComparison.Ordinal))
-                    throw new IOException("Incomplete pre-render (disk limit or short input).");
                 if (Fingerprint(segment.Slice, segment.Rate, segment.Graph, true,
                     segment.StartFrame, segment.FrameCount, segment.Width, segment.Height) != segment.GraphIdentity ||
                     !string.Equals(await RenderingFidelitySourceIdentity.FingerprintPathsAsync(
                         segment.Inputs.Select(s => s.Path), true, token),
                         segment.ContentIdentity, StringComparison.Ordinal))
                     throw new IOException("A source changed during pre-render; render again.");
+            }
+            if (segment.Manual)
+            {
+                var codec = segment.NativePlayback ? "h264" : nativeRendered ? "png" : "ffv1";
+                IntermediateManifest.Create(segment, temp, codec, token).Write(manifestTemp);
             }
             // Serialize publication with disk pruning. Retry a transient
             // sharing violation outside both locks while a reader exits.
@@ -1317,6 +1425,12 @@ internal sealed class BackgroundPreviewCache : IDisposable
                     try
                     {
                         File.Move(temp, segment.FilePath, overwrite: true);
+                        if (segment.Manual)
+                        {
+                            var manifestPath = IntermediateManifest.PathFor(segment.FilePath);
+                            File.Move(manifestTemp, manifestPath, overwrite: true);
+                            _verifiedOutputs[segment.Key] = (InputStamp.Read(segment.FilePath), InputStamp.Read(manifestPath));
+                        }
                         _quarantined.Remove(segment.Key);
                     }
                     catch (IOException) when (attempt < 10 && _quarantined.Contains(segment.Key))
@@ -1350,6 +1464,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
             {
                 if (child is not null) await child.DisposeAsync();
                 TryDelete(temp);
+                TryDelete(manifestTemp);
                 if (script is not null) TryDelete(script);
             }
         }
@@ -1362,7 +1477,8 @@ internal sealed class BackgroundPreviewCache : IDisposable
         {
             // Partial outputs from an interrupted previous session are
             // never publishable. Don't touch another active process's job.
-            foreach (var leftover in Directory.EnumerateFiles(_folder, "*.partial.mkv"))
+            foreach (var leftover in Directory.EnumerateFiles(_folder, "*.partial.mkv")
+                .Concat(Directory.EnumerateFiles(_folder, "*.partial.mp4")))
             {
                 try
                 {
@@ -1375,8 +1491,10 @@ internal sealed class BackgroundPreviewCache : IDisposable
             HashSet<string> protectedPaths;
             lock (_gate) protectedPaths = KnownSegmentsLocked().Where(s => s.Manual)
                 .Select(s => s.FilePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var files = new DirectoryInfo(_folder).EnumerateFiles("*.mkv")
-                .Where(x => !x.Name.EndsWith(".partial.mkv", StringComparison.Ordinal))
+            var cacheDirectory = new DirectoryInfo(_folder);
+            var files = cacheDirectory.EnumerateFiles("*.mkv").Concat(cacheDirectory.EnumerateFiles("*.mp4"))
+                .Where(x => !x.Name.EndsWith(".partial.mkv", StringComparison.Ordinal) &&
+                    !x.Name.EndsWith(".partial.mp4", StringComparison.Ordinal))
                 .OrderBy(x => protectedPaths.Contains(x.FullName))
                 .ThenBy(x => x.LastAccessTimeUtc).ToArray();
             var bytes = files.Sum(x => x.Length);
@@ -1395,6 +1513,8 @@ internal sealed class BackgroundPreviewCache : IDisposable
                             continue; // Became protected after the enumeration.
                         var length = file.Length;
                         file.Delete();
+                        TryDelete(IntermediateManifest.PathFor(file.FullName));
+                        if (current is not null) _verifiedOutputs.TryRemove(current.Key, out _);
                         bytes -= length;
                         // A reduced budget cannot be fixed by endlessly
                         // re-rendering and evicting the same manual files.

@@ -60,12 +60,14 @@ internal sealed class GpuCompositePlan
     public string VideoOutputNode { get; }
     internal RenderExecutionGraph Graph { get; }
     /// <summary>True only when the entire complex timeline was explicitly
-    /// pre-rendered by FFmpeg to SDR before GPU playback. Not native parity.</summary>
+    /// pre-rendered to SDR before GPU playback. Not live native effect parity.</summary>
     public bool PreparedByFfmpeg { get; }
+    internal bool ExactFramePlayback { get; }
     public VideoColourSpace NativeHdrProfile { get; }
 
     private GpuCompositePlan(IReadOnlyList<GpuCompositeLayer> layers,
-        RenderExecutionGraph graph, bool preparedByFfmpeg, VideoColourSpace nativeHdrProfile)
+        RenderExecutionGraph graph, bool preparedByFfmpeg, VideoColourSpace nativeHdrProfile,
+        bool exactFramePlayback)
     {
         Layers = Array.AsReadOnly(layers.ToArray());
         SourcePaths = Array.AsReadOnly(layers.Select(l =>
@@ -73,14 +75,17 @@ internal sealed class GpuCompositePlan
         Graph = graph;
         VideoOutputNode = graph.VideoOutput ?? throw new InvalidOperationException("Typed graph video output is absent.");
         PreparedByFfmpeg = preparedByFfmpeg;
+        ExactFramePlayback = exactFramePlayback;
         NativeHdrProfile = nativeHdrProfile;
     }
 
     public static GpuCompositePlan Build(RenderSequence sequence,
         IReadOnlyList<MediaAsset> media, bool preparedByFfmpeg = false,
-        GpuCompositePlan? previous = null, bool nativeHdr = false)
+        GpuCompositePlan? previous = null, bool nativeHdr = false, bool exactFramePlayback = false)
     {
         using var timing = RendererProfiler.Measure("GPU native advanced graph planning");
+        if (sequence.Clips.Any(c => c.PreviewIntermediate is not null))
+            throw new NotSupportedException("Alpha-preserving FFV1 clip intermediates use software video preview.");
         if (sequence.VideoPrerollFrames != 0)
             throw new NotSupportedException("Pre-rolled video windows require the software timeline clock.");
         var working = sequence.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709;
@@ -352,7 +357,7 @@ internal sealed class GpuCompositePlan
         RendererProfiler.Observe("Incremental graph reused nodes", graph.Delta.ReusedNodes);
         RendererProfiler.Observe("Incremental graph reused subtrees", graph.ReusedSubtrees);
         RendererProfiler.Observe("Incremental graph dirty nodes", graph.Delta.DirtyNodes.Count);
-        return new GpuCompositePlan(list, graph, preparedByFfmpeg, nativeHdr ? working : VideoColourSpace.Rec709);
+        return new GpuCompositePlan(list, graph, preparedByFfmpeg, nativeHdr ? working : VideoColourSpace.Rec709, exactFramePlayback);
     }
 
     private static bool ExpandedSpatial(StackEffectKind kind) =>
@@ -405,7 +410,7 @@ internal sealed class GpuCompositePlan
     private (double[] Times, GpuLayerConstants[] Layers) EvaluateCore(
         double timelineTime, long? exportIndex, SequenceFrameRate? exportRate)
     {
-        if (exportIndex is null && timelineTime >= 0 && Layers.Any(l => l.ExactClock))
+        if (exportIndex is null && timelineTime >= 0 && (ExactFramePlayback || Layers.Any(l => l.ExactClock)))
         {
             var frameRate = Graph.Snapshot.FrameRate;
             exportIndex = SequenceTimecode.FrameAt(timelineTime,frameRate);
@@ -516,7 +521,8 @@ internal sealed class GpuCompositePlan
                     fx.EffectPreset == ClipEffectPreset.Sharpen ? 1 : 0,
                     l.Grayscale ? 1 : 0,
                     fx.EffectPreset == ClipEffectPreset.Sepia ? 1 : 0),
-                Additional = new Vector4(0, 0, 0, l.ExactClock ? 1 : 0),
+                // 1 = temporal exact clock, 2 = exact cached source PTS without history.
+                Additional = new Vector4(0, 0, 0, l.ExactClock ? 1 : ExactFramePlayback ? 2 : 0),
                 Operation = new Vector4(l.IsAdjustment ? 1 : 0, 0, 0, 0)
             };
             if (mask is { Shape: ClipMaskShape.Polygon, RingCount:1 } && (l.MaskPlans?[0].Sum() ?? mask.OutlineVertexCount) <= 16)

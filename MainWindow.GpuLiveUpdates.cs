@@ -20,7 +20,7 @@ public partial class MainWindow
     /// <summary>Cheap preconditions for a live plan swap; no snapshot.</summary>
     private bool GpuLiveEditPossible() =>
         !_closing && !_gpuCompositeChanging && !IsCurrentFidelityRejected() &&
-        _gpuCompositeSurface?.IsReady == true &&
+        _gpuCompositeSurface?.IsReady == true && _nativeCachePlayback is null &&
         _gpuCompositePlan is { PreparedByFfmpeg: false } &&
         _gpuLiveSnapshot is not null &&
         ReferenceEquals(_gpuCompositeProject, _project) &&
@@ -145,7 +145,12 @@ public partial class MainWindow
     /// allowing old GPU audio to continue while the viewer is blank.</summary>
     private void InvalidateGpuPlanForEdit()
     {
-        if (_gpuCompositeSurface?.IsReady != true) return;
+        // A resize/startup owns a plan even while IsReady is false.
+        // Invalidate its lifecycle token before any obsolete restart.
+        if (_gpuCompositeSurface is null ||
+            (_gpuCompositePlan is null && _nativeCachePlayback is null &&
+             !_gpuCompositeSurface.IsReady && !_gpuCompositeChanging)) return;
+        _nativeCachePlaybackCancel?.Cancel();
         var gpuFirst = _activeGpuFirstPlayback;
         _activeGpuFirstPlayback = false;
         _gpuLiveSnapshot = null;
