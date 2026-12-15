@@ -1325,9 +1325,9 @@ internal sealed class BackgroundPreviewCache : IDisposable
             token.ThrowIfCancellationRequested();
             script = Path.Combine(Path.GetTempPath(),
                 "crypticvideo-cache-" + Guid.NewGuid().ToString("N") + ".txt");
-            reverse=await OpticalReversePreparation.PrepareAsync(segment.Slice,token,preview:true);
-            var softwareSlice=reverse.Sequence;
-            var referenceSegment=reverse.Changed?segment with {Graph=TimelinePreviewGraph.VideoFilter(softwareSlice,
+            if(!segment.HdrNativeInspection)reverse=await OpticalReversePreparation.PrepareAsync(segment.Slice,token,preview:true);
+            var softwareSlice=reverse?.Sequence??segment.Slice;
+            var referenceSegment=reverse?.Changed==true?segment with {Graph=TimelinePreviewGraph.VideoFilter(softwareSlice,
                 renderWidth:segment.Width,renderHeight:segment.Height,outputWidth:segment.Width,outputHeight:segment.Height)}:segment;
             await File.WriteAllTextAsync(script, referenceSegment.Graph, token);
             var info = new ProcessStartInfo
