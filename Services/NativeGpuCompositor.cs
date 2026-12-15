@@ -105,6 +105,8 @@ internal sealed class NativeGpuCompositor : IDisposable
         _handle == IntPtr.Zero ? FrameMetrics.Unavailable :
             _api.Metrics(_handle);
 
+    internal byte ReadFlowWitnessFlags()=>checked((byte)_api.FlowWitnessFlags(_handle));
+
     internal sealed record AdapterIdentity(string Description, uint VendorId, uint DeviceId, string? DxgiDriverVersion);
     internal AdapterIdentity? ReadAdapterIdentity() =>
         _handle == IntPtr.Zero ? null : _api.AdapterIdentityOf(_handle);
@@ -562,6 +564,7 @@ internal sealed class NativeGpuCompositor : IDisposable
         public bool ReadScopes(IntPtr handle, IntPtr output, int capacity) =>
             HasScopes && _scopeRead!(handle, output, capacity) == 0;
         private readonly MetricsDelegate? _metrics;
+        private readonly FlowWitnessDelegate _flowWitness;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
         private delegate int AdapterInfoDelegate(IntPtr handle,
             [Out] System.Text.StringBuilder name, int capacity, out uint vendor, out uint device, out ulong driver);
@@ -715,6 +718,10 @@ internal sealed class NativeGpuCompositor : IDisposable
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         internal delegate int MetricsDelegate(IntPtr handle, out FrameMetrics metrics);
 
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate uint FlowWitnessDelegate(IntPtr handle);
+        internal uint FlowWitnessFlags(IntPtr handle)=>_flowWitness(handle);
+
         private Api(IntPtr dll)
         {
             T Get<T>(string name) where T : Delegate =>
@@ -728,6 +735,7 @@ internal sealed class NativeGpuCompositor : IDisposable
                 throw new NotSupportedException(
                     "GPU compositor ABI mismatch. Rebuild the native GPU DLL " +
                     "with -p:BuildNativeGpuDecoder=true (GPU optical flow ABI 28).");
+            _flowWitness=Get<FlowWitnessDelegate>("cv_composite_flow_witness_flags");
             _reservationOpen = Get<ReservationOpenDelegate>("cv_reservation_open");
             _reservationAdd = Get<ReservationAddDelegate>("cv_reservation_add");
             _reservationClose = Get<CloseDelegate>("cv_reservation_close");
