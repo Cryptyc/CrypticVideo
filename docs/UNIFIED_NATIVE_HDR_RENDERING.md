@@ -8,23 +8,31 @@
 - Native delivery-compatible geometry, transforms, opacity, supported transitions, grayscale preset and clip visibility masks are implemented in HDR. The independent 10-bit YUV export validation remains mandatory, including frame count, cadence, transfer, primaries, range and content light metadata where applicable.
 - HDR historical scrub caching uses strict decoded-frame identities, FP16 intermediates and RGB10 final textures, with existing VRAM budgeting and eviction.
 - Opt-in HDR render-in-place creates video-only Main10 inspection tiles at HD/4K quality for eligible static original-source video. Native export metadata and pixel parity must pass before atomic publication. The separate manifest codec and policy identity prevent HDR data entering the SDR preview path. Cache output and staging are bounded; source fingerprints and file leases protect reuse.
-- The embedded HDR viewer can substitute a complete contiguous set of at most four ready HDR tiles (180 frames each), keeping original mixed audio live. Partial coverage uses the live HDR graph where eligible. Editing, source/cache invalidation or renderer failure withdraws the cache session. The intermediate is lossy and is never substituted into final delivery.
+- The embedded HDR viewer selects verified ready tiles by requested frame-aligned interval and uses the original live HDR graph for uncovered intervals, keeping mixed audio live. Native renderer retirement and recreation are serialized; stale requests and scopes are invalidated across boundaries. Editing, source/cache invalidation or renderer failure withdraws the cache session. The intermediate is lossy and is never substituted into final delivery.
+
+- HDR ordered effects normalize sources into the working transfer before FP16 processing. Supported basic grades, selected effect-stack operations, adjustment layers and SDR PNG overlays are admitted; independent export parity is still mandatory.
+- Neutral full-duration nested wrappers with identical canvas, cadence and colour settings can be lowered to the child video graph. Original audio and the independent export reference retain the nested structure.
+- Independent HDR clip intermediates use straight-alpha RGBA16 native offline capture and lossless 10-bit YUVA444 FFV1 encoding, with a high-precision FFmpeg fallback. Metadata and sampled colour/alpha parity gate native publication. Preview substitution preserves the original HDR transfer.
+- Viewer quality modes select 540p, 1080p or UHD at session creation. Adaptive checks timeline complexity and memory pressure. The detached confidence monitor exposes reference PQ (no application shoulder), DXGI-adaptive and explicit display-target modes, which do not affect export or pre-display scopes. GPU/decode timing and VRAM-budget ratio are recorded through renderer diagnostics.
 
 ## Enable and try
 
 1. Rebuild managed application and native Windows GPU DLL. Enable Windows HDR on a compatible monitor.
 2. Choose an HDR PQ or HLG project working space and explicitly tagged original video. Use **Native HDR: Off/On** for the embedded viewer or **Native HDR monitor** for detached confidence monitoring.
 3. Experimental native Main10 delivery: set `CRYPTICVIDEO_EXPERIMENTAL_NATIVE_GPU_EXPORT=1` and `CRYPTICVIDEO_EXPERIMENTAL_NATIVE_HDR_EXPORT=1`.
-4. For HDR pre-render also set `CRYPTICVIDEO_EXPERIMENTAL_GPU_PRERENDER=1` and `CRYPTICVIDEO_EXPERIMENTAL_HDR_PRERENDER=1`. Enable viewer Cache, render an explicit HD/4K range, then enable the native HDR viewer. Full short-sequence coverage is required for substitution. Failed or unsupported HDR tiles are not published as HDR.
+4. For HDR pre-render also set `CRYPTICVIDEO_EXPERIMENTAL_GPU_PRERENDER=1` and `CRYPTICVIDEO_EXPERIMENTAL_HDR_PRERENDER=1`. Enable viewer Cache, render an explicit HD/4K range, then enable the native HDR viewer. Partial coverage is supported when the original live HDR graph is eligible. Failed or unsupported HDR tiles are not published as HDR.
 
 ## Remaining limitations
 
-- Embedded presentation currently renders at 1920×1080; adaptive 4K native presentation and sustained 4K60 are not established.
-- Arbitrary native HDR colour grading, effect stacks, stills, adjustment layers, nested sequences, keying and unsupported blend/mask modes remain on the established colour-managed software path. This PR does not change the project to a scene-linear grading workflow.
-- HDR disk intermediates are bounded lossy Main10 video-only static tiles, not alpha-preserving lossless per-clip intermediates. Partial cached/live rolling HDR handoffs remain unimplemented.
-- Display-adaptive highlight handling is not calibrated reference mastering. Cross-vendor parity/performance and long-running stability remain unmeasured.
+- UHD selection is session-based, not a continuously adapting frame-by-frame policy. Cold cached/live renderer handoffs can drop frames; seamless switching and sustained 4K60 have not been demonstrated.
+- Complex grading (LUTs, curves, wheels, temperature/tint and other unsupported controls), unsupported animated/temporal effect stacks, non-neutral nested subgraphs, arbitrary still formats and other unsupported blend/mask/key modes remain on the established colour-managed software path. This is not a scene-linear grading workflow.
+- Main10 disk cache tiles remain bounded, lossy, static video-only intermediates. Lossless HDR alpha clips are separate FFV1 files; preview decoding of those files remains on the software path. Native rendering of alpha clips involves offline CPU readback, not an all-GPU encode.
+- Explicit peak targets and reference PQ are display controls, not measured physical calibration. Cross-vendor parity, performance and long-running stability remain unmeasured.
 
-## Qualification (not executed in this environment)
+## Qualification
+
+A local synthetic FFmpeg 7.1.5 filter check confirmed that separate opaque colour and alpha placement preserves a partially transparent 10-bit test pixel and zero-alpha padding. This is not a managed application test, FFmpeg 9 qualification or Windows GPU test. Added regression contracts have not been executed here.
+
 
 - Windows managed build and native DLL build; run GPU advanced contracts and native shader compilation smoke, including PSHdrDelivery, PSDeliveryMask and HDR scopes.
 - Compare equal frame IDs at identical raster geometry against independent unencoded FFmpeg references: PQ/HLG ramps, mixed SDR/PQ/HLG sources, fades/dissolves, supported transitions, masks and transforms. Validate dark patches, saturated colours and peak rolloff separately; reject unsupported/mislabeled clips.
