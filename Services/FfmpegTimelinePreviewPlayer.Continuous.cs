@@ -31,7 +31,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
     private async Task PlayContinuouslyAsync(RenderSequence sequence, double start,
         PreviewDecodeMode mode, int generation, bool gpuFirst, CancellationToken token,
         double? endAt, RealtimeAudioMix? realtimeMix, bool streamVst3, bool loop, Vst3LiveControls? vstControls,
-        AudioGraphAdmission.Lease admission, NativeCachePlayback? rolling)
+        AudioGraphAdmission.Lease admission, INativePreviewSchedule? rolling)
     {
         var playbackEnd = endAt ?? sequence.DurationSeconds;
         var strictAudio = endAt.HasValue;
@@ -517,7 +517,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
     private async Task ProduceLoopVideoAsync(RenderSequence sequence, double origin,
         PreviewDecodeMode mode, int generation, bool gpuFirst,
         ChannelWriter<PreviewFrame> writer, CancellationToken token, double playbackEnd,
-        NativeCachePlayback? rolling)
+        INativePreviewSchedule? rolling)
     {
         try
         {
@@ -595,7 +595,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
     private async Task ProduceVideoAsync(RenderSequence sequence, double start,
         PreviewDecodeMode mode, int generation,
         ChannelWriter<PreviewFrame> writer, CancellationToken token, double playbackEnd,
-        NativeCachePlayback? rolling = null)
+        INativePreviewSchedule? rolling = null)
     {
         try
         {
