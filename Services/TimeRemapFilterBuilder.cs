@@ -148,14 +148,19 @@ internal static class TimeRemapFilterBuilder
         long count=SequenceTimecode.FrameAt(clip.Duration,rate);
         if(count<1)throw new NotSupportedException("Optical reverse requires at least one output frame.");
         double last=SequenceTimecode.SecondsAt(count-1,rate);
-        double lead=SequenceTimecode.SecondsAt((long)Math.Ceiling((Math.Max(1,2/rate.Value)/ClipTimeRemap.MinimumSpeed+1)*rate.Value),rate);
+        double minimum=clip.TimeRemap.SourceRange(clip.SourceIn,clip.Duration).Minimum;
+        double lead=SequenceTimecode.SecondsAt((long)Math.Ceiling((Math.Max(0,minimum-seek)/ClipTimeRemap.MinimumSpeed+1)*rate.Value),rate);
         var travel=$"({Precise(clip.SourceIn-seek)}-PTS*TB)";
         var inverse=clip.TimeRemap.IsVariable?InverseCurve(clip.TimeRemap,clip.Duration,travel):
             $"({travel}/{Precise(clip.TimeRemap.SpeedAt(0))})";
         // Retain source padding on both sides of the fractional anchor.
         // fps normalizes the destination lattice, not the original VFR clock.
         // Padding after interpolation drains a short or EOF-truncated source.
-        return $"settb=AVTB,setpts='({Precise(lead+last)}-({inverse}))/TB',"+
+        // Nested graph inputs are not pre-input seeked by FFmpeg. Retain
+        // the same explicit source clock when trimming a child graph.
+        string nested=clip.NestedSequence is null?"":$"trim=start={Precise(seek)},settb=AVTB,setpts=PTS-{Precise(seek)}/TB,";
+        return nested+"tpad=stop=4:stop_mode=clone,"+
+            $"settb=AVTB,setpts='({Precise(lead+last)}-({inverse}))/TB',"+
             $"minterpolate=fps={rate.Ffmpeg}:mi_mode=mci,"+
             $"fps={rate.Ffmpeg}:start_time={Precise(lead)},setpts=PTS-STARTPTS,"+
             $"tpad=stop_mode=clone:stop_duration={Precise(clip.Duration+2/rate.Value)},"+
