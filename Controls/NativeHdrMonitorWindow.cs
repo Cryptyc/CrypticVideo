@@ -314,6 +314,23 @@ internal sealed class NativeHdrMonitorView : Grid
                     }
                     try
                     {
+                        // Prime each cached source offscreen before first
+                        // presentation. No future tile is opened on the
+                        // deadline path unless device pressure evicts it.
+                        foreach(var warmTime in candidate.HdrCacheWarmTimes())
+                        {
+                            if(epoch!=Interlocked.Read(ref _epoch))break;
+                            var (warmTimes,warmLayers)=candidate.Evaluate(warmTime);
+                            var started=Stopwatch.GetTimestamp();
+                            while(true)
+                            {
+                                if(epoch!=Interlocked.Read(ref _epoch))break;
+                                if(native.Render(warmTimes,warmLayers,0,out _)==NativeGpuCompositor.FrameStatus.Presented)
+                                {native.DiscardFrame(0);break;}
+                                if(Stopwatch.GetElapsedTime(started)>TimeSpan.FromSeconds(1))break;
+                                Thread.Sleep(5);
+                            }
+                        }
                         native.SetScrubCache(true);
                         native.OpenHdrWindow(hwnd,_colour.HdrPeakNits,_colour.ExportMaxCll,_colour.ExportMaxFall);
                         return (Renderer:native,Plan:candidate,Width:width,Height:height);
