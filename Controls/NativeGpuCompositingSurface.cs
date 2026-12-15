@@ -166,7 +166,10 @@ internal sealed class NativeGpuCompositingSurface : Control
                     for (int i = 0; i < paths.Length; i++)
                     {
                         attempt.Token.ThrowIfCancellationRequested();
-                        session.Prepare(paths[i], times[i], layers[i].Additional.W != 0);
+                        // Bracket requests have no single exact PTS to prewarm.
+                        // Reserve the decoder only; the compositor certifies the pair.
+                        session.Prepare(paths[i], layers[i].Additional.W>=4?-1:times[i],
+                            layers[i].Additional.W is 1 or 2 or 3);
                     }
                     attempt.Token.ThrowIfCancellationRequested();
                     return session;
