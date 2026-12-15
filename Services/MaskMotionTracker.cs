@@ -161,19 +161,27 @@ internal static class MaskMotionTracker
         y>=24d/FrameHeight && y<=(FrameHeight-25d)/FrameHeight;
 
     private static bool MatchFeature(IReadOnlyList<FramePyramid> frames,Feature feature,
-        int next,(double X,double Y) predicted,CancellationToken token,out (double X,double Y) point)
+        int next,(double X,double Y) predicted,CancellationToken token,out (double X,double Y) point,
+        NativeOpticalFlowTracker? gpu=null)
     {
         point=default;
-        if(!IsVisibleFeature(predicted.X,predicted.Y))return false;
         var x=feature.LastX*FrameWidth;var y=feature.LastY*FrameHeight;
-        if(!TryMatch(frames[feature.LastIndex],frames[next],x,y,token,out var forward,
-            (predicted.X*FrameWidth,predicted.Y*FrameHeight)) ||
-            !IsVisibleFeature(forward.X/FrameWidth,forward.Y/FrameHeight) ||
-            !TryMatch(frames[next],frames[feature.LastIndex],forward.X,forward.Y,token,
-                out var reverse,(x,y)) ||
-            Math.Abs(reverse.X-x)>3 || Math.Abs(reverse.Y-y)>3)return false;
-        point=(forward.X/FrameWidth,forward.Y/FrameHeight);
-        return true;
+        var seed=gpu?.Seed(frames[feature.LastIndex].Levels[2],frames[next].Levels[2],x,y);
+        token.ThrowIfCancellationRequested();
+        bool Verify((double X,double Y) candidate,out (double X,double Y) result)
+        {
+            result=default;
+            if(!IsVisibleFeature(candidate.X/FrameWidth,candidate.Y/FrameHeight) ||
+                !TryMatch(frames[feature.LastIndex],frames[next],x,y,token,out var forward,candidate) ||
+                !IsVisibleFeature(forward.X/FrameWidth,forward.Y/FrameHeight) ||
+                !TryMatch(frames[next],frames[feature.LastIndex],forward.X,forward.Y,token,
+                    out var reverse,(x,y)) ||
+                Math.Abs(reverse.X-x)>3 || Math.Abs(reverse.Y-y)>3)return false;
+            result=(forward.X/FrameWidth,forward.Y/FrameHeight);
+            return true;
+        }
+        return (seed is {} hint && Verify(hint,out point)) ||
+            Verify((predicted.X*FrameWidth,predicted.Y*FrameHeight),out point);
     }
 
     internal static bool TryTransformContour(IReadOnlyList<MaskVertex> original,
@@ -261,6 +269,7 @@ internal static class MaskMotionTracker
         // Reacquisition is bounded to three samples / 0.35 seconds.
         // Missing frames never become generated measured keys.
         var maxGap=Math.Max(1,Math.Min(3,(int)Math.Floor(.35*window.Rate.Value/window.Stride)));
+        using var gpu=NativeOpticalFlowTracker.TryOpen();
         for(var next=index+step;next>=0 && next<frames.Count;next+=step)
         {
             token.ThrowIfCancellationRequested();
@@ -275,9 +284,9 @@ internal static class MaskMotionTracker
                 // Use the previous reliable transform as a short-term
                 // velocity predictor, not as evidence for a new fit.
                 var predicted=(X:(p.X+(p.X-q.X)*delta)/ratio,Y:p.Y+(p.Y-q.Y)*delta);
-                if(!IsVisibleFeature(predicted.X,predicted.Y))continue;
+                if(gpu is null && !IsVisibleFeature(predicted.X,predicted.Y))continue;
                 visible++;
-                if(MatchFeature(frames,feature,next,predicted,token,out var point))
+                if(MatchFeature(frames,feature,next,predicted,token,out var point,gpu))
                     found.Add((feature,feature.X*ratio,feature.Y,point.X*ratio,point.Y));
             }
             var matches=found.Select(p=>(p.X,p.Y,p.U,p.V)).ToArray();
