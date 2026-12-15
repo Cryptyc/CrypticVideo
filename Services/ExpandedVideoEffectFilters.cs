@@ -208,35 +208,52 @@ internal static class ExpandedVideoEffectFilters
             "':c2_expr='" + expression + "':c3_expr='A':shortest=1";
     }
 
+    // Conservative cut guard: detect large average differences in any
+    // colour plane at the sampling cadence, then bypass the blurred
+    // appearance for the entire affected trailing window. Unlike tmix alone,
+    // no previous-shot colours survive a detected boundary.
+    private static string CutAwareMix(string prefix,int frames,string weights,int depth)
+    {
+        int max=(1<<depth)-1;
+        string Avg(string plane)=>"("+string.Join("+",new[]{"0,0","0,1","1,0","1,1"}.Select(x=>plane+"("+x+")"))+")/4";
+        var expr=$"if(gt(max({Avg("lum")},max({Avg("cb")},{Avg("cr")})),{N(max*35d/255)}),{max},0)";
+        var gate=$"if(gt(val,0),{max},0)";
+        return ",split=4["+prefix+"base]["+prefix+"ref]["+prefix+"mix]["+prefix+"det];"+
+            "["+prefix+"mix]tmix=frames="+frames+":weights='"+weights+"'["+prefix+"blur];"+
+            "["+prefix+"det]tpad=start=1:start_mode=clone,tblend=all_mode=difference,setpts=PTS-STARTPTS,"+
+            "scale=2:2:flags=area,geq=lum='"+expr+"':cb='"+expr+"':cr='"+expr+"',"+
+            "tmix=frames="+frames+",lut=y='"+gate+"':u='"+gate+"':v='"+gate+"'["+prefix+"mask];"+
+            "["+prefix+"mask]["+prefix+"ref]scale=w=rw:h=rh:flags=neighbor["+prefix+"fullmask];"+
+            "["+prefix+"blur]["+prefix+"base]["+prefix+"fullmask]maskedmerge=planes=7";
+    }
+
     private static string OpticalShutter(double amount,string name,int depth,SequenceFrameRate? rate)
     {
-        // minterpolate is an 8-bit video filter. Preserve HDR and unknown
-        // clocks with the explicitly documented temporal approximation.
-        if(depth!=8 || rate is null || !rate.IsValid)
-            return Temporal(amount,name,depth,3,"1 1 1");
-        // 4x oversampling covers up to two sequence intervals. Fractional
-        // oldest weight avoids a discontinuity between exposure lengths.
-        double intervals=amount*8;
-        int count=Math.Clamp((int)Math.Ceiling(intervals)+1,2,9);
+        // Unknown/adjustment clocks have no certified exposure window.
+        // Bypass instead of smearing an uncertifiable cut.
+        if(rate is null || !rate.IsValid) return "";
+        int oversample=depth==8?4:1;
+        double intervals=amount*2*oversample;
+        int count=Math.Clamp((int)Math.Ceiling(intervals)+1,2,2*oversample+1);
         var weights=new[]{N(Math.Clamp(intervals-(count-2),0,1))}
             .Concat(Enumerable.Repeat("1",count-1));
         var prefix="flowshutter"+name;
-        var fps=rate.Ffmpeg;
-        var high=(rate.Numerator*4).ToString(System.Globalization.CultureInfo.InvariantCulture)+"/"+
+        var high=(rate.Numerator*oversample).ToString(System.Globalization.CultureInfo.InvariantCulture)+"/"+
             rate.Denominator.ToString(System.Globalization.CultureInfo.InvariantCulture);
         var tb=rate.Denominator.ToString(System.Globalization.CultureInfo.InvariantCulture)+"/"+
             rate.Numerator.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        // Clone two starting and three ending frames so interpolation
-        // drains even one-frame clips. The unchanged alpha branch is the
-        // exact duration/PTS authority; the extra padding never escapes.
-        return ",format=yuva444p,split=2["+prefix+"color]["+prefix+"alpha];"+
-            "["+prefix+"alpha]alphaextract["+prefix+"coverage];"+
-            "["+prefix+"color]format=yuv444p,tpad=start=2:stop=3:start_mode=clone:stop_mode=clone,"+
-            "minterpolate=fps="+high+":mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=fdiff,"+
-            "tmix=frames="+count+":weights='"+string.Join(" ",weights)+"',"+
-            "select='not(mod(n,4))',trim=start_frame=2,settb="+tb+",setpts=N["+prefix+"filtered];"+
-            "["+prefix+"filtered]["+prefix+"coverage]alphamerge=shortest=1["+prefix+"output];"+
-            "["+prefix+"output]null";
+        var alpha=depth==8?"yuva444p":"yuva444p10le";
+        var colour=depth==8?"yuv444p":"yuv444p10le";
+        // The original alpha-bearing stream is the first (duration-owning)
+        // blend input. Padding never extends output or removes the last frame.
+        // Native 10-bit fallback avoids minterpolate's 8-bit conversion.
+        return ",settb="+tb+",setpts=N,format="+alpha+",split=2["+prefix+"color]["+prefix+"original];"+
+            "["+prefix+"color]format="+colour+",tpad=start=2:stop=5:start_mode=clone:stop_mode=clone"+
+            (depth==8?",minterpolate=fps="+high+":mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=fdiff":"")+
+            CutAwareMix(prefix,count,string.Join(" ",weights),depth)+
+            (oversample>1?",select='not(mod(n,"+oversample+"))'":"")+
+            ",trim=start_frame=2,settb="+tb+",setpts=N,format="+alpha+"["+prefix+"filtered];"+
+            "["+prefix+"original]["+prefix+"filtered]blend=c0_expr=B:c1_expr=B:c2_expr=B:c3_expr=A:shortest=0:repeatlast=0";
     }
 
     private static string Temporal(double amount, string name, int depth, int frames, string weights) =>
