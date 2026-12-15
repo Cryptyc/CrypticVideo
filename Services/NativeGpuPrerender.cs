@@ -45,11 +45,18 @@ internal static class NativeGpuPrerender
         VideoHistoryOrigin=sequence.VideoHistoryOrigin is {} origin?VideoOnly(origin):null
     };
 
+    private static bool FlowOnlyHistory(RenderSequence slice)=>GpuOpticalFlowTiming.Enabled &&
+        slice.Clips.Any(GpuOpticalFlowTiming.HasShutter) && slice.Clips.All(c=>c.NestedSequence is null &&
+            (c.SoftwareEffectStack??c.Effects.EffectStack)?.Any(e=>e.Enabled && e.Kind!=StackEffectKind.OpticalFlowMotionBlur &&
+                (StackEffectRules.IsTemporal(e.Kind) || StackEffectRules.HasParameterKeys(e) ||
+                 e.Kind is StackEffectKind.FilmGrain or StackEffectKind.AnimatedFilmGrain))!=true);
+
     internal static RenderSequence? HdrCandidate(RenderSequence slice)
     {
+        bool flowHistory=FlowOnlyHistory(slice);
         if (!VideoColourManagement.Hdr(slice.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709) ||
-            slice.VideoPrerollFrames != 0 || Math.Abs(slice.Settings.AspectRatio - 16d / 9d) > .001 ||
-            !slice.FrameRate.IsValid || TemporalVideoHistory.HasClockEffects(slice) ||
+            (slice.VideoPrerollFrames != 0 && !flowHistory) || Math.Abs(slice.Settings.AspectRatio - 16d / 9d) > .001 ||
+            !slice.FrameRate.IsValid || (TemporalVideoHistory.HasClockEffects(slice) && !flowHistory) ||
             !NativeGpuExportService.IsFrameAligned(slice.DurationSeconds, slice.FrameRate) ||
             slice.Clips.Count is < 1 or > GpuCompositePlan.MaximumVideoSources ||
             !slice.Clips.Any(c => c.Start == 0 && c.Duration > 0)) return null;
@@ -59,7 +66,7 @@ internal static class NativeGpuPrerender
             c.NestedSequence is not null || c.PreviewVideoPath is not null ||
             c.PreviewIntermediate is not null ||
             (c.TimeRemap.Enabled && (!GpuOpticalFlowTiming.Enabled || c.TimeRemap.FrameInterpolation!=TimeRemapInterpolation.OpticalFlow)) ||
-            (c.StableVideoClock && !GpuOpticalFlowTiming.WantsFlow(c)) || c.Keyframes.Count != 0 ||
+            (c.StableVideoClock && !flowHistory && !GpuOpticalFlowTiming.WantsFlow(c)) || c.Keyframes.Count != 0 ||
             c.Effects.Grade is { Enabled: true, IsNeutral: false } ||
             c.Effects.EffectPreset is not (ClipEffectPreset.None or ClipEffectPreset.Grayscale) ||
             c.BlendMode != ClipBlendMode.Normal || c.CaptionText is not null ||
@@ -69,13 +76,17 @@ internal static class NativeGpuPrerender
             c.VideoTransition != VideoTransitionKind.None || c.VideoFadeIn != 0 ||
             c.VideoFadeOut != 0 || c.VideoFadeLead > 1e-8 ||
             c.Effects.Masks?.Any(m => m.Enabled) == true ||
-            (c.SoftwareEffectStack ?? c.Effects.EffectStack)?.Any(e => e.Enabled) == true ||
+            (c.SoftwareEffectStack ?? c.Effects.EffectStack)?.Any(e => e.Enabled &&
+                !(flowHistory && e.Kind==StackEffectKind.OpticalFlowMotionBlur)) == true ||
             !NativeGpuExportService.IsFrameAligned(c.Start, slice.FrameRate) ||
             !NativeGpuExportService.IsFrameAligned(c.Duration, slice.FrameRate) ||
             (!GpuOpticalFlowTiming.WantsFlow(c) && !NativeGpuExportService.IsFrameAligned(c.SourceIn, slice.FrameRate)))) return null;
-        return slice with { Clips = slice.Clips.Select(c => c with
+        return slice with {
+            DurationSeconds=slice.DurationSeconds+SequenceTimecode.SecondsAt(slice.VideoPrerollFrames,slice.FrameRate),
+            VideoPrerollFrames=0, Clips = slice.Clips.Select(c => c with
         {
-            HasAudio = false, SoftwareEffectStack = null, SoftwareEffectTimeOffset = 0
+            HasAudio = false, SoftwareEffectStack = null, SoftwareEffectTimeOffset = 0,
+            StableVideoClock=flowHistory?false:c.StableVideoClock
         }).ToArray() };
     }
 
@@ -106,7 +117,8 @@ internal static class NativeGpuPrerender
             {
                 if(candidate is null)throw new NotSupportedException("Canonical HDR graph requires software preparation.");
                 await NativeGpuExportService.RenderAsync(candidate, settings, null, token,
-                    maximumVideoBytes: budget,maximumParityScratchBytes:scratch).ConfigureAwait(false);
+                    maximumVideoBytes: budget,maximumParityScratchBytes:scratch,
+                    outputReference:canonical, firstFrame:canonical.VideoPrerollFrames).ConfigureAwait(false);
             }
             catch(Exception ex) when(ex is NotSupportedException or InvalidOperationException or
                 IOException or InvalidDataException or UnauthorizedAccessException or TimeoutException or ArgumentException or
