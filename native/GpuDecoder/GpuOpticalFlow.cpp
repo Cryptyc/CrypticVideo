@@ -37,6 +37,24 @@ float Cost(int2 p, int2 d) {
     }
     return sum/9.0;
 }
+// Low-pass wider support at the coarse search scale. Bilinear samples
+// between four pixels reduce high-frequency aliasing of stride-4 searches.
+float CoarseCost(int2 p,int2 d) {
+    float sum=0;
+    [unroll] for(int y=-4;y<=4;y+=4) {
+        [unroll] for(int x=-4;x<=4;x+=4) {
+            float2 a=clamp(float2(p+int2(x,y))+.5,0,float2(width-1,height-1));
+            float2 b=a+float2(d);
+            if(!Inside(b)) sum+=1;
+            else {
+                float2 size=float2(width,height);
+                sum+=abs(Luma(first.SampleLevel(linearClamp,(a+.5)/size,0))-
+                         Luma(second.SampleLevel(linearClamp,(b+.5)/size,0)));
+            }
+        }
+    }
+    return sum/9;
+}
 void Candidate(int2 p, int2 d, inout int2 best, inout float score) {
     // Prefer the smallest motion when texture is ambiguous. Bound every
     // candidate even during refinement, independently of image dimensions.
@@ -55,11 +73,21 @@ void EstimateCS(uint3 id:SV_DispatchThreadID) {
     [loop] for(int sy=-3;sy<=3;sy++)
         [loop] for(int sx=-3;sx<=3;sx++)
             Candidate(p,int2(sx,sy),best,score);
+    int2 coarse=0;
+    float coarseScore=CoarseCost(p,coarse);
     [loop] for(int y=-24;y<=24;y+=4)
-        [loop] for(int x=-24;x<=24;x+=4)
-            Candidate(p,int2(x,y),best,score);
-    [unroll] for(int pass=0;pass<2;pass++) {
-        int step=2-pass;
+        [loop] for(int x=-24;x<=24;x+=4) {
+            int2 d=int2(x,y);
+            float c=CoarseCost(p,d)+.00015*float(abs(x)+abs(y));
+            if(c<coarseScore) {coarse=d;coarseScore=c;}
+        }
+    // Refine the low-pass hypothesis at full resolution; keep the direct
+    // small-motion hypothesis as an independent candidate.
+    [loop] for(int cy=-3;cy<=3;cy++)
+        [loop] for(int cx=-3;cx<=3;cx++)
+            Candidate(p,coarse+int2(cx,cy),best,score);
+    [unroll] for(int level=0;level<2;level++) {
+        int step=2-level;
         int2 origin=best;
         [unroll] for(int y=-1;y<=1;y++)
             [unroll] for(int x=-1;x<=1;x++)
@@ -75,7 +103,17 @@ void EstimateCS(uint3 id:SV_DispatchThreadID) {
             lo=min(lo,l); hi=max(hi,l);
         }
     float confidence=saturate((hi-lo)*8)*saturate(1-error*5);
-    result[id.xy]=float4(float2(best),error,confidence);
+    float2 refined=float2(best);
+    // A local parabolic fit gives subpixel motion on textured imperfect
+    // matches. Do not perturb exact matches or extrapolate at the bound.
+    if(error>.002 && confidence>.2) {
+        float cx0=Cost(p,best-int2(1,0)),cx1=Cost(p,best+int2(1,0));
+        float cy0=Cost(p,best-int2(0,1)),cy1=Cost(p,best+int2(0,1));
+        float dx=cx0+cx1-2*error,dy=cy0+cy1-2*error;
+        if(dx>.001 && abs(best.x)<24) refined.x+=clamp(.5*(cx0-cx1)/dx,-.5,.5);
+        if(dy>.001 && abs(best.y)<24) refined.y+=clamp(.5*(cy0-cy1)/dy,-.5,.5);
+    }
+    result[id.xy]=float4(refined,error,confidence);
 }
 float2 ImageUV(float2 p) { return (p+.5)/float2(width,height); }
 float2 FlowUV(float2 p) {
