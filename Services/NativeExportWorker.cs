@@ -127,7 +127,7 @@ internal static class NativeExportWorker
         ExportSettings settings, string path, long count,
         IProgress<RenderProgress>? progress, CancellationToken token,
         long? prerenderMaximumBytes = null, bool transparent = false, bool gpuPlayback = false,
-        long? maximumOutputBytes = null,long firstFrame=0)
+        long? maximumOutputBytes = null,long firstFrame=0,FlowParityWitnesses? witnesses=null)
     {
         if(firstFrame<0 || count<=0 || firstFrame>NativeGpuExportService.FrameCount(sequence)-count)
             throw new ArgumentOutOfRangeException(nameof(firstFrame));
@@ -165,8 +165,9 @@ internal static class NativeExportWorker
             {
                 child.ThrowIfStopped();
                 var (times, layers) = plan.EvaluateExport(index+firstFrame, sequence.FrameRate);
-                await ExchangeAsync(Frame(times, layers), input, output, process,
-                    child.ExecutionToken).ConfigureAwait(false);
+                byte flags=await ExchangeAsync(Frame(times, layers), input, output, process,
+                    child.ExecutionToken, frameWitness:true).ConfigureAwait(false);
+                witnesses?.Observe(index,flags);
                 if (maximumOutputBytes is { } maximum && File.Exists(path) && new FileInfo(path).Length > maximum)
                     throw new IOException("Native encoder exceeded its output allowance.");
                 if (report.ElapsedMilliseconds >= 250 || index + 1 == count)
@@ -221,7 +222,7 @@ internal static class NativeExportWorker
     }
 
     private static async Task<byte> ExchangeAsync(byte[] request, Stream input,
-        Stream output, Process process, CancellationToken token, bool encoderHandshake = false)
+        Stream output, Process process, CancellationToken token, bool encoderHandshake = false,bool frameWitness=false)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(OperationLimit);
@@ -232,7 +233,12 @@ internal static class NativeExportWorker
         {
             await input.WriteAsync(request, deadline.Token).ConfigureAwait(false);
             await input.FlushAsync(deadline.Token).ConfigureAwait(false);
-            return await ReadAckAsync(output, deadline.Token, encoderHandshake).ConfigureAwait(false);
+            byte ack=await ReadAckAsync(output, deadline.Token, encoderHandshake).ConfigureAwait(false);
+            if(!frameWitness)return ack;
+            var flags=new byte[1];
+            await output.ReadExactlyAsync(flags,deadline.Token).ConfigureAwait(false);
+            if((flags[0]&~63)!=0)throw new IOException("Invalid native optical flow witnesses.");
+            return flags[0];
         }
         catch (Exception ex) when ((ex is IOException or OperationCanceledException) &&
             deadline.IsCancellationRequested && !token.IsCancellationRequested)
@@ -387,7 +393,7 @@ internal static class NativeExportWorker
                     }
                     renderer.EncodeExportFrame(0, index);
                     CheckPlaybackSize();
-                    Ready();
+                    output.WriteByte(Ack);output.WriteByte(renderer.ReadFlowWitnessFlags());output.Flush();
                 }
                 if (input.ReadByte() != -1)
                     throw new InvalidDataException("Unexpected data after native export frame count.");
@@ -457,7 +463,7 @@ internal static class NativeExportWorker
                 encoder.StandardInput.BaseStream.Write(rgba);
                 if(File.Exists(destination) && new FileInfo(destination).Length>maximum)
                     throw new IOException("HDR alpha intermediate exceeded disk allowance.");
-                Ready();
+                output.WriteByte(Ack);output.WriteByte(renderer.ReadFlowWitnessFlags());output.Flush();
             }
             if(input.ReadByte()!=-1)throw new InvalidDataException("Unexpected HDR alpha frame data.");
             encoder.StandardInput.Close();
@@ -536,7 +542,7 @@ internal static class NativeExportWorker
                         throw new IOException("GPU lossless packet exceeds intermediate disk allowance.");
                     encodedBytes += bytes;
                     pixels.Write(packet, 0, bytes);
-                    Ready();
+                    output.WriteByte(Ack);output.WriteByte(renderer.ReadFlowWitnessFlags());output.Flush();
                 }
                 if (input.ReadByte() != -1)
                     throw new InvalidDataException("Unexpected data after pre-render frame count.");
