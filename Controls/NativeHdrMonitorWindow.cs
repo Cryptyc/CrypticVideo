@@ -65,6 +65,7 @@ internal sealed class NativeHdrMonitorView : Grid
     private int _generation = int.MinValue;
     private long _epoch;
     internal bool IsReady { get; private set; }
+    internal bool IsCurrent => !_stopping && _time() is not null;
     internal event Action? Ready;
     internal event Action<string?>? Withdrawn;
     internal event Action<ColorScopeSample>? ScopesReady;
