@@ -4,6 +4,9 @@
 
 // GPU-only SDR motion analysis. One instance per immediate context/raster;
 // callers own synchronization, source texture lifetime and budget admission.
+// Source texture contents must not change until queued synthesis completes.
+// Compute slots are cleared, not restored; unbind inputs/outputs from other
+// stages and rebind downstream state explicitly. Opaque SDR sources only.
 // Borrowed views remain valid until the instance is destroyed; their contents
 // change on the next Estimate/Synthesize. No CPU frame readback.
 class GpuOpticalFlow final {
