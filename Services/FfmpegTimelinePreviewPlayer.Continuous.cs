@@ -294,7 +294,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                     // When the video decoder stalls, drop stale frames and
                     // catch up to the audible clock instead of letting the
                     // audio run increasingly ahead of the image.
-                    if (shownFrames == 0 || late < .095)
+                    if (shownFrames == 0 || late < .095 ||
+                        (frame.Pixels.Length==0 && GpuFrameDeadlineDue is not null))
                     {
                         using var present = RendererProfiler.Measure("Frame delivery to UI");
                         if (frame.Pixels.Length == 0)
@@ -310,7 +311,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                             var deadline=Stopwatch.GetTimestamp()+
                                 (long)(Math.Max(0,remaining)*Stopwatch.Frequency);
                             bool presented=timed is not null
-                                ? remaining>0 && await timed(generation,frame.TimelineTime,deadline)
+                                ? await timed(generation,frame.TimelineTime,deadline)
                                 : native is not null && await native(generation,frame.TimelineTime);
                             if(generation!=Generation)return;
                             if(presented)shownFrames++;
