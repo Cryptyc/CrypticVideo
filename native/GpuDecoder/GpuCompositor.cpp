@@ -4357,7 +4357,7 @@ public:
                                     const bool gap=sample>0 && (backwards?
                                         (cachedSecond>=0 && cachedSecond<previousLower-1e-7):cachedFirst>previousUpper+1e-7);
                                     submitted=true;
-                                    if(collectWitnesses && gap)witness.Record(32,previousUpper,cachedFirst);
+                                    if(collectWitnesses && gap)witness.Record(32,backwards?previousLower:previousUpper,backwards?cachedSecond:cachedFirst);
                                     source.flow->AccumulateExposure(_context.Get(),image,crossedCut,gap);
                                 }
                                 previousSample=at;
