@@ -20,11 +20,12 @@ internal sealed class OpticalReversePreparation : IAsyncDisposable
     internal bool Changed=>_folder is not null;
     private OpticalReversePreparation(RenderSequence sequence)=>Sequence=sequence;
     private static string N(double value)=>value.ToString("0.###############",CultureInfo.InvariantCulture);
-    internal static int ChunkFrames(int width,int height)
+    internal static int ChunkFrames(int width,int height,int storageBytesPerPixel=8)
     {
         // Conservative allowance includes 16-bit four-channel storage,
         // decoder/filter ownership and frame bookkeeping.
-        long bytes=checked((long)width*height*16);
+        if(storageBytesPerPixel is < 4 or > 16)throw new ArgumentOutOfRangeException(nameof(storageBytesPerPixel));
+        long bytes=checked((long)width*height*storageBytesPerPixel);
         if(bytes<=0 || bytes>ReverseMemoryBytes/2)
             throw new NotSupportedException("Optical reverse source raster exceeds the bounded chunk budget.");
         return (int)Math.Clamp(ReverseMemoryBytes/bytes-1,1,120);
@@ -123,7 +124,6 @@ internal sealed class OpticalReversePreparation : IAsyncDisposable
         using var sourceLock=File.Open(source,FileMode.Open,FileAccess.Read,FileShare.Read);
         var media=await FfmpegMediaService.ProbeAsync(source,token).ConfigureAwait(false);
         if(!media.HasVideo || media.Width<=0 || media.Height<=0)throw new InvalidDataException("Missing optical reverse source raster.");
-        int chunk=ChunkFrames(media.Width,media.Height);
         bool reverse=clip.TimeRemap.Reverse;
         bool precision=NeedsHighPrecision(clip);
         if(precision && media.RotationDegrees!=0)throw new NotSupportedException("Precision flow needs unrotated source planes.");
@@ -139,6 +139,7 @@ internal sealed class OpticalReversePreparation : IAsyncDisposable
         };
         if(clip.ColourInfo is { BitDepth:>8 } && !pixels.EndsWith("le",StringComparison.Ordinal))
             throw new NotSupportedException("Optical reverse proxy does not preserve source precision.");
+        int chunk=ChunkFrames(media.Width,media.Height,pixels.EndsWith("le",StringComparison.Ordinal)?8:4);
         string folder=NewClipFolder();
         long count=SequenceTimecode.LastExclusive(clip.Duration,rate);
         var (seek,span)=TimeRemapFilterBuilder.InputSpan(clip,rate.Value);
