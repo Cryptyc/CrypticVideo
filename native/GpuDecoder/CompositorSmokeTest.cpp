@@ -445,8 +445,8 @@ static bool TestDecoderPool(const wchar_t* path) {
 }
 
 int wmain(int argc, wchar_t** argv) {
-    if(argc<2 || argc>4) {
-        std::fputs("Usage: CrypticVideo.GpuCompositeSmoke.exe sourceA.mp4 [optional-title.png-or-video.mp4] [optional-exact-30fps-fixture.mp4]\n",stderr);
+    if(argc<2 || argc>5) {
+        std::fputs("Usage: CrypticVideo.GpuCompositeSmoke.exe sourceA.mp4 [optional-title.png-or-video.mp4] [optional-exact-30fps-fixture.mp4] [optional-vfr-fixture.mp4]\n",stderr);
         return 2;
     }
     // Default to required cache validation. Explicit optional mode is
@@ -605,7 +605,34 @@ int wmain(int argc, wchar_t** argv) {
     }
     cv_composite_close(compositor);
 
-    if(result==0 && argc==4) {
+    if(result==0 && argc>=5) {
+        const wchar_t* path[]={argv[4]};void* vfr=nullptr;
+        bool pass=cv_composite_open(path,1,320,180,&vfr)==0;
+        if(pass) {
+            LayerConstants p{};p.transform={0,0,1,0};p.colour={1,0,1,1};
+            p.colour2={1,0,0,0};p.transition={0,1,1,0};
+            std::vector<unsigned char> a(320u*180u*4u),b(a.size()),c(a.size());
+            auto capture=[&](double t,std::vector<unsigned char>& pixels) {
+                int active=0;
+                return cv_composite_render(vfr,&t,&p,0,&active)==0 && active==1 &&
+                    cv_composite_capture(vfr,0,pixels.data(),static_cast<int>(pixels.size()))==0;
+            };
+            // Fixture retains source frames 0,1,3,4,...,34 at 30 fps.
+            p.additional.w=3;p.ordered[31].flags={15,1,.5f,0};
+            pass=capture(1/30.0,a);
+            p.additional.w=4;p.ordered[31].flags={30,1,0,0};
+            pass=pass && capture(2/30.0,b) && a==b && capture(11/30.0,c) &&
+                capture(2/30.0,b) && a==b;
+            pass=pass && capture(34/30.0,a) && capture(34.5/30.0,b) && a==b;
+            uint64_t evictions=0;
+            pass=pass && cv_composite_trim_paused(vfr,&evictions)==0 &&
+                capture(34.5/30.0,c) && b==c;
+        }
+        if(vfr)cv_composite_close(vfr);
+        if(!pass){std::fputs("VFR optical flow bracket/EOF regression failed.\n",stderr);result=52;}
+        else std::puts("VFR optical flow bracket, random seek and EOF hold PASSED.");
+    }
+    if(result==0 && argc>=4) {
         const wchar_t* exactPaths[]={argv[3]};
         void* exact=nullptr;
         if(cv_composite_open(exactPaths,1,960,540,&exact)!=0)result=51;
@@ -685,7 +712,15 @@ int wmain(int argc, wchar_t** argv) {
             pass=pass && flowCapture(4,0,warm);
             p.additional.w=2;p.ordered[31].flags={};
             pass=pass && exactCapture(4,cold) && warm==cold;
-            if(pass)std::puts("GPU optical flow decoder pair, phase, seek, trim and endpoint parity PASSED.");
+            p.additional.w=4;p.ordered[31].flags={30,1,0,0};
+            pass=pass && exactCapture(4,cold) && warm==cold;
+            p.additional.w=5;p.ordered[31].flags={30,1,1,.5f};
+            pass=pass && exactCapture(9,warm) && exactCapture(5,temporary) &&
+                exactCapture(9,cold) && warm==cold &&
+                cv_composite_trim_paused(exact,&evictions)==0 &&
+                exactCapture(9,cold) && warm==cold;
+            p.additional.w=2;p.ordered[31].flags={};
+            if(pass)std::puts("GPU optical flow decoder pair, phase, seek, trim, shutter and endpoint parity PASSED.");
             cv_composite_close(exact);
             if(pass) {
                 // A fixed lower strict-clock source remains reusable when
