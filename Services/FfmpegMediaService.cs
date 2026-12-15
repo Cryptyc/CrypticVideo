@@ -684,17 +684,39 @@ internal static class FfmpegMediaService
 
     private static readonly SourceTimestampIndex SourceTimestamps = new();
 
+    private static string? SourceTimestampKey(MediaAsset media)
+    {
+        var file = new FileInfo(media.FilePath);
+        return file.Exists ? FormattableString.Invariant(
+            $"{file.FullName.Length}:{file.FullName}:{file.Length}:{file.LastWriteTimeUtc.Ticks}:{media.SourceGeneration}") : null;
+    }
+
+    internal static async Task<double?> ProbeAdjacentVideoFrameTimeAsync(MediaAsset media,
+        double desired, int direction, CancellationToken cancellation)
+    {
+        if (media.IsStillImage || direction == 0) return null;
+        var key = SourceTimestampKey(media);
+        if (key is null) return null;
+        var floor = await ProbeVideoFrameTimeAsync(media, desired, cancellation).ConfigureAwait(false);
+        if (floor is not double current || key != SourceTimestampKey(media)) return null;
+        if (SourceTimestamps.TryAdjacent(key, current, direction, out var adjacent))
+            return adjacent;
+        // At a partial window boundary, refresh around the verified current
+        // sample. Never substitute nominal frame-rate arithmetic for unknown PTS.
+        await ProbeVideoFrameTimeAsync(media, current, cancellation, refresh: true).ConfigureAwait(false);
+        return key == SourceTimestampKey(media) &&
+            SourceTimestamps.TryAdjacent(key, current, direction, out adjacent) ? adjacent : null;
+    }
+
     // Probe real video samples, including files whose audio outlasts video.
     internal static async Task<double?> ProbeVideoFrameTimeAsync(MediaAsset media,
-        double desired, CancellationToken cancellation)
+        double desired, CancellationToken cancellation, bool refresh = false)
     {
         if (media.IsStillImage) return 0;
         cancellation.ThrowIfCancellationRequested();
-        var file = new FileInfo(media.FilePath);
-        var key = file.Exists ? FormattableString.Invariant(
-            $"{file.FullName.Length}:{file.FullName}:{file.Length}:{file.LastWriteTimeUtc.Ticks}:{media.SourceGeneration}") : null;
+        var key = SourceTimestampKey(media);
         var gridRequest = TrimSourceFrameCache.CanStream(media, desired, out _);
-        if (!gridRequest && key is not null && SourceTimestamps.TryFloor(key, desired + 1e-6, out var cached))
+        if (!refresh && !gridRequest && key is not null && SourceTimestamps.TryFloor(key, desired + 1e-6, out var cached))
         {
             RendererProfiler.CacheHit();
             return cached;
@@ -742,13 +764,8 @@ internal static class FfmpegMediaService
                     .Where(t => double.IsFinite(t) && t >= -1e-6).OrderBy(t => t).ToArray();
                 // A bounded probe may begin at an earlier keyframe, but only
                 // intervals between actual decoded samples are reusable.
-                if (key is not null && back == 2d)
-                {
-                    file.Refresh();
-                    var current = file.Exists ? FormattableString.Invariant(
-                        $"{file.FullName.Length}:{file.FullName}:{file.Length}:{file.LastWriteTimeUtc.Ticks}:{media.SourceGeneration}") : null;
-                    if (current == key) SourceTimestamps.Add(key, times);
-                }
+                if (key is not null && SourceTimestampKey(media) == key)
+                    SourceTimestamps.Add(key, times);
                 if (TrimSourceFrameCache.CanStream(media, desired, out var grid))
                 {
                     var aligned = times.Where(t => TrimSourceFrameCache.MatchesGrid(t, grid, media.FramesPerSecond))

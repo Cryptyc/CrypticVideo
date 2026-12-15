@@ -41,6 +41,8 @@ internal sealed class SourceRecordWindow : Window
     private CancellationTokenSource? _decode;
     private ScrubDecoderSession? _sourceScrub;
     private string? _sourceScrubPath;
+    private string? _sourceScrubGeneration;
+    private readonly DispatcherTimer _settle = new() { Interval = TimeSpan.FromMilliseconds(180) };
     private readonly Dictionary<int, (byte[] Pixels, long Access)> _sourceFrames = new();
     private long _sourceAccess;
     private const int MaximumSourceStills = 12; // About 24 MiB of BGRA.
@@ -121,12 +123,25 @@ internal sealed class SourceRecordWindow : Window
             Height = 310, Child = _image
         };
         root.Children.Add(imageHolder);
+        _settle.Tick += (_, _) => { _settle.Stop(); RequestFrame(exact: true); };
         _seek.PropertyChanged += (_, e) =>
         {
             if (e.Property == Slider.ValueProperty && !_updating)
+            {
                 RequestFrame();
+                _settle.Stop();
+                _settle.Start();
+            }
         };
         root.Children.Add(_seek);
+        var frameButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 7 };
+        var previous = new Button { Content = "Previous source frame" };
+        var next = new Button { Content = "Next source frame" };
+        previous.Click += async (_, _) => await StepSourceFrameAsync(-1);
+        next.Click += async (_, _) => await StepSourceFrameAsync(1);
+        frameButtons.Children.Add(previous);
+        frameButtons.Children.Add(next);
+        root.Children.Add(frameButtons);
         _time.Foreground = Brush.Parse("#C7DDF5");
         root.Children.Add(_time);
         root.Children.Add(_frameStatus);
@@ -235,6 +250,7 @@ internal sealed class SourceRecordWindow : Window
         Closing += (_, _) =>
         {
             _closing = true;
+            _settle.Stop();
             _sourceScrub?.Complete();
             _decode?.Cancel();
             _sourceFrames.Clear();
@@ -437,6 +453,7 @@ internal sealed class SourceRecordWindow : Window
     private void RequestFrame(bool exact = false)
     {
         if (_closing) return;
+        if (exact) _settle.Stop();
         var media = _source.SelectedItem as MediaAsset;
         _time.Text = media is null ? "Select a source" :
             $"{media.Name}   {Format(_seek.Value)} / {Format(media.DurationSeconds)}";
@@ -462,13 +479,14 @@ internal sealed class SourceRecordWindow : Window
             0, int.MaxValue);
         var path = media.FilePath;
         if (!string.Equals(path, _sourceScrubPath,
-            StringComparison.OrdinalIgnoreCase))
+            StringComparison.OrdinalIgnoreCase) || _sourceScrubGeneration != media.SourceGeneration)
         {
             _sourceScrub?.Complete();
             _decode?.Cancel();
             _sourceFrames.Clear();
             _sourceAccess = 0;
             _sourceScrubPath = path;
+            _sourceScrubGeneration = media.SourceGeneration;
         }
 
         // A static-image source never benefits from a persistent video
@@ -479,7 +497,7 @@ internal sealed class SourceRecordWindow : Window
             _decode?.Cancel();
             var stillCancel = new CancellationTokenSource();
             _decode = stillCancel;
-            _ = ShowStaticFrameAsync(path, _seek.Value, stillCancel);
+            _ = ShowStaticFrameAsync(media, _seek.Value, stillCancel);
             return;
         }
 
@@ -544,7 +562,60 @@ internal sealed class SourceRecordWindow : Window
         }
     }
 
-    private async Task ShowStaticFrameAsync(string path, double seconds,
+    private async Task StepSourceFrameAsync(int direction)
+    {
+        if (_closing || _source.SelectedItem is not MediaAsset media ||
+            media.IsMissing || !media.HasVideo || media.IsStillImage) return;
+        _settle.Stop();
+        _sourceScrub?.Complete();
+        _decode?.Cancel();
+        var cancel = new CancellationTokenSource();
+        _decode = cancel;
+        var token = cancel.Token;
+        var desired = _seek.Value;
+        var generation = media.SourceGeneration;
+        try
+        {
+            _frameStatus.Text = "Resolving adjacent source timestamp…";
+            await _decodeGate.WaitAsync(token);
+            double? adjacent;
+            try
+            {
+                adjacent = await FfmpegMediaService.ProbeAdjacentVideoFrameTimeAsync(
+                    media, desired, direction, token);
+            }
+            finally { _decodeGate.Release(); }
+            if (_closing || token.IsCancellationRequested || !ReferenceEquals(_decode, cancel) ||
+                !ReferenceEquals(_source.SelectedItem, media) || generation != media.SourceGeneration) return;
+            if (adjacent is not double time)
+            {
+                _frameStatus.Text = "No verified adjacent source frame in the available timestamp window.";
+                return;
+            }
+            _updating = true;
+            try
+            {
+                _seek.Maximum = Math.Max(_seek.Maximum, time);
+                _seek.Value = time;
+            }
+            finally { _updating = false; }
+            _decode = null;
+            RequestFrame(exact: true);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            if (!_closing && !token.IsCancellationRequested && ReferenceEquals(_decode, cancel))
+                _frameStatus.Text = "Source frame step failed: " + ex.Message;
+        }
+        finally
+        {
+            if (ReferenceEquals(_decode, cancel)) _decode = null;
+            cancel.Dispose();
+        }
+    }
+
+    private async Task ShowStaticFrameAsync(MediaAsset media, double seconds,
         CancellationTokenSource cancel)
     {
         var token = cancel.Token;
@@ -554,8 +625,14 @@ internal sealed class SourceRecordWindow : Window
             await _decodeGate.WaitAsync(token);
             try
             {
-                var pixels = await FfmpegMediaService.DecodeStillAsync(path,
-                    seconds, token, exactSource: true);
+                byte[]? pixels;
+                if (GraphicOverlayService.IsImageFile(media.FilePath))
+                    pixels = await FfmpegMediaService.DecodeStillAsync(media.FilePath, 0, token, exactSource: true);
+                else
+                {
+                    using var frames = new TrimSourceFrameCache();
+                    pixels = await frames.ReadAsync(media, seconds, token);
+                }
                 if (!_closing && !token.IsCancellationRequested && ReferenceEquals(_decode, cancel))
                 {
                     if (pixels is not null && pixels.Length >= FfmpegMediaService.FrameByteCount)

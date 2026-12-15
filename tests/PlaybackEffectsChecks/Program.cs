@@ -28,6 +28,17 @@ if (args.Length > 0 && args[0] == "--fidelity-v2")
     return;
 }
 
+if (args.Length > 0 && args[0] == "--timeline-bench")
+{
+    try
+    {
+        if (args.Length != 2) throw new ArgumentException("Usage: --timeline-bench <report.json>");
+        TimelinePerformanceBenchmark.Run(args[1]);
+    }
+    catch (Exception ex) { Console.Error.WriteLine(ex); Environment.ExitCode = 1; }
+    return;
+}
+
 // Dispatch isolated stress workers before running the ordinary regression suite.
 if (ReliabilityStress.IsMode(args))
 {
@@ -2274,6 +2285,9 @@ Check("source timestamp index uses measured VFR floors and rejects unknown cover
     Expect(!index.TryFloor("source-a", .201, out _) && !index.TryFloor("source-a", 1, out _),
         "unknown probe tail treated as verified");
     Expect(!index.TryFloor("source-b", .09, out _), "source generation crossed");
+    Expect(index.TryAdjacent("source-a", .089, 1, out t) && t == .101, "VFR next frame incorrect");
+    Expect(index.TryAdjacent("source-a", .089, -1, out t) && t == .041, "VFR previous frame incorrect");
+    Expect(!index.TryAdjacent("source-a", .201, 1, out _), "unverified next frame invented");
 });
 
 Check("indexed snap candidates preserve exclusions, secondary edges and tie order", () =>

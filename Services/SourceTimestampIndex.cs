@@ -8,6 +8,18 @@ internal sealed class SourceTimestampWindow
     internal SourceTimestampWindow(IEnumerable<double> times) =>
         _times = times.Where(t => double.IsFinite(t) && t >= 0).Distinct().OrderBy(t => t).ToArray();
     internal int Count => _times.Length;
+    internal bool TryAdjacent(double time, int direction, out double timestamp)
+    {
+        timestamp = 0;
+        if (!double.IsFinite(time) || direction == 0 || _times.Length < 2 ||
+            time < _times[0] || time > _times[^1]) return false;
+        var index = Array.BinarySearch(_times, time);
+        index = index >= 0 ? index + Math.Sign(direction) :
+            direction > 0 ? ~index : ~index - 1;
+        if (index < 0 || index >= _times.Length) return false;
+        timestamp = _times[index];
+        return true;
+    }
     internal bool TryFloor(double time, out double timestamp)
     {
         timestamp = 0;
@@ -44,6 +56,23 @@ internal sealed class SourceTimestampIndex
         timestamp = 0;
         return false;
     }
+    internal bool TryAdjacent(string key, double time, int direction, out double timestamp)
+    {
+        lock (_gate)
+        {
+            for (var i = _windows.Count - 1; i >= 0; i--)
+            {
+                var item = _windows[i];
+                if (item.Key != key || !item.Window.TryAdjacent(time, direction, out timestamp)) continue;
+                _windows.RemoveAt(i);
+                _windows.Add(item);
+                return true;
+            }
+        }
+        timestamp = 0;
+        return false;
+    }
+
     internal void Add(string key, IEnumerable<double> times)
     {
         var window = new SourceTimestampWindow(times.Take(MaxSamples + 1));
