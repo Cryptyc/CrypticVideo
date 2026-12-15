@@ -19,6 +19,71 @@ internal static class NativeGpuPrerender
         NativeGpuDecoder.IsInstalled &&
         string.Equals(Environment.GetEnvironmentVariable(OptInVariable), "1", StringComparison.Ordinal);
 
+    internal const string HdrOptInVariable = "CRYPTICVIDEO_EXPERIMENTAL_HDR_PRERENDER";
+    internal const string HdrPolicyVersion = "native-main10-hdr-inspection-v1";
+    internal static bool HdrEnabled => Enabled && NativeGpuExportService.Enabled &&
+        Environment.GetEnvironmentVariable(HdrOptInVariable) == "1" &&
+        Environment.GetEnvironmentVariable(NativeGpuExportService.HdrOptInVariable) == "1";
+
+    internal static RenderSequence? HdrCandidate(RenderSequence slice)
+    {
+        if (!VideoColourManagement.Hdr(slice.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709) ||
+            slice.VideoPrerollFrames != 0 || Math.Abs(slice.Settings.AspectRatio - 16d / 9d) > .001 ||
+            !slice.FrameRate.IsValid || TemporalVideoHistory.HasClockEffects(slice) ||
+            !NativeGpuExportService.IsFrameAligned(slice.DurationSeconds, slice.FrameRate) ||
+            slice.Clips.Count is < 1 or > GpuCompositePlan.MaximumVideoSources ||
+            !slice.Clips.Any(c => c.Start == 0 && c.Duration > 0)) return null;
+        // A sliced animated effect cannot be reset to the start of the tile.
+        // Admit only static original video; other HDR content stays live.
+        if (slice.Clips.Any(c => c.IsAudio || c.IsStillImage || c.IsAdjustmentLayer ||
+            c.NestedSequence is not null || c.PreviewVideoPath is not null ||
+            c.PreviewIntermediate is not null || c.TimeRemap.Enabled ||
+            c.StableVideoClock || c.Keyframes.Count != 0 ||
+            !GpuCompositePlan.SupportsHdrSource(c.ColourInfo) ||
+            c.VideoTransition != VideoTransitionKind.None || c.VideoFadeIn != 0 ||
+            c.VideoFadeOut != 0 || c.VideoFadeLead > 1e-8 ||
+            c.Effects.Masks?.Any(m => m.Enabled) == true ||
+            (c.SoftwareEffectStack ?? c.Effects.EffectStack)?.Any(e => e.Enabled) == true ||
+            !NativeGpuExportService.IsFrameAligned(c.Start, slice.FrameRate) ||
+            !NativeGpuExportService.IsFrameAligned(c.Duration, slice.FrameRate) ||
+            !NativeGpuExportService.IsFrameAligned(c.SourceIn, slice.FrameRate))) return null;
+        return slice with { Clips = slice.Clips.Select(c => c with
+        {
+            HasAudio = false, SoftwareEffectStack = null, SoftwareEffectTimeOffset = 0
+        }).ToArray() };
+    }
+
+    internal static async Task RenderHdrAsync(BackgroundPreviewCache.Segment segment,
+        string destination, long maximum, CancellationToken token)
+    {
+        var candidate = HdrCandidate(segment.Slice);
+        if (!HdrEnabled || candidate is null || segment.Width <= 960)
+            throw new NotSupportedException("Native HDR inspection render is unavailable.");
+        // The delivery service stages both encoder and mux files. Reserve
+        // room for two bounded payloads and do not let cache pruning see
+        // those staging files as completed tiles.
+        var bitrate = Math.Clamp((int)(segment.Width * (long)segment.Height * 30 / 1000), 8000, 120000);
+        var budget = maximum / 2;
+        if (budget < Math.Max(1024 * 1024, bitrate * 1000L / 8 * candidate.DurationSeconds * 2))
+            throw new IOException("Insufficient staging budget for HDR intermediate.");
+        var folder = Path.Combine(Path.GetDirectoryName(destination)!, ".hdr-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            var staged = Path.Combine(folder, "tile.mp4");
+            var settings = new ExportSettings(staged, "auto", segment.Width, segment.Height, bitrate,
+                Codec: ExportVideoCodec.Hevc, Mode: ExportEncoderMode.HardwareOnly,
+                OutputColour: candidate.ColourSettings!.WorkingSpace);
+            await NativeGpuExportService.RenderAsync(candidate, settings, null, token,
+                maximumVideoBytes: budget).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            if (!File.Exists(staged) || new FileInfo(staged).Length > budget)
+                throw new IOException("HDR intermediate exceeded its staging allowance.");
+            File.Move(staged, destination);
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
     // A sliced snapshot can carry original software animation endpoints.
     // Never erase those for clock-sensitive content; only static effects
     // may be normalized to the native original-stack representation.
