@@ -703,20 +703,20 @@ internal static class FfmpegMediaService
             return adjacent;
         // At a partial window boundary, refresh around the verified current
         // sample. Never substitute nominal frame-rate arithmetic for unknown PTS.
-        await ProbeVideoFrameTimeAsync(media, current, cancellation, refresh: true).ConfigureAwait(false);
-        return key == SourceTimestampKey(media) &&
-            SourceTimestamps.TryAdjacent(key, current, direction, out adjacent) ? adjacent : null;
+        var result = await ProbeVideoFrameTimeAsync(media, current, cancellation,
+            refresh: true, adjacentDirection: Math.Sign(direction)).ConfigureAwait(false);
+        return key == SourceTimestampKey(media) ? result : null;
     }
 
     // Probe real video samples, including files whose audio outlasts video.
     internal static async Task<double?> ProbeVideoFrameTimeAsync(MediaAsset media,
-        double desired, CancellationToken cancellation, bool refresh = false)
+        double desired, CancellationToken cancellation, bool refresh = false, int adjacentDirection = 0)
     {
         if (media.IsStillImage) return 0;
         cancellation.ThrowIfCancellationRequested();
         var key = SourceTimestampKey(media);
         var gridRequest = TrimSourceFrameCache.CanStream(media, desired, out _);
-        if (!refresh && !gridRequest && key is not null && SourceTimestamps.TryFloor(key, desired + 1e-6, out var cached))
+        if (!refresh && adjacentDirection == 0 && !gridRequest && key is not null && SourceTimestamps.TryFloor(key, desired + 1e-6, out var cached))
         {
             RendererProfiler.CacheHit();
             return cached;
@@ -750,10 +750,13 @@ internal static class FfmpegMediaService
                 var start = GetNumber(stream, "start_time");
                 if (duration > 0) target = Math.Min(target, Math.Max(0, start - origin + duration));
             }
-            foreach (var back in new[] { 2d, 30d, 120d })
+            // Expand the requested side; a floor match cannot end an adjacent search.
+            foreach (var radius in adjacentDirection == 0
+                ? new[] { 2d, 30d, 120d } : new[] { 2d, 8d, 30d, 120d, 600d })
             {
+                var back = adjacentDirection > 0 ? 2d : radius;
                 var begin = Math.Max(origin, origin + target - back);
-                var end = origin + target + 2;
+                var end = origin + target + (adjacentDirection > 0 ? radius : 2d);
                 using var frames = await Probe("-read_intervals", N(begin) + "%" + N(end),
                     "-show_frames", "-show_entries", "frame=best_effort_timestamp_time");
                 if (!frames.RootElement.TryGetProperty("frames", out var samples)) continue;
@@ -764,8 +767,26 @@ internal static class FfmpegMediaService
                     .Where(t => double.IsFinite(t) && t >= -1e-6).OrderBy(t => t).ToArray();
                 // A bounded probe may begin at an earlier keyframe, but only
                 // intervals between actual decoded samples are reusable.
-                if (key is not null && SourceTimestampKey(media) == key)
-                    SourceTimestamps.Add(key, times);
+                token.ThrowIfCancellationRequested();
+                if (key is not null && SourceTimestampKey(media) != key) return null;
+                if (key is not null)
+                {
+                    var pivot = Array.BinarySearch(times, target);
+                    if (pivot < 0) pivot = ~pivot;
+                    SourceTimestamps.Add(key, times.Skip(Math.Max(0, pivot - 4096)).Take(8192));
+                }
+                if (adjacentDirection != 0)
+                {
+                    var current = Array.FindIndex(times, t => Math.Abs(t - desired) <= 1e-6);
+                    if (current >= 0)
+                    {
+                        var next = current + adjacentDirection;
+                        while (next >= 0 && next < times.Length &&
+                            Math.Abs(times[next] - times[current]) <= 1e-9) next += adjacentDirection;
+                        if (next >= 0 && next < times.Length) return Math.Max(0, times[next]);
+                    }
+                    continue;
+                }
                 if (TrimSourceFrameCache.CanStream(media, desired, out var grid))
                 {
                     var aligned = times.Where(t => TrimSourceFrameCache.MatchesGrid(t, grid, media.FramesPerSecond))

@@ -42,6 +42,11 @@ internal sealed class SourceRecordWindow : Window
     private ScrubDecoderSession? _sourceScrub;
     private string? _sourceScrubPath;
     private string? _sourceScrubGeneration;
+    private readonly TrimSourceFrameCache _exactFrames = new();
+    private double? _verifiedSourceTime;
+    private double _verifiedRequest;
+    private string? _verifiedIdentity;
+    private string? _displayedIdentity;
     private readonly DispatcherTimer _settle = new() { Interval = TimeSpan.FromMilliseconds(180) };
     private readonly Dictionary<int, (byte[] Pixels, long Access)> _sourceFrames = new();
     private long _sourceAccess;
@@ -156,8 +161,8 @@ internal sealed class SourceRecordWindow : Window
             b.Click += (_, _) => action();
             markRow.Children.Add(b);
         }
-        Mark("Set source In", () => _sourceIn.Text = SourceMark(_seek.Value));
-        Mark("Set source Out", () => _sourceOut.Text = SourceMark(_seek.Value));
+        Mark("Set source In", () => _sourceIn.Text = SourceMark(MarkingTime()));
+        Mark("Set source Out", () => _sourceOut.Text = SourceMark(MarkingTime()));
         Mark("Set record In", () =>
             _recordIn.Text = Format(_project().PlayheadSeconds));
         Mark("Set record Out", () =>
@@ -255,6 +260,7 @@ internal sealed class SourceRecordWindow : Window
             _decode?.Cancel();
             _sourceFrames.Clear();
             _frame.Dispose();
+            _ = DisposeExactFramesAsync();
         };
         Refresh(initial);
     }
@@ -363,11 +369,15 @@ internal sealed class SourceRecordWindow : Window
         _sourceOut.Text = "";
         if (verifiedPixels is not null && verifiedPixels.Length == FfmpegMediaService.FrameByteCount)
         {
+            _settle.Stop();
             _sourceScrub?.Complete();
             _decode?.Cancel();
             _decode = null;
             _sourceScrub = null;
             _time.Text = $"{media.Name}   {Format(sourceTime)} / {Format(media.DurationSeconds)}";
+            _verifiedIdentity = _displayedIdentity = SourceIdentity(media);
+            _verifiedSourceTime = sourceTime;
+            _verifiedRequest = _seek.Value;
             PresentSourcePixels(verifiedPixels, exact: true);
             _frameStatus.Text = $"Verified source frame: {sourceTime:0.000000}s";
         }
@@ -424,7 +434,7 @@ internal sealed class SourceRecordWindow : Window
             }
             else settings = settings with
             {
-                Markers = settings.MarkerList.Append(new SourceMarker(id, name, _seek.Value)).ToArray()
+                Markers = settings.MarkerList.Append(new SourceMarker(id, name, MarkingTime())).ToArray()
             };
         }
         if (!SourceMediaSettings.IsValid(settings, media.DurationSeconds,
@@ -450,6 +460,22 @@ internal sealed class SourceRecordWindow : Window
         _feedback.Text = $"Loaded '{subclip.Name}'. Choose a destination and insert or overwrite.";
     }
 
+    private static string SourceIdentity(MediaAsset media) =>
+        media.Id + "\u001f" + media.FilePath + "\u001f" + media.SourceGeneration;
+
+    private double MarkingTime() =>
+        _source.SelectedItem is MediaAsset media &&
+        _verifiedIdentity == SourceIdentity(media) &&
+        _verifiedSourceTime is double time && _verifiedRequest.Equals(_seek.Value)
+            ? time : _seek.Value;
+
+    private async Task DisposeExactFramesAsync()
+    {
+        await _decodeGate.WaitAsync();
+        try { _exactFrames.Dispose(); }
+        finally { _decodeGate.Release(); }
+    }
+
     private void RequestFrame(bool exact = false)
     {
         if (_closing) return;
@@ -457,7 +483,6 @@ internal sealed class SourceRecordWindow : Window
         var media = _source.SelectedItem as MediaAsset;
         _time.Text = media is null ? "Select a source" :
             $"{media.Name}   {Format(_seek.Value)} / {Format(media.DurationSeconds)}";
-        _image.IsVisible = false;
         _frameStatus.Text = "Loading source frame…";
         if (media is null || media.IsMissing || !media.HasVideo)
         {
@@ -468,6 +493,9 @@ internal sealed class SourceRecordWindow : Window
             _decode?.Cancel();
             _sourceFrames.Clear();
             _sourceScrubPath = null;
+            _verifiedIdentity = _displayedIdentity = null;
+            _verifiedSourceTime = null;
+            _image.IsVisible = false;
             return;
         }
 
@@ -478,6 +506,16 @@ internal sealed class SourceRecordWindow : Window
             Math.Round(_seek.Value * FfmpegMediaService.PreviewFps),
             0, int.MaxValue);
         var path = media.FilePath;
+        var identity = SourceIdentity(media);
+        if (_displayedIdentity != identity) _image.IsVisible = false;
+        if (_image.IsVisible && _verifiedIdentity == identity && _verifiedRequest.Equals(_seek.Value) &&
+            _verifiedSourceTime.HasValue)
+        {
+            _frameStatus.Text = $"Verified source frame: {_verifiedSourceTime.Value:0.000000}s";
+            return;
+        }
+        _verifiedIdentity = null;
+        _verifiedSourceTime = null;
         if (!string.Equals(path, _sourceScrubPath,
             StringComparison.OrdinalIgnoreCase) || _sourceScrubGeneration != media.SourceGeneration)
         {
@@ -487,6 +525,12 @@ internal sealed class SourceRecordWindow : Window
             _sourceAccess = 0;
             _sourceScrubPath = path;
             _sourceScrubGeneration = media.SourceGeneration;
+        }
+
+        if (!exact && !GraphicOverlayService.IsImageFile(path))
+        {
+            _settle.Stop();
+            _settle.Start();
         }
 
         // A static-image source never benefits from a persistent video
@@ -509,6 +553,7 @@ internal sealed class SourceRecordWindow : Window
                 _sourceScrub?.Complete();
                 _decode?.Cancel();
             }
+            _displayedIdentity = identity;
             PresentSourcePixels(cached.Pixels);
             return;
         }
@@ -547,6 +592,7 @@ internal sealed class SourceRecordWindow : Window
         for (var y = 0; y < FfmpegMediaService.PreviewHeight; y++)
             Marshal.Copy(pixels, y * rowWidth,
                 IntPtr.Add(locked.Address, y * locked.RowBytes), rowWidth);
+        if (_source.SelectedItem is MediaAsset current) _displayedIdentity = SourceIdentity(current);
         _image.IsVisible = true;
         _frameStatus.Text = exact ? "Source frame ready" : "Source preview ready (30 fps sampling)";
         _image.InvalidateVisual();
@@ -625,19 +671,26 @@ internal sealed class SourceRecordWindow : Window
             await _decodeGate.WaitAsync(token);
             try
             {
-                byte[]? pixels;
+                var identity = SourceIdentity(media);
+                TrimSourceFrameCache.DecodedSourceFrame? verified;
                 if (GraphicOverlayService.IsImageFile(media.FilePath))
-                    pixels = await FfmpegMediaService.DecodeStillAsync(media.FilePath, 0, token, exactSource: true);
-                else
                 {
-                    using var frames = new TrimSourceFrameCache();
-                    pixels = await frames.ReadAsync(media, seconds, token);
+                    var pixels = await FfmpegMediaService.DecodeStillAsync(media.FilePath, 0, token, exactSource: true);
+                    verified = pixels is null ? null : new TrimSourceFrameCache.DecodedSourceFrame(pixels, 0);
                 }
-                if (!_closing && !token.IsCancellationRequested && ReferenceEquals(_decode, cancel))
+                else verified = await _exactFrames.ReadFrameAsync(media, seconds, token);
+                if (!_closing && !token.IsCancellationRequested && ReferenceEquals(_decode, cancel) &&
+                    ReferenceEquals(_source.SelectedItem, media) && identity == SourceIdentity(media))
                 {
-                    if (pixels is not null && pixels.Length >= FfmpegMediaService.FrameByteCount)
-                        PresentSourcePixels(pixels, exact: true);
-                    else _frameStatus.Text = "Source frame unavailable.";
+                    if (verified is not null && verified.Pixels.Length >= FfmpegMediaService.FrameByteCount)
+                    {
+                        _verifiedIdentity = _displayedIdentity = identity;
+                        _verifiedRequest = seconds;
+                        _verifiedSourceTime = verified.Time;
+                        PresentSourcePixels(verified.Pixels, exact: true);
+                        _frameStatus.Text = $"Verified source frame: {verified.Time:0.000000}s · cursor {seconds:0.000000}s";
+                    }
+                    else _frameStatus.Text = "Source frame unavailable; previous image retained.";
                 }
             }
             finally { _decodeGate.Release(); }
