@@ -210,6 +210,7 @@ try {
     Invoke-Step 'ffprobe-version' $ffprobe @('-version') -Needs @('managed-app-build') -PassPattern '^ffprobe version 9\.0\.2(?:[-\s]|$)'
     Invoke-Step 'native-build' $legacy @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $sourceScripts 'Build-GpuDecoder.ps1'),'-TargetDirectory',$app,'-BuildDirectory',$nativeBuild,'-SmokeTest') -TimeoutSeconds 3600
     Invoke-Step 'shader-compile' (Join-Path $nativeBuild 'Release/CrypticVideo.ShaderCompileSmoke.exe') @((Join-Path $repo 'native/GpuDecoder')) -Needs @('native-build')
+    Invoke-Step 'optical-flow-warp' (Join-Path $nativeBuild 'Release/CrypticVideo.OpticalFlowSmoke.exe') @() -Needs @('native-build','shader-compile') -PassPattern '^PASS optical flow'
     Invoke-Step 'vst3-worker-build' $legacy @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $sourceScripts 'Build-Vst3Worker.ps1'),'-TargetDirectory',$app) -TimeoutSeconds 3600
     try {
         if (($steps | Where-Object { $_.name -eq 'native-build' -and $_.status -eq 'Passed' }) -and
