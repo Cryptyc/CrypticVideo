@@ -345,9 +345,9 @@ internal sealed class GpuCompositePlan
             bool animatedEndpoints = stack.Any(UsesEndpointAnimation);
             var secondaryCount = SecondaryColourSlots.Active(grade).Count();
             if (secondaryCount != 0 && (!ColorGrade.IsValid(grade) || nativeHdr || preparedByFfmpeg ||
-                !SecondaryColourSlots.Without(grade).IsNeutral || fx.EffectPreset != ClipEffectPreset.None ||
+                !SimpleGrade(grade) ||
                 stack.Length + secondaryCount > 32))
-                throw new NotSupportedException("Native secondaries currently require an original SDR clip, neutral upstream grade and bounded stack.");
+                throw new NotSupportedException("Native secondaries require original SDR, supported upstream primary grade and bounded stack.");
             bool orderedEffects = secondaryCount != 0 || stack.Length > 4 || animatedEndpoints || stack.Any(e => NewRasterEffect(e.Kind)) ||
                 (expandedKind && (!grade.IsNeutral || fx.EffectPreset != ClipEffectPreset.None)) ||
                 legacySpatialConflict ||

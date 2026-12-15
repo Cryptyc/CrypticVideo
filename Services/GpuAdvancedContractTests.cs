@@ -205,11 +205,10 @@ internal static class GpuAdvancedContractTests
             qualifierFrame.OrderedStack[1].Value.Z == 120 &&
             qualifierFrame.OrderedStack[2].Value.X == 10,
             "Native HSL qualifiers must precede the ordinary stack in slot order.");
-        bool mixedRejected = false;
-        try { GpuCompositePlan.Build(Sequence(qualified with { Effects = qualified.Effects with {
-            Grade = qualifierGrade with { Exposure = .3 } }}), Array.Empty<MediaAsset>()); }
-        catch (NotSupportedException) { mixedRejected = true; }
-        Require(mixedRejected, "Unqualified upstream primary combination must use software.");
+        var mixed = GpuCompositePlan.Build(Sequence(qualified with { Effects = qualified.Effects with {
+            Grade = qualifierGrade with { Exposure = .3 } }}), Array.Empty<MediaAsset>()).Evaluate(2).Layers[0];
+        Require(Math.Abs(mixed.Colour.Y-.3f)<1e-5 && mixed.OrderedStack[0].Value.X==32,
+            "Supported primary correction must precede native secondaries.");
         var effectMasked=ordered with { Effects=ordered.Effects with {
             Masks=new[]{new ClipMask("fx", Application:MaskApplication.Effects)} }};
         Require(GpuCompositePlan.Build(Sequence(effectMasked),Array.Empty<MediaAsset>()).Layers[0].OrderedEffects,

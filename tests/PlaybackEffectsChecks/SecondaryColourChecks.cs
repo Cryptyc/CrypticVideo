@@ -121,6 +121,7 @@ internal static class SecondaryColourChecks
         static byte[] Planes(params ushort[][] values) =>
             values.SelectMany(v => Enumerable.Range(0, 16).SelectMany(i => BitConverter.GetBytes(v[i % v.Length]))).ToArray();
         var hdr = Planes([64,300,500,900], [512], [512], [0,123,777,1023]);
+        var extended = Planes([128,0,1023,940], [960,0,1023,512], [960,1023,0,512], [0,123,777,1023]);
         var hdrGrade = new ColorGrade(Secondary: new(Hue: 300, HueWidth: 10, HueFeather: 0, HueShift: 120));
         // Non-neutral HDR colour fixture uses encoded RGB values, then the
         // declared Rec.2020 matrix to author a 10-bit YUV input.
@@ -132,6 +133,8 @@ internal static class SecondaryColourChecks
         {
             var prefix = "setparams=range=limited:color_primaries=bt2020:color_trc=" + transfer + ":colorspace=bt2020nc,";
             var rendered = await RenderGrade(hdrGrade, hdr, "yuva444p10le", 10, prefix);
+            var untouched = await RenderGrade(hdrGrade, extended, "yuva444p10le", 10, prefix);
+            Expect(untouched.SequenceEqual(extended), transfer + " out-of-gamut/extended-range samples changed");
             for (int i = 0; i < hdr.Length; i += 2)
             {
                 var expected = BitConverter.ToUInt16(hdr, i);

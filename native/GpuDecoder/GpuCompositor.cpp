@@ -476,6 +476,15 @@ float4 PSStack(VSOut i):SV_TARGET {
     int kind=(int)effect.x;
     float amount=effect.y;
     float4 original=LayerImage.Sample(LinearSampler,uv);
+    if(Operation.w==32) {
+        float3 rgb=original.rgb;
+        // Match the 16-bit reference boundary after each ordered slot.
+        if(Operation.z>=1)rgb=round(QualifierSecondary(rgb,Polygon[0],Polygon[1],Polygon[2])*65535)/65535;
+        if(Operation.z>=2)rgb=round(QualifierSecondary(rgb,Polygon[3],Polygon[4],Polygon[5])*65535)/65535;
+        if(Operation.z>=3)rgb=round(QualifierSecondary(rgb,Polygon[6],Polygon[7],Effects[0])*65535)/65535;
+        if(Operation.z>=4)rgb=round(QualifierSecondary(rgb,Effects[1],Effects[2],Effects[3])*65535)/65535;
+        return float4(rgb,original.a);
+    }
     if(kind==32)return float4(QualifierSecondary(original.rgb,effect,Polygon[0],Polygon[1]),original.a);
     if(kind==31)return lerp(BaseImage.Sample(LinearSampler,uv),original,amount);
     if(kind==30) {
@@ -1445,7 +1454,9 @@ class Compositor {
         int width{},height{};
     };
     std::array<DeliveryScratch,kMaxStages> _deliveryScratch;
-    static constexpr uint64_t kDeliveryScratchBytes=128ull*1024*1024;
+    static constexpr uint64_t kDeliveryScratchBytes=256ull*1024*1024;
+    static constexpr uint64_t kOrderedScratchBytes=256ull*1024*1024;
+    static constexpr DXGI_FORMAT kOrderedFormat=DXGI_FORMAT_R16G16B16A16_UNORM;
     std::array<RenderTexture, 2> _historyScratch;
     struct HistoryFrame {
         RenderTexture raster;
@@ -1754,7 +1765,7 @@ class Compositor {
                 // Reserve room for required effect/composite targets before
                 // admitting optional history cache storage.
                 uint64_t reserve=frameBytes;
-                for(const auto& scratch:_effectScratch)if(!scratch.texture)reserve+=frameBytes;
+                for(const auto& scratch:_effectScratch)if(!scratch.texture)reserve+=frameBytes*2;
                 for(const auto& scratch:_pingpong)if(!scratch.texture)reserve+=frameBytes*2;
                 CheckNewScratchBytes(reserve);
                 InitTarget(frame->raster,false);
@@ -2109,7 +2120,7 @@ class Compositor {
     void PlanEffects(const double* times,const LayerConstants* layers,
         bool scopeRequested,std::array<bool,kMaxStages>& wanted,
         std::array<bool,kMaxStages>& hits) {
-        const auto bytes=uint64_t(_width)*_height*4;
+        const auto bytes=uint64_t(_width)*_height*8;
         const auto reserve=PrefixReserve(layers,times,scopeRequested);
         if(_scrubAdmissionDisabled || _hdrProfile || _exportEncoder ||
             !_metrics.budgetBytes ||
@@ -2159,12 +2170,12 @@ class Compositor {
 
     void AllocateEffectCache(const double* times,const LayerConstants* layers,
         bool scopeRequested,int reuse,std::array<bool,kMaxStages>& wanted) {
-        const auto bytes=uint64_t(_width)*_height*4;
+        const auto bytes=uint64_t(_width)*_height*8;
         for(int i=reuse+1;i<Count();++i)if(wanted[i] && !_effectCache[i].raster.texture) {
             try {
                 CheckNewScratchBytes(bytes+PrefixReserve(layers,times,scopeRequested));
                 if(!_metrics.budgetBytes) {wanted[i]=false;continue;}
-                InitTarget(_effectCache[i].raster,false);
+                InitTarget(_effectCache[i].raster,false,kOrderedFormat);
             } catch(...) {
                 DropEffectCheckpoint(i);
                 wanted[i]=false;
@@ -2441,6 +2452,30 @@ class Compositor {
         _context->OMSetRenderTargets(1,&target,nullptr);
     }
 
+    void DrawSecondaryPass(ID3D11ShaderResourceView* input,const RenderTexture& output,
+        const LayerConstants::OrderedEffect* entries,int count) {
+        std::array<Float4,22> header{};
+        header[9].z=static_cast<float>(count);
+        header[9].w=32;
+        for(int k=0;k<count;k++) {
+            header[10+3*k]=entries[k].value;
+            header[11+3*k]=entries[k].first;
+            header[12+3*k]=entries[k].second;
+        }
+        _context->PSSetShader(_stackPs.Get(),nullptr,0);
+        _context->UpdateSubresource(_constants.Get(),0,nullptr,header.data(),0,0);
+        _context->PSSetConstantBuffers(0,1,_constants.GetAddressOf());
+        _context->PSSetSamplers(0,1,_sampler.GetAddressOf());
+        ID3D11ShaderResourceView* inputs[]={nullptr,input};
+        _context->PSSetShaderResources(0,2,inputs);
+        _context->OMSetRenderTargets(1,output.target.GetAddressOf(),nullptr);
+        _context->Draw(3,0);
+        ID3D11ShaderResourceView* empty[]={nullptr,nullptr};
+        _context->PSSetShaderResources(0,2,empty);
+        ID3D11RenderTargetView* target=nullptr;
+        _context->OMSetRenderTargets(1,&target,nullptr);
+    }
+
     ID3D11ShaderResourceView* OrderedEffects(ID3D11ShaderResourceView* input,
         const LayerConstants& params,DeliveryScratch* deliveryScratch=nullptr,float pixelScale=0) {
         const bool delivery=deliveryScratch!=nullptr;
@@ -2504,15 +2539,15 @@ class Compositor {
             if(estimatedSamples>500000000ull)
                 throw std::runtime_error("Ordered GPU stack exceeds bounded shader work; use software rendering.");
         }
-        const uint64_t bytes=uint64_t(effectWidth)*effectHeight*4*required;
-        if(bytes>128ull*1024*1024)
+        const uint64_t bytes=uint64_t(effectWidth)*effectHeight*8*required;
+        if(bytes>kOrderedScratchBytes)
             throw std::runtime_error("Ordered GPU effect scratch exceeds the available budget.");
         uint64_t additional=0;
         for(int k=0;k<required;k++)
-            if(!scratch[k].texture)additional+=uint64_t(effectWidth)*effectHeight*4;
+            if(!scratch[k].texture)additional+=uint64_t(effectWidth)*effectHeight*8;
         CheckNewScratchBytes(additional);
         for(int k=0;k<required;k++)
-            if(!scratch[k].texture) InitTarget(scratch[k],false,DXGI_FORMAT_B8G8R8A8_UNORM,effectWidth,effectHeight);
+            if(!scratch[k].texture) InitTarget(scratch[k],false,kOrderedFormat,effectWidth,effectHeight);
         _effectScratchUsed=true;
         auto pass=[&](ID3D11ShaderResourceView* src,ID3D11ShaderResourceView* original,const RenderTexture& dst,const Float4& effect,float mode,const Float4& look,const Float4& extra) {
             DrawStackPass(src,original,dst,effect,mode,look,extra,delivery?effectWidth:0,delivery?effectHeight:0,delivery?scale:0);
@@ -2575,8 +2610,17 @@ class Compositor {
         for(int slot=0;slot<32;slot++) {
             const auto& entry=params.ordered[slot];
             const auto& effect=entry.value;
-            const Float4 look=(effect.x==27 || effect.x==32)?entry.first:Float4{};
-            const Float4 extra=(effect.x==27 || effect.x==32)?entry.second:Float4{};
+            if(effect.x==32) {
+                int count=1;
+                while(count<4 && slot+count<32 && params.ordered[slot+count].value.x==32)++count;
+                const int next=freeSlot(input,nullptr);
+                DrawSecondaryPass(input,scratch[next],&entry,count);
+                input=scratch[next].view.Get();
+                slot+=count-1;
+                continue;
+            }
+            const Float4 look=effect.x==27?entry.first:Float4{};
+            const Float4 extra=effect.x==27?entry.second:Float4{};
             if(entry.flags.x==0) {
                 runEffect(effect,look,extra,slot);
                 continue;
@@ -2641,7 +2685,7 @@ class Compositor {
         for(auto& entry:_deliveryScratch) {
             if(entry.width==width && entry.height==height)workspace=&entry;
             const uint64_t bytes=uint64_t(entry.width)*entry.height*4;
-            for(const auto& texture:entry.effects)if(texture.texture)resident+=bytes;
+            for(const auto& texture:entry.effects)if(texture.texture)resident+=bytes*2;
             if(entry.mask.texture)resident+=bytes;
         }
         if(!workspace)for(auto& entry:_deliveryScratch)if(!entry.width) {
@@ -2651,7 +2695,7 @@ class Compositor {
         const uint64_t bytes=uint64_t(width)*height*4;
         const int required=ordered?OrderedScratchRequired(params):0;
         uint64_t missing=count && !workspace->mask.texture?bytes:0;
-        for(int k=0;k<required;k++)if(!workspace->effects[k].texture)missing+=bytes;
+        for(int k=0;k<required;k++)if(!workspace->effects[k].texture)missing+=bytes*2;
         if(resident+missing>kDeliveryScratchBytes)
             throw std::runtime_error("Delivery source effects exceed aggregate scratch memory.");
         CheckNewScratchBytes(missing);
@@ -2743,7 +2787,7 @@ class Compositor {
                 layerView=OrderedEffects(source.adjustment?below.view.Get():layerView,params);
                 if(checkpoint && checkpoint->raster.texture) {
                     for(auto& target:_effectScratch)if(target.view.Get()==layerView) {
-                        // Both are private BGRA targets. Transfer ownership
+                        // Both are private 16-bit UNORM targets. Transfer ownership
                         // of the completed result and leave an equivalent
                         // spare for later stages: no additional GPU copy.
                         std::swap(target,checkpoint->raster);
@@ -3375,7 +3419,7 @@ public:
             (_scratchFormat==DXGI_FORMAT_R16G16B16A16_FLOAT?8:4);
         for(const auto& entry:_prefix)if(entry.raster.texture)stats.residentBytes+=bytes;
         for(const auto& entry:_effectCache)if(entry.raster.texture)
-            stats.effectResidentBytes+=uint64_t(_width)*_height*4;
+            stats.effectResidentBytes+=uint64_t(_width)*_height*8;
         return stats;
     }
     MaskCacheStats MaskStats() const noexcept {
@@ -3665,14 +3709,14 @@ public:
                 layers[i].advancedColour.w>.5f && layers[i].operation.y!=-2 && !effectHits[i])
                 orderedRequired=std::max(orderedRequired,OrderedScratchRequired(layers[i]));
             if(orderedRequired) {
-                const uint64_t bytes=uint64_t(_width)*_height*4;
-                if(bytes*orderedRequired>128ull*1024*1024)
+                const uint64_t bytes=uint64_t(_width)*_height*8;
+                if(bytes*orderedRequired>kOrderedScratchBytes)
                     throw std::runtime_error("Ordered GPU effect scratch exceeds the available budget.");
                 uint64_t missing=0;
                 for(int i=0;i<orderedRequired;++i)if(!_effectScratch[i].texture)missing+=bytes;
                 CheckNewScratchBytes(missing);
                 for(int i=0;i<orderedRequired;++i)
-                    if(!_effectScratch[i].texture)InitTarget(_effectScratch[i],false);
+                    if(!_effectScratch[i].texture)InitTarget(_effectScratch[i],false,kOrderedFormat);
             }
             _metrics.decodeMs=std::chrono::duration<double,std::milli>(
                 std::chrono::steady_clock::now()-decodeStart).count();
@@ -3976,8 +4020,8 @@ __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
     // ABI 15 adds ordered raster effect opcodes and the AdvancedColour.w flag.
     // ABI 20 adds strict cached PTS (Additional.w == 2) and reclaimed-source handoff.
     // ABI 21 adds lightweight decoder-only reservations.
-    // ABI 22 adds the ordered secondary qualifier opcode (unchanged wire size).
-    return 22;
+    // ABI 23 requires fused 16-bit ordered secondary passes.
+    return 23;
 }
 static int OpenComposite(const wchar_t* const* paths,int count,int width,int height,int profile,void** result,bool transparent=false,const int* rasters=nullptr) noexcept {
     if(!result) return -1;

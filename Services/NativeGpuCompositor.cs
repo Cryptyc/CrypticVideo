@@ -436,7 +436,7 @@ internal sealed class NativeGpuCompositor : IDisposable
 
     private sealed class Api
     {
-        private const uint ExpectedAbi = 22;
+        private const uint ExpectedAbi = 23;
         private static readonly Lazy<Api> Loader =
             new(OpenExports, LazyThreadSafetyMode.ExecutionAndPublication);
         private readonly AbiDelegate _abi;
@@ -678,7 +678,7 @@ internal sealed class NativeGpuCompositor : IDisposable
             if (_abi() != ExpectedAbi)
                 throw new NotSupportedException(
                     "GPU compositor ABI mismatch. Rebuild the native GPU DLL " +
-                    "with -p:BuildNativeGpuDecoder=true (secondary qualifier ABI 22).");
+                    "with -p:BuildNativeGpuDecoder=true (high-precision secondary ABI 23).");
             _reservationOpen = Get<ReservationOpenDelegate>("cv_reservation_open");
             _reservationAdd = Get<ReservationAddDelegate>("cv_reservation_add");
             _reservationClose = Get<CloseDelegate>("cv_reservation_close");
