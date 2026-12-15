@@ -98,6 +98,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
         internal string? ContentIdentity { get; init; }
         internal bool PreferNative { get; init; }
         internal bool NativePlayback { get; init; }
+        internal bool HdrNativeInspection { get; init; }
         internal string? GraphIdentity { get; init; }
         internal long VerifiedAt { get; init; }
         public double Fps => Rate.Value;
@@ -747,7 +748,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
                     (width == 960 ? _known : _inspection).TryGetValue(index, out var found) &&
                     found.Manual)
                 {
-                    if (Ready(found)) published = found;
+                    if (Ready(found)) { if (!found.HdrNativeInspection) published = found; }
                     else QueueMissingLocked(found);
                 }
             }
@@ -1019,14 +1020,17 @@ internal sealed class BackgroundPreviewCache : IDisposable
             throw new NotSupportedException("Required native pre-render is not eligible.");
         bool nativePlayback = preferNative && descriptor.Width == 960 &&
             NativeGpuPrerender.PlaybackEnabled && !RequireNativePrerender;
-        var policy = nativePlayback ? "\n" + NativeGpuPrerender.PlaybackPolicyVersion :
+        bool hdrInspection = descriptor.Width > 960 && NativeGpuPrerender.HdrEnabled &&
+            NativeGpuPrerender.HdrCandidate(descriptor.Slice) is not null && !RequireNativePrerender;
+        var policy = hdrInspection ? "\n" + NativeGpuPrerender.HdrPolicyVersion + "|" +
+            descriptor.Slice.ColourSettings : nativePlayback ? "\n" + NativeGpuPrerender.PlaybackPolicyVersion :
             preferNative ? "\n" + NativeGpuPrerender.CachePolicyVersion +
             (RequireNativePrerender ? "-required" : "") : "";
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
             descriptor.Key + "\ncontent-v1|" + identity + policy))).ToLowerInvariant();
-        var verified = descriptor with { Key = key, FilePath = Path.Combine(_folder, key + (nativePlayback ? ".mp4" : ".mkv")),
+        var verified = descriptor with { Key = key, FilePath = Path.Combine(_folder, key + (nativePlayback || hdrInspection ? ".mp4" : ".mkv")),
             GraphIdentity = descriptor.Key, ContentIdentity = identity, PreferNative = preferNative,
-            NativePlayback = nativePlayback,
+            NativePlayback = nativePlayback, HdrNativeInspection = hdrInspection,
             VerifiedAt = Stopwatch.GetTimestamp() };
         // Forced digest verification stays on the background planner.
         // A legacy file without a manifest is rendered again.
@@ -1270,7 +1274,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
         Directory.CreateDirectory(_folder);
         var temp = Path.Combine(_folder,
             segment.Key + "." + Guid.NewGuid().ToString("N") +
-            (segment.NativePlayback ? ".partial.mp4" : ".partial.mkv"));
+            (segment.NativePlayback || segment.HdrNativeInspection ? ".partial.mp4" : ".partial.mkv"));
         string? script = null;
         var manifestTemp = IntermediateManifest.PathFor(temp);
         using var dependencies = segment.Manual ? new IntermediateDependencies(segment.Inputs.Select(i => i.Path), token) : null;
@@ -1340,7 +1344,9 @@ internal sealed class BackgroundPreviewCache : IDisposable
             // The native worker owns a single scheduled lease and exits
             // before software parity validation or fallback starts. Reuse
             // this method's final source checks and atomic publication.
-            var nativeRendered = segment.PreferNative &&
+            if (segment.HdrNativeInspection)
+                await NativeGpuPrerender.RenderHdrAsync(segment, temp, maximum, token);
+            var nativeRendered = segment.HdrNativeInspection || segment.PreferNative &&
                 await NativeGpuPrerender.TryRenderAsync(segment, info, script, temp,
                     maximum, token, RequireNativePrerender || segment.NativePlayback,
                     gpuEncode: segment.NativePlayback);
@@ -1400,7 +1406,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
             }
             if (segment.Manual)
             {
-                var codec = segment.NativePlayback ? "h264" : nativeRendered ? "png" : "ffv1";
+                var codec = segment.HdrNativeInspection ? "hevc-main10" : segment.NativePlayback ? "h264" : nativeRendered ? "png" : "ffv1";
                 IntermediateManifest.Create(segment, temp, codec, token).Write(manifestTemp);
             }
             // Serialize publication with disk pruning. Retry a transient
