@@ -2167,6 +2167,33 @@ Check("large multi-clip drags keep a live index overlay without rebuilding on ev
         "gesture completion did not rebuild spatial snapshot exactly once");
 });
 
+Check("timeline compaction only rebuilds touched lanes and extent follows live edits", () =>
+{
+    var project = new EditorProject();
+    for (var i = 0; i < 10000; i++)
+        project.Clips.Add(new TimelineClip { TrackIndex = i % 5, Start = i, Duration = 1 });
+    var index = TimelineClipIndex.For(project);
+    Expect(index.EndTime() == 10000, "initial extent wrong");
+    var builds = index.TrackBuildCount;
+    var clip = project.Clips[9999];
+    index.BeginLiveEdits();
+    clip.Start = 10;
+    Expect(index.EndTime() == 9999, "stale end after moving longest clip");
+    clip.TrackIndex = 2;
+    clip.Start = 15000;
+    Expect(index.EndTime() == 15001, "live extent missed cross-lane move");
+    Expect(index.Hit(2, 15000.5) == clip && index.Hit(4, 9999.5) is null,
+        "overlay retained stale lane");
+    index.CommitEdits();
+    Expect(index.EndTime() == 15001 && index.TrackBuildCount == builds + 2,
+        "compaction rebuilt unrelated lanes");
+    Expect(index.NearEdges(15001, null, .01).Contains(clip), "snap edge lost on compaction");
+    Expect(index.Hit(2, 15000.5) == clip && index.Hit(4, 9999.5) is null,
+        "compaction retained stale lane");
+    project.Clips.Remove(clip);
+    Expect(index.EndTime() == 9999, "removed clip retained stale extent");
+});
+
 Check("indexed snap candidates preserve exclusions, secondary edges and tie order", () =>
 {
     var project = new EditorProject();

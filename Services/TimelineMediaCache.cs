@@ -28,7 +28,9 @@ internal sealed class TimelineMediaCache : IDisposable
     /// <summary>Bitmaps one repaint may use: 1024 thumbnails are about 59 MB.</summary>
     internal const int MaxFrameBitmaps = 1024;
 
-    private readonly SemaphoreSlim _decoders = new(2, 2);
+    private const int MaxDecoders = 2;
+    private int _running;
+    private bool _rendering;
     private readonly Dictionary<ChunkKey, CacheEntry> _cache = new();
     private CancellationTokenSource _cancellation = new();
     private long _access;
@@ -46,6 +48,7 @@ internal sealed class TimelineMediaCache : IDisposable
         public long LastUsed;
         public long LastFrame = -1;
         public bool Finished;
+        public bool Started;
         public WriteableBitmap[]? Frames;
         public float[]? Peaks;
         public WaveformPeakPyramid? Pyramid;
@@ -66,6 +69,37 @@ internal sealed class TimelineMediaCache : IDisposable
     {
         _frame++;
         _frameBitmaps = 0;
+        _rendering = true;
+    }
+
+    // Only the latest viewport may dispatch queued jobs. The two in-flight
+    // jobs are allowed to finish (or cancelled on project/source reset).
+    // This avoids a FIFO of obsolete FFmpeg requests after a scroll jump.
+    public void EndFrame()
+    {
+        _rendering = false;
+        foreach (var pair in _cache.Where(pair => !pair.Value.Started &&
+                     !pair.Value.Finished && pair.Value.LastFrame != _frame).ToArray())
+            _cache.Remove(pair.Key);
+        TrimCompleted();
+        Pump();
+    }
+
+    private void Pump()
+    {
+        if (_disposed || _rendering) return;
+        while (_running < MaxDecoders)
+        {
+            var next = _cache.FirstOrDefault(pair => !pair.Value.Started &&
+                !pair.Value.Finished && pair.Value.LastFrame == _frame);
+            if (next.Value is null) return;
+            next.Value.Started = true;
+            _running++;
+            var key = next.Key;
+            var generation = _generation;
+            var token = _cancellation.Token;
+            _ = Task.Run(() => DecodeAsync(key, generation, token));
+        }
     }
 
     public IReadOnlyList<WriteableBitmap>? GetVideo(MediaAsset media, int chunk,
@@ -123,6 +157,7 @@ internal sealed class TimelineMediaCache : IDisposable
             entry.LastUsed = ++_access;
             if (entry.LastFrame != _frame)
             {
+                if (_frameBitmaps + Bitmaps(key) > MaxFrameBitmaps) return null;
                 entry.LastFrame = _frame;
                 _frameBitmaps += Bitmaps(key);
             }
@@ -130,15 +165,14 @@ internal sealed class TimelineMediaCache : IDisposable
         }
 
         if (_frameBitmaps + Bitmaps(key) > MaxFrameBitmaps ||
-            _cache.Values.Count(value => !value.Finished) >= MaxPendingEntries)
+            _cache.Values.Count(value => !value.Finished &&
+                (value.Started || value.LastFrame == _frame)) >= MaxPendingEntries)
             return null;
 
         entry = new CacheEntry { LastUsed = ++_access, LastFrame = _frame };
         _frameBitmaps += Bitmaps(key);
         _cache.Add(key, entry);
-        var generation = _generation;
-        var token = _cancellation.Token;
-        _ = Task.Run(() => DecodeAsync(key, generation, token));
+        Pump();
         return entry;
     }
 
@@ -148,11 +182,9 @@ internal sealed class TimelineMediaCache : IDisposable
 
     private async Task DecodeAsync(ChunkKey key, int generation, CancellationToken token)
     {
-        var acquired = false;
         try
         {
-            await _decoders.WaitAsync(token);
-            acquired = true;
+            token.ThrowIfCancellationRequested();
             if (key.IsVideo)
             {
                 var pixels = await TimelineDerivedCache.Shared.VideoAsync(key.Path, key.Chunk,
@@ -181,7 +213,11 @@ internal sealed class TimelineMediaCache : IDisposable
         }
         finally
         {
-            if (acquired) _decoders.Release();
+            Dispatcher.UIThread.Post(() =>
+            {
+                _running--;
+                Pump();
+            });
         }
     }
 
@@ -280,6 +316,7 @@ internal sealed class TimelineMediaCache : IDisposable
         _cache.Clear();
         _access = 0;
         _frameBitmaps = 0;
+        _rendering = false;
         Updated?.Invoke();
     }
 

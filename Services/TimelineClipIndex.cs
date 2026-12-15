@@ -20,7 +20,12 @@ internal sealed class TimelineClipIndex
     private readonly Dictionary<string, TimelineClip> _byId = new(StringComparer.Ordinal);
     private readonly Dictionary<(string, string), List<TimelineClip>> _links = new();
     private readonly HashSet<TimelineClip> _changed = new();
-    private Edge[] _edges = Array.Empty<Edge>();
+    private readonly Dictionary<int, Edge[]> _edges = new();
+    private readonly Dictionary<int, Entry[]> _ends = new();
+    private readonly Dictionary<int, HashSet<TimelineClip>> _members = new();
+    private readonly Dictionary<TimelineClip, int> _snapshotTrack = new();
+    private bool _compactPending;
+    internal long TrackBuildCount { get; private set; }
     private bool _built;
     private int _liveEditDepth;
     // Keep index rebuilds deferred while a multi-clip gesture changes many clips.
@@ -69,7 +74,11 @@ internal sealed class TimelineClipIndex
         _tracks.Clear();
         _byId.Clear();
         _links.Clear();
-        _edges = Array.Empty<Edge>();
+        _edges.Clear();
+        _ends.Clear();
+        _members.Clear();
+        _snapshotTrack.Clear();
+        _compactPending = false;
         _changed.Clear();
         _built = false;
     }
@@ -82,10 +91,13 @@ internal sealed class TimelineClipIndex
 
     private void Ensure()
     {
-        if (_built && (_liveEditDepth > 0 || _changed.Count <= MaxOverlay)) return;
+        if (_built)
+        {
+            if (_liveEditDepth == 0 && (_compactPending || _changed.Count > MaxOverlay))
+                Compact();
+            return;
+        }
         Reset();
-        var edges = new List<Edge>(_clips.Count * 2);
-        var groups = new Dictionary<int, List<Entry>>();
         for (var i = 0; i < _clips.Count; i++)
         {
             var clip = _clips[i];
@@ -98,27 +110,91 @@ internal sealed class TimelineClipIndex
                 if (!_links.TryGetValue(key, out var list)) _links[key] = list = new();
                 list.Add(clip);
             }
-            if (!groups.TryGetValue(clip.TrackIndex, out var entries))
-                groups[clip.TrackIndex] = entries = new();
-            var end = clip.Start + clip.Duration;
-            if (!double.IsFinite(clip.Start) || !double.IsFinite(end)) continue;
-            entries.Add(new Entry(clip, clip.Start, end));
-            edges.Add(new Edge(clip.Start, clip));
-            edges.Add(new Edge(end, clip));
+            AddMember(clip);
         }
-        foreach (var (track, entries) in groups)
-        {
-            var sorted = entries.OrderBy(entry => entry.Start).ToArray();
-            _tracks[track] = sorted.Length == 0 ? null : new Node(sorted, 0, sorted.Length - 1);
-        }
-        _edges = edges.OrderBy(edge => edge.Time).ToArray();
+        foreach (var track in _members.Keys) BuildTrack(track);
         _built = true;
         BuildCount++;
     }
 
-    /// <summary>Defer full index rebuilds through a live multi-clip drag.
-    /// Changed clips are queried from the overlay in their current positions;
-    /// the immutable snapshot is rebuilt once after the gesture completes.</summary>
+    private void AddMember(TimelineClip clip)
+    {
+        if (!_members.TryGetValue(clip.TrackIndex, out var members))
+            _members[clip.TrackIndex] = members = new();
+        members.Add(clip);
+        _snapshotTrack[clip] = clip.TrackIndex;
+    }
+
+    private void BuildTrack(int track)
+    {
+        var sorted = _members[track]
+            .Select(clip => new Entry(clip, clip.Start, clip.Start + clip.Duration))
+            .Where(entry => double.IsFinite(entry.Start) && double.IsFinite(entry.End))
+            .OrderBy(entry => entry.Start).ToArray();
+        _tracks[track] = sorted.Length == 0 ? null : new Node(sorted, 0, sorted.Length - 1);
+        _edges[track] = sorted.SelectMany(entry => new[]
+            { new Edge(entry.Start, entry.Clip), new Edge(entry.End, entry.Clip) })
+            .OrderBy(edge => edge.Time).ToArray();
+        _ends[track] = sorted.OrderBy(entry => entry.End).ToArray();
+        TrackBuildCount++;
+    }
+
+    // Rebuild only lanes touched by a spatial edit, retaining every other
+    // interval tree, snap edge array and collection-order lookup.
+    private void Compact()
+    {
+        _compactPending = false;
+        if (_changed.Count == 0) return;
+        var dirty = new HashSet<int>();
+        foreach (var clip in _changed)
+        {
+            var oldTrack = _snapshotTrack[clip];
+            dirty.Add(oldTrack);
+            dirty.Add(clip.TrackIndex);
+            if (oldTrack != clip.TrackIndex)
+            {
+                _members[oldTrack].Remove(clip);
+                AddMember(clip);
+            }
+        }
+        foreach (var track in dirty)
+        {
+            if (_members[track].Count == 0)
+            {
+                _members.Remove(track);
+                _tracks.Remove(track);
+                _edges.Remove(track);
+                _ends.Remove(track);
+            }
+            else BuildTrack(track);
+        }
+        _changed.Clear();
+        BuildCount++;
+    }
+
+    // Ignore stale snapshot ends during live moves and trims. Only the
+    // suffix of changed entries and the small edit overlay are inspected.
+    internal double EndTime()
+    {
+        Ensure();
+        var end = 0d;
+        foreach (var entries in _ends.Values)
+            for (var i = entries.Length - 1; i >= 0; i--)
+                if (!_changed.Contains(entries[i].Clip))
+                {
+                    end = Math.Max(end, entries[i].End);
+                    break;
+                }
+        foreach (var clip in _changed)
+        {
+            var current = clip.Start + clip.Duration;
+            if (double.IsFinite(current)) end = Math.Max(end, current);
+        }
+        return end;
+    }
+
+    /// <summary>Retain immutable lane snapshots throughout a live multi-clip
+    /// drag, then compact the touched lanes once after the gesture.</summary>
     internal void BeginLiveEdits()
     {
         Ensure();
@@ -128,7 +204,7 @@ internal sealed class TimelineClipIndex
     internal void CommitEdits()
     {
         if (_liveEditDepth > 0) _liveEditDepth--;
-        if (_liveEditDepth == 0 && _changed.Count > 0) Reset();
+        if (_liveEditDepth == 0 && _changed.Count > 0) _compactPending = true;
     }
 
     internal List<TimelineClip> Visible(double first, double last, int? track = null)
@@ -161,14 +237,17 @@ internal sealed class TimelineClipIndex
             // SnapDetailed remains the authority for the exact threshold.
             var first = Math.BitDecrement(position - threshold);
             var last = Math.BitIncrement(position + threshold);
-            var lo = 0; var hi = _edges.Length;
-            while (lo < hi)
+            foreach (var edges in _edges.Values)
             {
-                var middle = lo + (hi - lo) / 2;
-                if (_edges[middle].Time < first) lo = middle + 1; else hi = middle;
+                var lo = 0; var hi = edges.Length;
+                while (lo < hi)
+                {
+                    var middle = lo + (hi - lo) / 2;
+                    if (edges[middle].Time < first) lo = middle + 1; else hi = middle;
+                }
+                for (var i = lo; i < edges.Length && edges[i].Time <= last; i++)
+                    if (!_changed.Contains(edges[i].Clip)) hits.Add(edges[i].Clip);
             }
-            for (var i = lo; i < _edges.Length && _edges[i].Time <= last; i++)
-                if (!_changed.Contains(_edges[i].Clip)) hits.Add(_edges[i].Clip);
             foreach (var clip in _changed)
                 if (Math.Abs(clip.Start - position) <= threshold ||
                     Math.Abs(clip.Start + clip.Duration - position) <= threshold) hits.Add(clip);

@@ -197,7 +197,7 @@ public partial class TimelineView : Control
         if (Project is null) return;
         MinHeight = RulerHeight + TrackHeight * TrackCount;
         var last = Math.Max(
-            Project.Clips.Select(c => c.Start + c.Duration).DefaultIfEmpty(0).Max(),
+            ClipIndex.EndTime(),
             Project.Markers.Select(m => m.Time).DefaultIfEmpty(0).Max());
         // Extend the scrollable timeline beyond 75 seconds and beyond the
         // last clip, without asking Render to decode offscreen content.
@@ -467,6 +467,7 @@ public partial class TimelineView : Control
             context.FillRectangle(brush,
                 new Rect(x0, RulerHeight - 5, Math.Max(1, x1 - x0), 4));
         }
+        MediaCache?.EndFrame();
     }
 
     private void DrawFirstThumbnail(DrawingContext context, TimelineClip clip,
@@ -1190,7 +1191,7 @@ public partial class TimelineView : Control
         e.Handled = true;
     }
 
-    private void UpdatePlayhead(double x, KeyModifiers modifiers)
+    private void UpdatePlayhead(double x, KeyModifiers modifiers, bool skipUnchanged = false)
     {
         if (Project is null) return;
         var candidate = TimeAt(x);
@@ -1201,7 +1202,9 @@ public partial class TimelineView : Control
             snapMarkers: SnapToMarkers, thresholdPixels: SnapStrengthPixels,
             snapBeats: SnapToBeats, clipCandidates: enabled && SnapToClipEdges
                 ? ClipIndex.NearEdges(candidate, null, SnapThreshold) : null).Time;
-        Project.PlayheadSeconds = TimelineEditing.Quantize(Project, snapped);
+        var time = TimelineEditing.Quantize(Project, snapped);
+        if (skipUnchanged && time.Equals(Project.PlayheadSeconds)) return;
+        Project.PlayheadSeconds = time;
         PlayheadChanged?.Invoke();
         ShowPlayhead();
     }
@@ -1220,7 +1223,7 @@ public partial class TimelineView : Control
         if (MoveMarquee(point)) return;
         if (_gesture == Gesture.Playhead)
         {
-            UpdatePlayhead(point.X, e.KeyModifiers);
+            UpdatePlayhead(point.X, e.KeyModifiers, skipUnchanged: true);
             return;
         }
         if (TryHandleAdvancedMotion(e, point)) return;
@@ -1493,7 +1496,7 @@ public partial class TimelineView : Control
         var pointerX = e.GetPosition(this).X;
         var anchor = TimeAt(Math.Max(HeaderWidth, pointerX));
         var content = Math.Max(
-            Project.Clips.Select(c => c.Start + c.Duration).DefaultIfEmpty(0).Max(),
+            ClipIndex.EndTime(),
             Project.Markers.Select(m => m.Time).DefaultIfEmpty(0).Max());
         Project.ZoomPixelsPerSecond = TimelineZoom.Step(Project.ZoomPixelsPerSecond,
             Math.Sign(e.Delta.Y), content);
