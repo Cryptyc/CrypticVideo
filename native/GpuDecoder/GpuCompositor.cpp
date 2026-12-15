@@ -507,7 +507,16 @@ float4 PSStack(VSOut i):SV_TARGET {
         original.a=combined;
     }
     if(kind>=1 && kind<=7) {
-        float y=dot(original.rgb,float3(.2126,.7152,.0722));
+        const bool hdr=Additional.y>.5;
+        const float3 weights=hdr?float3(.2627,.6780,.0593):float3(.2126,.7152,.0722);
+        float y=dot(original.rgb,weights);
+        if(hdr && (kind==4 || kind==6)) {
+            // eq changes the Y' plane; retain the original chroma.
+            float code=(y*876.0+64.0)/1023.0;
+            float result=kind==4?saturate((code-.5)*amount+.5):pow(saturate(code),1/max(.01,amount));
+            original.rgb+=((result*1023.0-64.0)/876.0-y).xxx;
+            return saturate(original);
+        }
         if(kind==1)original.rgb=lerp(original.rgb,y.xxx,saturate(amount));
         if(kind==2)original.rgb=lerp(original.rgb,Sepia(original.rgb),saturate(amount));
         if(kind==3)original.rgb*=exp2(amount);
@@ -664,6 +673,14 @@ float4 PSStack(VSOut i):SV_TARGET {
         float4 look=Polygon[0];
         float4 extra=Polygon[1];
         float3 rgb=original.rgb*exp2(look.x*amount);
+        if(Additional.y>.5) {
+            const float3 weights=float3(.2627,.6780,.0593);
+            float y=dot(rgb,weights);
+            float code=(y*876.0+64.0)/1023.0;
+            float adjusted=pow(saturate((code-.5)*lerp(1,look.y,amount)+.5),1/max(.01,lerp(1,look.w,amount)));
+            rgb=(rgb-y)*lerp(1,look.z,amount)+(adjusted*1023.0-64.0)/876.0;
+            return float4(saturate(rgb),original.a);
+        }
         rgb=(rgb-.5)*lerp(1,look.y,amount)+.5;
         float lum=dot(rgb,float3(.2126,.7152,.0722));
         rgb=lerp(lum.xxx,rgb,lerp(1,look.z,amount));
@@ -847,17 +864,24 @@ float3 HdrSourceSignal(float3 signal) {
     else light=HlgDisplayLinear(signal,Additional.z);
     return working==1?LinearPq(light):LinearHlg(light,Additional.z);
 }
+float4 PSHdrNormalize(VSOut i):SV_TARGET {
+    float4 source=LayerImage.Sample(LinearSampler,i.uv);
+    return float4(HdrSourceSignal(source.rgb),source.a);
+}
 float4 PSHdrDelivery(VSOut i):SV_TARGET {
     float3 base=BaseImage.Sample(LinearSampler,i.uv).rgb;
-    float2 sourceUV;
-    float alpha;
-    if(!DeliveryUV(i.uv,sourceUV,alpha))return float4(base,1);
+    float2 sourceUV=i.uv;
+    float alpha=1;
+    if(Operation.x>.5) {
+        // Adjustment operates on the already-composited working signal.
+        alpha=Transition.x==1?Transition.y*Transition.z:1;
+    } else if(!DeliveryUV(i.uv,sourceUV,alpha))return float4(base,1);
     float4 sourcePixel=LayerImage.Sample(LinearSampler,sourceUV);
     float3 top=HdrSourceSignal(sourcePixel.rgb);
-    // hue=s=0 is neutral Rec.2020 chroma, not linear-light luminance.
-    if(SpatialEffects.z>.5)top=dot(top,float3(.2627,.6780,.0593)).xxx;
-    float coverage=Operation.z>0?sourcePixel.a:1;
-    return float4(lerp(base,top,saturate(Grade.x)*alpha*coverage),1);
+    // Ordered source passes already applied the preset.
+    if(SpatialEffects.z>.5 && AdvancedColour.w<.5)
+        top=dot(top,float3(.2627,.6780,.0593)).xxx;
+    return float4(lerp(base,top,saturate(Grade.x)*alpha*sourcePixel.a),1);
 }
 // Viewer-only shoulder on absolute linear Rec.2020 light. Preserve RGB
 // ratios; scope and export textures remain untouched. Use the reported
@@ -1419,7 +1443,7 @@ class Compositor {
     ComPtr<IDXGISwapChain4> _hdrSwap;
     HWND _hdrWindow{};
     HMONITOR _hdrMonitor{};
-    ComPtr<ID3D11PixelShader> _hdrDisplayPs;
+    ComPtr<ID3D11PixelShader> _hdrDisplayPs,_hdrNormalizePs;
     float _hdrDisplayPeak=1.0f,_hdrSourcePeak=1.0f;
     ComPtr<ID3D11Buffer> _maskGeometry;
     ComPtr<ID3D11ShaderResourceView> _maskGeometryView;
@@ -1463,7 +1487,7 @@ class Compositor {
     std::array<RenderTexture, 4> _effectScratch;
     struct DeliveryScratch {
         std::array<RenderTexture,4> effects;
-        RenderTexture mask;
+        RenderTexture mask,normalized;
         int width{},height{};
     };
     std::array<DeliveryScratch,kMaxStages> _deliveryScratch;
@@ -2439,7 +2463,7 @@ class Compositor {
 
     void EnsureStackShader() {
         if(_stackPs)return;
-        if(_hdrProfile)throw std::runtime_error("Ordered effects are SDR only.");
+        if(_hdrProfile && !_deliveryMode)throw std::runtime_error("HDR effects require delivery rasters.");
         static const auto bytes=CompileShader("PSStack","ps_4_0");
         Check(_device->CreatePixelShader(bytes->GetBufferPointer(),bytes->GetBufferSize(),nullptr,&_stackPs),
             "Create ordered effect shader");
@@ -2452,6 +2476,7 @@ class Compositor {
         header[5].z=static_cast<float>(rasterWidth?rasterWidth:_width);
         header[5].w=static_cast<float>(rasterHeight?rasterHeight:_height);
         header[8].x=pixelScale;
+        header[8].y=_hdrProfile?1.0f:0.0f;
         header[9].w=mode; header[18]=effect;
         header[10]=look; header[11]=extra;
         _context->PSSetShader(_stackPs.Get(),nullptr,0);
@@ -2475,7 +2500,7 @@ class Compositor {
         const int effectHeight=delivery?deliveryScratch->height:_height;
         const float scale=delivery?pixelScale:effectWidth/960.0f;
         auto& scratch=delivery?deliveryScratch->effects:_effectScratch;
-        if(_hdrProfile || !input || (params.operation.y<0 && !delivery))
+        if((_hdrProfile && !delivery) || !input || (params.operation.y<0 && !delivery))
             throw std::runtime_error("Invalid ordered SDR effect stage.");
         EnsureStackShader();
         if(params.advancedColour.w!=1)throw std::runtime_error("Invalid ordered GPU flag.");
@@ -2523,15 +2548,16 @@ class Compositor {
             if(estimatedSamples>500000000ull)
                 throw std::runtime_error("Ordered GPU stack exceeds bounded shader work; use software rendering.");
         }
-        const uint64_t bytes=uint64_t(effectWidth)*effectHeight*4*required;
+        const uint64_t pixelBytes=_hdrProfile?8:4;
+        const uint64_t bytes=uint64_t(effectWidth)*effectHeight*pixelBytes*required;
         if(bytes>128ull*1024*1024)
             throw std::runtime_error("Ordered GPU effect scratch exceeds the available budget.");
         uint64_t additional=0;
         for(int k=0;k<required;k++)
-            if(!scratch[k].texture)additional+=uint64_t(effectWidth)*effectHeight*4;
+            if(!scratch[k].texture)additional+=uint64_t(effectWidth)*effectHeight*pixelBytes;
         CheckNewScratchBytes(additional);
         for(int k=0;k<required;k++)
-            if(!scratch[k].texture) InitTarget(scratch[k],false,DXGI_FORMAT_B8G8R8A8_UNORM,effectWidth,effectHeight);
+            if(!scratch[k].texture) InitTarget(scratch[k],false,_hdrProfile?DXGI_FORMAT_R16G16B16A16_FLOAT:DXGI_FORMAT_B8G8R8A8_UNORM,effectWidth,effectHeight);
         _effectScratchUsed=true;
         auto pass=[&](ID3D11ShaderResourceView* src,ID3D11ShaderResourceView* original,const RenderTexture& dst,const Float4& effect,float mode,const Float4& look,const Float4& extra) {
             DrawStackPass(src,original,dst,effect,mode,look,extra,delivery?effectWidth:0,delivery?effectHeight:0,delivery?scale:0);
@@ -2645,12 +2671,14 @@ class Compositor {
     }
 
     ID3D11ShaderResourceView* PrepareDeliveryRaster(const Source& source,const LayerConstants& params,
-        std::array<Float4,22> header,int count) {
-        if(_hdrProfile && params.advancedColour.w!=0)
-            throw std::runtime_error("HDR ordered source effects unsupported.");
-        const int width=source.exportWidth,height=source.exportHeight;
+        std::array<Float4,22> header,int count,ID3D11ShaderResourceView* base=nullptr) {
+        const int width=source.adjustment?_width:source.exportWidth,
+            height=source.adjustment?_height:source.exportHeight;
         const bool ordered=params.advancedColour.w>.5f;
-        if(!ordered && !count)return source.view.Get();
+        auto* original=source.adjustment?base:source.view.Get();
+        if(!original)throw std::runtime_error("Missing native delivery source.");
+        if(!ordered && !count)return original;
+        const bool normalize=_hdrProfile && !source.adjustment && source.hdrProfile!=_hdrProfile;
         // Stable size-keyed workspaces avoid reallocating on every layer of
         // every frame. All sizes share one hard resident scratch budget.
         DeliveryScratch* workspace=nullptr;
@@ -2660,6 +2688,7 @@ class Compositor {
             const uint64_t bytes=uint64_t(entry.width)*entry.height*(_hdrProfile?8:4);
             for(const auto& texture:entry.effects)if(texture.texture)resident+=bytes;
             if(entry.mask.texture)resident+=bytes;
+            if(entry.normalized.texture)resident+=bytes;
         }
         if(!workspace)for(auto& entry:_deliveryScratch)if(!entry.width) {
             workspace=&entry; entry.width=width; entry.height=height; break;
@@ -2668,6 +2697,7 @@ class Compositor {
         const uint64_t bytes=uint64_t(width)*height*(_hdrProfile?8:4);
         const int required=ordered?OrderedScratchRequired(params):0;
         uint64_t missing=count && !workspace->mask.texture?bytes:0;
+        if(normalize && !workspace->normalized.texture)missing+=bytes;
         for(int k=0;k<required;k++)if(!workspace->effects[k].texture)missing+=bytes;
         if(resident+missing>kDeliveryScratchBytes)
             throw std::runtime_error("Delivery source effects exceed aggregate scratch memory.");
@@ -2676,8 +2706,33 @@ class Compositor {
         viewport.Width=static_cast<float>(width); viewport.Height=static_cast<float>(height);
         viewport.MaxDepth=1;
         _context->RSSetViewports(1,&viewport);
-        auto* filtered=source.view.Get();
-        if(ordered) filtered=OrderedEffects(filtered,params,workspace,params.polygon[1].z);
+        if(normalize) {
+            if(!_hdrNormalizePs) {
+                static const auto code=CompileShader("PSHdrNormalize","ps_4_0");
+                Check(_device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&_hdrNormalizePs),
+                    "Create HDR source normalization shader");
+            }
+            if(!workspace->normalized.texture)
+                InitTarget(workspace->normalized,false,DXGI_FORMAT_R16G16B16A16_FLOAT,width,height);
+            std::array<Float4,22> conversion{};
+            conversion[8]=Float4{static_cast<float>(source.hdrProfile),static_cast<float>(_hdrProfile),
+                _hdrNominalPeak,_hdrSdrWhite};
+            _context->UpdateSubresource(_constants.Get(),0,nullptr,conversion.data(),0,0);
+            _context->PSSetConstantBuffers(0,1,_constants.GetAddressOf());
+            _context->PSSetSamplers(0,1,_sampler.GetAddressOf());
+            _context->PSSetShader(_hdrNormalizePs.Get(),nullptr,0);
+            _context->PSSetShaderResources(1,1,&original);
+            _context->OMSetRenderTargets(1,workspace->normalized.target.GetAddressOf(),nullptr);
+            _context->Draw(3,0);
+            ID3D11ShaderResourceView* empty=nullptr;
+            ID3D11RenderTargetView* target=nullptr;
+            _context->PSSetShaderResources(1,1,&empty);
+            _context->OMSetRenderTargets(1,&target,nullptr);
+            original=workspace->normalized.view.Get();
+        }
+        auto* filtered=original;
+        if(ordered) filtered=OrderedEffects(filtered,params,workspace,
+            source.adjustment?_width/960.0f:params.polygon[1].z);
         _effectScratchUsed=true;
         if(!count)return filtered;
         if(!workspace->mask.texture) {
@@ -2695,7 +2750,7 @@ class Compositor {
         _context->UpdateSubresource(_constants.Get(),0,nullptr,header.data(),0,0);
         _context->PSSetConstantBuffers(0,1,_constants.GetAddressOf());
         _context->PSSetSamplers(0,1,_sampler.GetAddressOf());
-        ID3D11ShaderResourceView* inputs[]={nullptr,filtered,nullptr,_maskGeometryView.Get(),source.view.Get()};
+        ID3D11ShaderResourceView* inputs[]={nullptr,filtered,nullptr,_maskGeometryView.Get(),original};
         _context->PSSetShaderResources(0,5,inputs);
         _context->OMSetRenderTargets(1,workspace->mask.target.GetAddressOf(),nullptr);
         _context->Draw(3,0);
@@ -2751,7 +2806,11 @@ class Compositor {
         for(int mask=0;mask<count;++mask)
             if(static_cast<int>(params.maskBank[mask].z)==1)header[5].y=1;
         auto* layerView=source.view.Get();
-        if(delivery) {
+        const bool hdrAdjustment=_hdrProfile && _deliveryMode && source.adjustment;
+        if(hdrAdjustment) {
+            layerView=PrepareDeliveryRaster(source,params,header,count,below.view.Get());
+            _context->RSSetViewports(1,&viewport);
+        } else if(delivery) {
             layerView=PrepareDeliveryRaster(source,params,header,count);
             _context->RSSetViewports(1,&viewport);
         } else if(params.advancedColour.w>.5f) {
@@ -2773,7 +2832,7 @@ class Compositor {
         auto* coverage=(_hdrProfile || delivery)?nullptr:PrepareMask(params,header,count);
         header[9].w=coverage?1.0f:0.0f;
         if(_hdrProfile && _deliveryMode)
-            header[8]=Float4{static_cast<float>(source.hdrProfile),static_cast<float>(_hdrProfile),
+            header[8]=Float4{static_cast<float>((hdrAdjustment || count || params.advancedColour.w>.5f)?_hdrProfile:source.hdrProfile),static_cast<float>(_hdrProfile),
                 _hdrNominalPeak,_hdrSdrWhite};
         _context->OMSetRenderTargets(1,output.target.GetAddressOf(),nullptr);
         _context->PSSetShader(_ps.Get(),nullptr,0);
@@ -2816,7 +2875,7 @@ public:
             for(int i=0;i<count;++i) {
                 int rw=rasters[i*2],rh=rasters[i*2+1];
                 if(rw==0 && rh==0) {
-                    if(profile)throw std::runtime_error("HDR delivery requires explicit source rasters.");
+                    if(profile && (!sourceProfiles || !paths[i] || *paths[i]))throw std::runtime_error("HDR delivery requires explicit source rasters.");
                     continue;
                 }
                 if(!paths[i] || !*paths[i] || rw<2 || rh<2 || rw>8192 || rh>8192 ||
@@ -2855,8 +2914,13 @@ public:
                 source->exportWidth=rasters[i*2]; source->exportHeight=rasters[i*2+1];
                 if(source->exportWidth)CheckNewScratchBytes(uint64_t(source->exportWidth)*source->exportHeight*4);
             }
-            if(_hdrProfile && (path.empty() || (path.size()>=4 && _wcsicmp(path.c_str()+path.size()-4,L".png")==0)))
-                throw std::runtime_error("HDR compositor accepts tagged video only.");
+            if(_hdrProfile && !sourceProfiles &&
+                (path.empty() || (path.size()>=4 && _wcsicmp(path.c_str()+path.size()-4,L".png")==0)))
+                throw std::runtime_error("Legacy HDR compositor accepts tagged video only.");
+            if(_hdrProfile && path.empty() && source->hdrProfile!=profile)
+                throw std::runtime_error("HDR adjustment must use the working transfer.");
+            if(_hdrProfile && path.size()>=4 && _wcsicmp(path.c_str()+path.size()-4,L".png")==0 && source->hdrProfile!=0)
+                throw std::runtime_error("HDR still path accepts SDR PNG only.");
             if(path.empty()) {
                 // Source-free adjustment clip. Shader uses accumulated
                 // image as its input. No decoder, no texture allocation.
@@ -3707,7 +3771,7 @@ public:
             // cannot lose its scratch budget to a newly admitted cache.
             int orderedRequired=0;
             for(int i=reuse+1;i<Count();++i)if(active[i] &&
-                layers[i].advancedColour.w>.5f && layers[i].operation.y!=-2 && !effectHits[i])
+                layers[i].advancedColour.w>.5f && layers[i].operation.y!=-2 && !(_hdrProfile && _deliveryMode) && !effectHits[i])
                 orderedRequired=std::max(orderedRequired,OrderedScratchRequired(layers[i]));
             if(orderedRequired) {
                 const uint64_t bytes=uint64_t(_width)*_height*4;
