@@ -1649,6 +1649,58 @@ Check("rendered flow witnesses preserve event boundaries and reject excess proof
     Expect(refused,"cut witnesses silently dropped beyond bounded proof capacity");
 });
 
+Check("flow parity witnesses retain stage and exact presentation-pair identity", () =>
+{
+    var proof=new FlowParityWitnesses();
+    for(int i=0;i<8;i++)
+    {
+        var packet=new byte[FlowParityWitnesses.WireBytes];
+        void Cut(int stage,double lower,double upper)
+        {
+            var p=packet.AsSpan(stage*FlowParityWitnesses.StageBytes,FlowParityWitnesses.StageBytes);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p,2);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p[4..],1);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(p[8..],BitConverter.DoubleToInt64Bits(lower));
+            System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(p[16..],BitConverter.DoubleToInt64Bits(upper));
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p[24..],2);
+        }
+        if(i>=1 && i<=6)Cut(0,i<4?.1:.2,i<4?.2:.3);
+        if(i>=2 && i<=5)Cut(1,.4,.5);
+        proof.Observe(i,packet);
+    }
+    Expect(proof.Merge(Array.Empty<long>(),8).SequenceEqual(Enumerable.Range(0,8).Select(i=>(long)i)),
+        "overlapping source or adjacent PTS cut identity lost");
+});
+
+Check("high precision CPU flow preserves endpoints and reconstructs translated low bits", () =>
+{
+    var raster=HighPrecisionOpticalFlow.Raster.From(96,96,"yuv444p10le");
+    var first=new ushort[raster.Samples];var second=new ushort[raster.Samples];
+    int pixels=96*96;
+    var random=new Random(147);
+    for(int i=0;i<pixels;i++)first[i]=(ushort)random.Next(128,896);
+    for(int i=pixels;i<first.Length;i++)first[i]=513;
+    for(int y=0;y<96;y++)for(int x=0;x<96;x++)
+        second[y*96+x]=first[y*96+Math.Max(0,x-8)];
+    Array.Fill(second,(ushort)513,pixels,second.Length-pixels);
+    var result=new ushort[raster.Samples];
+    var pair=new HighPrecisionOpticalFlow.Pair(first,second,raster,CancellationToken.None);
+    pair.Synthesize(0,result,CancellationToken.None);
+    Expect(result.SequenceEqual(first),"precision flow changed exact first frame");
+    pair.Synthesize(1,result,CancellationToken.None);
+    Expect(result.SequenceEqual(second),"precision flow changed exact second frame");
+    pair.Synthesize(.5,result,CancellationToken.None);
+    Expect(Math.Abs(result[48*96+48]-first[48*96+44])<=1 && result[pixels+48*96+48]==513,
+        "precision flow did not reconstruct translated luma/chroma without eight-bit quantization");
+    Array.Fill(first,(ushort)65);Array.Fill(second,(ushort)939);
+    var cut=new HighPrecisionOpticalFlow.Pair(first,second,raster,CancellationToken.None);
+    cut.Synthesize(.25,result,CancellationToken.None);
+    Expect(result.SequenceEqual(first),"high precision flow blended across a hard cut");
+    Expect(OpticalReversePreparation.ChunkFrames(3840,2160,8)>0 &&
+        (long)(OpticalReversePreparation.ChunkFrames(3840,2160,8)+1)*3840*2160*8<=OpticalReversePreparation.ReverseMemoryBytes,
+        "reverse chunk exceeds planned raster budget");
+});
+
 Check("tracking admission is retained until isolated worker retires", () =>
 {
     var admission=new GpuWorkloadAdmission();
