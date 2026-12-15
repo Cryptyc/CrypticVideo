@@ -87,6 +87,7 @@ public partial class MainWindow
                 _activeGpuFirstPlayback=false;
                 if (wasGpuFirst) StopOutdatedPlayback();
                 _embeddedHdrRetirement=RetireEmbeddedHdrAsync(view,surface);
+                _ = RefreshAfterHdrRetirementAsync(_embeddedHdrRetirement);
                 _nativeScopeSampleAvailable=false;
                 if (_videoScopes is { } scopes) { scopes.HdrNits=false; scopes.Reset(); }
                 RefreshProfessionalViewerTools();
@@ -110,6 +111,13 @@ public partial class MainWindow
             _embeddedHdr?.Invalidate();
             SetStatus("Native HDR viewer unavailable: "+ex.Message);
         }
+    }
+
+    private async Task RefreshAfterHdrRetirementAsync(Task retirement)
+    {
+        await retirement;
+        if (!_closing && ReferenceEquals(_embeddedHdrRetirement,retirement))
+            RefreshProfessionalViewerTools();
     }
 
     private static async Task RetireEmbeddedHdrAsync(NativeHdrMonitorView view,Grid surface)
