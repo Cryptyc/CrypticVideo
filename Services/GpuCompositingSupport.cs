@@ -17,6 +17,7 @@ internal static class GpuCompositingSupport
     private static int _unavailable;
 
     public static bool CanTry(RenderSequence sequence) =>
+        GpuWorkloadAdmission.Shared.NativeGpuAllowed &&
         OperatingSystem.IsWindows() &&
         (sequence.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709) ==
             VideoColourSpace.Rec709 &&
