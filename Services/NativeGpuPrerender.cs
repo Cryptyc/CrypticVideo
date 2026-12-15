@@ -20,12 +20,30 @@ internal static class NativeGpuPrerender
         string.Equals(Environment.GetEnvironmentVariable(OptInVariable), "1", StringComparison.Ordinal);
 
     internal const string HdrOptInVariable = "CRYPTICVIDEO_EXPERIMENTAL_HDR_PRERENDER";
-    internal const string HdrPolicyVersion = "main10-hdr-inspection-native-or-software-v2";
+    internal const string HdrPolicyVersion = "main10-hdr-inspection-native-or-software-v3";
     // HDR cache identity remains selected even when native admission is lost;
     // the canonical software encoder is still eligible.
     internal static bool HdrEnabled => Environment.GetEnvironmentVariable(OptInVariable)=="1" && NativeGpuExportService.Enabled &&
         Environment.GetEnvironmentVariable(HdrOptInVariable) == "1" &&
         Environment.GetEnvironmentVariable(NativeGpuExportService.HdrOptInVariable) == "1";
+
+    // Canonical HDR caching is independent of native eligibility. Preserve
+    // sliced automation, nested video, and temporal pre-roll exactly.
+    internal static bool CanCacheHdr(RenderSequence slice) =>
+        VideoColourManagement.Hdr(slice.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709) &&
+        Math.Abs(slice.Settings.AspectRatio-16d/9d)<=.001 && slice.FrameRate.IsValid &&
+        slice.DurationSeconds>0 && NativeGpuExportService.IsFrameAligned(slice.DurationSeconds,slice.FrameRate) &&
+        SequenceTimecode.VideoFrameCount(slice.DurationSeconds,slice.FrameRate)<=BackgroundPreviewCache.SegmentFrames;
+
+    private static RenderSequence VideoOnly(RenderSequence sequence) => sequence with
+    {
+        Clips=sequence.Clips.Where(c=>!c.IsAudio).Select(c=>c with
+        {
+            HasAudio=false,
+            NestedSequence=c.NestedSequence is {} nested?VideoOnly(nested):null
+        }).ToArray(),
+        VideoHistoryOrigin=sequence.VideoHistoryOrigin is {} origin?VideoOnly(origin):null
+    };
 
     internal static RenderSequence? HdrCandidate(RenderSequence slice)
     {
@@ -63,15 +81,16 @@ internal static class NativeGpuPrerender
     internal static async Task<string> RenderHdrAsync(BackgroundPreviewCache.Segment segment,
         string destination, long maximum, CancellationToken token)
     {
-        var candidate = HdrCandidate(segment.Slice);
-        if (!HdrEnabled || candidate is null || segment.Width <= 960)
-            throw new NotSupportedException("Native HDR inspection render is unavailable.");
+        if (!HdrEnabled || !CanCacheHdr(segment.Slice) || segment.Width <= 960)
+            throw new NotSupportedException("HDR inspection render is unavailable.");
+        var canonical=VideoOnly(segment.Slice);
+        var candidate=HdrCandidate(canonical);
         // The delivery service stages both encoder and mux files. Reserve
         // room for two bounded payloads and do not let cache pruning see
         // those staging files as completed tiles.
         var bitrate = Math.Clamp((int)(segment.Width * (long)segment.Height * 30 / 1000), 8000, 120000);
         var budget = maximum / 2;
-        if (budget < Math.Max(1024 * 1024, bitrate * 1000L / 8 * candidate.DurationSeconds * 2))
+        if (budget < Math.Max(1024 * 1024, bitrate * 1000L / 8 * canonical.DurationSeconds * 2))
             throw new IOException("Insufficient staging budget for HDR intermediate.");
         var folder = Path.Combine(Path.GetDirectoryName(destination)!, ".hdr-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(folder);
@@ -80,10 +99,11 @@ internal static class NativeGpuPrerender
             var staged = Path.Combine(folder, "tile.mp4");
             var settings = new ExportSettings(staged, "auto", segment.Width, segment.Height, bitrate,
                 Codec: ExportVideoCodec.Hevc, Mode: ExportEncoderMode.HardwareOnly,
-                OutputColour: candidate.ColourSettings!.WorkingSpace);
+                OutputColour: canonical.ColourSettings!.WorkingSpace);
             var codec="hevc-main10";
             try
             {
+                if(candidate is null)throw new NotSupportedException("Canonical HDR graph requires software preparation.");
                 await NativeGpuExportService.RenderAsync(candidate, settings, null, token,
                     maximumVideoBytes: budget).ConfigureAwait(false);
             }
@@ -94,7 +114,7 @@ internal static class NativeGpuPrerender
                 token.ThrowIfCancellationRequested();
                 DiagnosticsLog.LogIgnored("HDR tile native fallback",ex);
                 if(File.Exists(staged))File.Delete(staged);
-                await RenderSoftwareHdrTileAsync(candidate,settings,staged,budget,token).ConfigureAwait(false);
+                await RenderSoftwareHdrTileAsync(canonical,settings with {Mode=ExportEncoderMode.SoftwareOnly},staged,budget,token).ConfigureAwait(false);
                 codec="hevc-main10-software";
             }
             token.ThrowIfCancellationRequested();
@@ -153,8 +173,19 @@ internal static class NativeGpuPrerender
                 throw new IOException("Software HDR tile exceeded disk allowance.");
             var count=NativeGpuExportService.FrameCount(sequence);
             await NativeGpuExportService.ValidateContainerAsync(sequence,settings,destination,count,null,token).ConfigureAwait(false);
+            // This encoder consumes the canonical software graph itself,
+            // not an independently lowered native graph. Check quantization
+            // at distributed samples even if complex automation exceeds the
+            // native parity sampler's structural budget.
+            long[] samples;
+            try {samples=NativeGpuExportService.ParityFrames(sequence,settings.Width,settings.Height);}
+            catch(NotSupportedException)
+            {
+                samples=Enumerable.Range(0,Math.Min(12,checked((int)count)))
+                    .Select(i=>i*(count-1)/Math.Max(1,Math.Min(12,count)-1)).Distinct().ToArray();
+            }
             await NativeGpuExportService.ValidateParityAsync(sequence,settings,destination,script,
-                NativeGpuExportService.ParityFrames(sequence,settings.Width,settings.Height),token).ConfigureAwait(false);
+                samples,token).ConfigureAwait(false);
         }
         finally {if(File.Exists(script))File.Delete(script);}
     }
