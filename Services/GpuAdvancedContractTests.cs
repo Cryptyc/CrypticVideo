@@ -451,12 +451,50 @@ internal static class GpuAdvancedContractTests
                     monitor.Layers[0].DeliveryGeometry is not null &&
                     Equals(monitor.Layers[0].DeliveryGeometry, delivery.Layers[0].DeliveryGeometry),
                     "HDR monitor uses the delivery source raster");
-                var frame = monitor.Evaluate(0);
-                var output = delivery.EvaluateExport(0, sequence.FrameRate);
-                Require(frame.Times.SequenceEqual(output.Times) &&
-                    frame.Layers[0].Operation.Y == output.Layers[0].Operation.Y &&
-                    frame.Layers[0].Operation.Y == -2,
+                var monitorFrame = monitor.Evaluate(0);
+                var deliveryFrame = delivery.EvaluateExport(0, sequence.FrameRate);
+                Require(monitorFrame.Times.SequenceEqual(deliveryFrame.Times) &&
+                    monitorFrame.Layers[0].Operation.Y == deliveryFrame.Layers[0].Operation.Y &&
+                    monitorFrame.Layers[0].Operation.Y == -2,
                     "HDR monitor evaluates the same frame and raster operation as delivery");
+                var hdrGraded=clip with {Effects=new ClipEffects(
+                    Grade:new ColorGrade(Enabled:true,Exposure:.25,Saturation:.8),
+                    EffectStack:new[]{StackEffectRules.Create(StackEffectKind.Grayscale)})};
+                var gradedSequence=Sequence(hdrGraded) with {ColourSettings=sequence.ColourSettings};
+                var gradedPlan=GpuCompositePlan.BuildHdrMonitor(gradedSequence,new[]{asset},1920,1080);
+                Require(gradedPlan.Layers[0].OrderedEffects,"HDR delivery retains ordered grade and effect stages");
+                var hdrAdjustment=adjustment with {Effects=new ClipEffects(
+                    Grade:new ColorGrade(Enabled:true,Saturation:.75)),
+                    Keyframes=Array.Empty<ClipKeyframe>(),VideoTransition=VideoTransitionKind.None,
+                    VideoFadeIn=0,VideoFadeOut=0,TrackIndex=0};
+                var adjustedSequence=Sequence(clip with {TrackIndex=2},hdrAdjustment) with
+                    {ColourSettings=sequence.ColourSettings};
+                var adjustedPlan=GpuCompositePlan.BuildHdrMonitor(adjustedSequence,new[]{asset},1920,1080);
+                Require(adjustedPlan.Layers.Any(l=>l.IsAdjustment && l.OrderedEffects) &&
+                    adjustedPlan.SourcePaths.Any(p=>p==""),"HDR adjustment is source-free and ordered");
+                var wrapper=clip with {SourcePath="",NestedSequence=sequence,Effects=new ClipEffects(),
+                    Keyframes=Array.Empty<ClipKeyframe>(),SourceIn=0,Start=0,Duration=sequence.DurationSeconds};
+                var wrapped=Sequence(wrapper) with {ColourSettings=sequence.ColourSettings};
+                Require(ReferenceEquals(NativeHdrNestedPlan.Flatten(wrapped),sequence),
+                    "Neutral nested wrapper preserves the original video snapshot");
+                bool nestedRejected=false;
+                try { NativeHdrNestedPlan.Flatten(Sequence(wrapper,clip) with {ColourSettings=sequence.ColourSettings}); }
+                catch(NotSupportedException) { nestedRejected=true; }
+                Require(nestedRejected,"Nested sibling compositing cannot be flattened");
+                Require(NativeHdrQualityPolicy.Select(sequence,PreviewResolutionMode.Performance)==(960,540),
+                    "HDR performance mode uses the bounded preview raster");
+                var alphaGraph=ClipIntermediateRender.Graph(new ClipIntermediateRender.Window(sequence,0,
+                    (int)Math.Round(sequence.DurationSeconds*sequence.FramesPerSecond),0),1920);
+                Require(alphaGraph.Contains("mergeplanes",StringComparison.Ordinal) &&
+                    alphaGraph.Contains("yuva444p10le",StringComparison.Ordinal),
+                    "Independent HDR alpha graph preserves working transfer and coverage");
+                byte[] alphaExpected={0,2,0,2,0,2,0,2};
+                byte[] alphaActual={0,2,0,2,0,2,0,2};
+                Require(HdrScopeMath.PassesTenBitAlphaParity(alphaExpected,alphaActual,1,1),
+                    "Identical HDR colour and alpha pass parity");
+                alphaActual[6]=8;
+                Require(!HdrScopeMath.PassesTenBitAlphaParity(alphaExpected,alphaActual,1,1),
+                    "HDR alpha mismatch must fail parity");
                 bool mismatchRejected=false;
                 try { GpuCompositePlan.BuildHdrMonitor(sequence, new[]{new MediaAsset {
                     FilePath=hdrPath, HasVideo=true, Width=1920, Height=1080,
