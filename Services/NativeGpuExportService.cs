@@ -849,6 +849,8 @@ internal static class NativeGpuExportService
         var select = Select(frames, sequence.FrameRate,format);
         // Reference is the production output graph at the requested delivery
         // resolution and YUV420p, not the 960x540 viewer or a rebased slice.
+        await using var reverse=await OpticalReversePreparation.PrepareAsync(sequence,token).ConfigureAwait(false);
+        sequence=reverse.Sequence;
         var graph = TimelineRenderService.BuildFilterGraph(sequence, settings,
             includeAudio: false);
         await File.WriteAllTextAsync(script,
