@@ -972,6 +972,11 @@ internal static class TimelineRenderService
         token.ThrowIfCancellationRequested();
         var available = await DetectEncodersAsync(token);
         var candidates = ExportProfiles.Candidates(settings, available);
+        if (!GpuWorkloadAdmission.Shared.NativeGpuAllowed)
+        {
+            candidates = candidates.Where(e => !ExportProfiles.NeedsProbe(e.Name)).ToArray();
+            if (candidates.Count == 0) GpuWorkloadAdmission.Shared.RequireNativeGpu();
+        }
         if (candidates.Count == 0)
             throw new InvalidOperationException(settings.Mode switch
             {
@@ -989,6 +994,13 @@ internal static class TimelineRenderService
         {
             token.ThrowIfCancellationRequested();
             var candidate = candidates[index];
+            // Quarantine may occur while a preceding attempt is draining.
+            if (ExportProfiles.NeedsProbe(candidate.Name) &&
+                !GpuWorkloadAdmission.Shared.NativeGpuAllowed)
+            {
+                lastFailure = GpuWorkloadAdmission.Shared.NativeQuarantineReason;
+                continue;
+            }
             if (ExportProfiles.NeedsProbe(candidate.Name))
             {
                 progress?.Report(new RenderProgress(0,
@@ -1007,6 +1019,8 @@ internal static class TimelineRenderService
 
             try
             {
+                if (ExportProfiles.NeedsProbe(candidate.Name))
+                    GpuWorkloadAdmission.Shared.RequireNativeGpu();
                 progress?.Report(new RenderProgress(0,
                     $"Encoding with {candidate.Label}" +
                     (index == 0 ? "…" : " (fallback)…")));
