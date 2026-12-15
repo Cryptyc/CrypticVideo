@@ -19,9 +19,8 @@ internal sealed class NativeCachePlayback : IDisposable
 
     internal bool UsesSoftwareFallback => _spans.Any(s => s.Plan is null);
 
-    internal GpuCompositePlan? PlanAt(double time)
+    internal Span? SpanAtFrame(long frame)
     {
-        var frame = SequenceTimecode.FrameAt(Math.Max(0, time), _rate);
         int lo = 0, hi = _spans.Length - 1;
         while (lo <= hi)
         {
@@ -29,9 +28,15 @@ internal sealed class NativeCachePlayback : IDisposable
             var span = _spans[mid];
             if (frame < span.First) hi = mid - 1;
             else if (frame >= span.End) lo = mid + 1;
-            else return span.Plan;
+            else return span;
         }
-        return frame < _spans[0].First ? _spans[0].Plan : _spans[^1].Plan;
+        return null;
+    }
+
+    internal GpuCompositePlan? PlanAt(double time)
+    {
+        var frame = SequenceTimecode.FrameAt(Math.Max(0, time), _rate);
+        return SpanAtFrame(frame)?.Plan;
     }
     internal (GpuCompositePlan Plan, double Boundary)? UpcomingBoundary(double time)
     {
