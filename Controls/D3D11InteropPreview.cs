@@ -112,8 +112,14 @@ internal sealed class D3D11InteropPreview : Control
     /// <summary>Enable or retry the GPU interop test without changing playback.</summary>
     public async Task<bool> StartAsync()
     {
+        if (!GpuWorkloadAdmission.Shared.NativeGpuAllowed)
+        {
+            Fail("Native GPU work quarantined until editor restart.");
+            return false;
+        }
         if (_ready) return true;
         await _teardown;
+        if (!GpuWorkloadAdmission.Shared.NativeGpuAllowed) return false;
         var generation = ++_generation;
         IsVisible = true;
         if (!OperatingSystem.IsWindows())
