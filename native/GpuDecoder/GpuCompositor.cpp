@@ -3959,7 +3959,7 @@ public:
             _identityFresh.fill(false);
             for(int i=0;i<Count();++i) {
                 auto& source=*_sources[i];
-                source.flowActive=false;
+                source.flowActive=false;source.flowSingle=false;
                 if(!active[i] || layers[i].additional.w<3 || MemoryPressured())source.DropFlow();
             }
             for(int i=0;i<Count();++i)if(active[i]) {
@@ -4106,7 +4106,7 @@ public:
                     const double n=timing.x,d=timing.y;
                     float phase=timing.z;
                     const float strength=blurMode?timing.z:0;
-                    if(layers[i].additional.w>5 || !std::isfinite(timing.w) || timing.w<0 || timing.w>2)
+                    if((layers[i].additional.w!=3 && !bracketMode) || !std::isfinite(timing.w) || timing.w<0 || timing.w>2)
                         throw std::runtime_error("Invalid optical flow mode or exposure.");
                     const int flowWidth=source.exportWidth?source.exportWidth:_width;
                     const int flowHeight=source.exportHeight?source.exportHeight:_height;
