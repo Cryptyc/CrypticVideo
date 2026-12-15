@@ -60,6 +60,8 @@ void __cdecl cv_gpu_close(void*) noexcept;
 bool __cdecl cv_gpu_pool_info(void*,LUID,uint64_t*) noexcept;
 bool __cdecl cv_gpu_prepare_reuse(void*) noexcept;
 bool __cdecl cv_gpu_prepare_handoff(void*) noexcept;
+int __cdecl cv_gpu_prepare_boundary(void*,double,int) noexcept;
+bool __cdecl cv_gpu_decoder_adapter(void*,LUID*) noexcept;
 double __cdecl cv_gpu_input_wait_ms(void*) noexcept;
 }
 namespace {
@@ -1135,6 +1137,44 @@ struct Source {
     Source(const Source&) = delete;
     Source& operator=(const Source&) = delete;
     Source() = default;
+};
+// Only persistent video decoders and their own conversion surfaces.
+// No secondary compositor, shader pipeline, render targets or scope resources.
+struct DecoderReservation {
+    int width,height;
+    uint64_t bytes{};
+    std::vector<std::unique_ptr<Source>> sources;
+    DecoderReservation(int w,int h):width(w),height(h) {
+        if(w<2 || h<2 || w>3840 || h>2160 || (w&1) || (h&1))
+            throw std::runtime_error("Invalid decoder reservation dimensions.");
+    }
+    void Add(const wchar_t* path,double time,int strict) {
+        if(!path || !*path || sources.size()>=kMaxDecoders || !std::isfinite(time))
+            throw std::runtime_error("Invalid decoder reservation source.");
+        auto source=std::make_unique<Source>();
+        source->path=path;
+        const auto file=Identify(source->path);
+        if(!file.valid || cv_gpu_open_compositor(path,width,height,&source->decoder)!=0)
+            throw std::runtime_error("Cannot open reserved video decoder.");
+        LUID adapter{};uint64_t estimate{};
+        if(!cv_gpu_decoder_adapter(source->decoder,&adapter) ||
+           !cv_gpu_pool_info(source->decoder,adapter,&estimate) ||
+           estimate>1024ull*1024*1024-bytes)
+            throw std::runtime_error("Decoder reservation exceeds GPU memory budget.");
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+        for(;;) {
+            auto status=cv_gpu_prepare_boundary(source->decoder,time,strict);
+            if(status==0)break;
+            if(status!=1 || std::chrono::steady_clock::now()>=deadline)
+                throw std::runtime_error("Cannot prepare reserved decoder boundary frame.");
+            Sleep(10);
+        }
+        if(!file.Matches(Identify(source->path)) || !cv_gpu_prepare_handoff(source->decoder))
+            throw std::runtime_error("Reserved decoder identity or fence changed.");
+        source->decoderKey={file,adapter,width,height};
+        bytes+=estimate;
+        sources.push_back(std::move(source));
+    }
 };
 struct RenderTexture {
     ComPtr<ID3D11Texture2D> texture;
@@ -2827,7 +2867,8 @@ public:
     // Serialized render-worker operation. Build all new identities before
     // transferring any old source ownership. Retain compatible decoders;
     // new media opens lazily in Render under its existing memory budget.
-    int RebindSources(const wchar_t* const* paths,int count,Compositor* prepared=nullptr) {
+    int RebindSources(const wchar_t* const* paths,int count,Compositor* prepared=nullptr,
+        DecoderReservation* reservation=nullptr) {
         if(!_poolHealthy || _hdrProfile || _transparent || _exportEncoder || _pngEncoder ||
            !paths || count<1 || count>kMaxStages)
             throw std::runtime_error("Invalid rolling SDR source plan.");
@@ -2862,19 +2903,24 @@ public:
         // Consume a private, completed lookahead session directly. Its
         // decoder leases cannot be evicted by the process-wide idle pool.
         // No warm device is used concurrently with this transfer.
-        if(prepared && prepared!=this && prepared->_poolHealthy &&
+        auto* candidates=reservation && reservation->width==_width && reservation->height==_height
+            ? &reservation->sources : nullptr;
+        if(!candidates && prepared && prepared!=this && prepared->_poolHealthy &&
            !prepared->_hdrProfile && prepared->_width==_width && prepared->_height==_height &&
-           prepared->_device->GetDeviceRemovedReason()==S_OK && !MemoryPressured()) {
+           prepared->_device->GetDeviceRemovedReason()==S_OK)
+            candidates=&prepared->_sources;
+        if(candidates && !MemoryPressured()) {
             for(int i=0;i<count;++i) {
                 // A matching topology does not imply a resident decoder.
                 // Adopt a reservation into a reused but reclaimed source too.
                 auto* source=reuse[i]>=0?_sources[reuse[i]].get():next[i].get();
                 if(!source || source->adjustment || source->still || source->decoder)continue;
                 const DecoderKey key{Identify(source->path),_adapterId,_width,_height};
-                for(auto& candidate:prepared->_sources) {
+                for(auto& candidate:*candidates) {
                     if(!candidate->decoder || candidate->acquired ||
                        !candidate->decoderKey.Matches(key) ||
-                       _wcsicmp(candidate->path.c_str(),source->path.c_str())!=0)continue;
+                       _wcsicmp(candidate->path.c_str(),source->path.c_str())!=0 ||
+                       !cv_gpu_pool_info(candidate->decoder,_adapterId,nullptr))continue;
                     candidate->view.Reset();candidate->mutex.Reset();candidate->texture.Reset();
                     source->decoder=candidate->decoder;candidate->decoder=nullptr;
                     source->decoderKey=key;
@@ -3642,7 +3688,8 @@ __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
     // ABI 12 adds explicit ring successor indices to mask vertices.
     // ABI 15 adds ordered raster effect opcodes and the AdvancedColour.w flag.
     // ABI 20 adds strict cached PTS (Additional.w == 2) and reclaimed-source handoff.
-    return 20;
+    // ABI 21 adds lightweight decoder-only reservations.
+    return 21;
 }
 static int OpenComposite(const wchar_t* const* paths,int count,int width,int height,int profile,void** result,bool transparent=false) noexcept {
     if(!result) return -1;
@@ -3704,6 +3751,26 @@ __declspec(dllexport) int __cdecl cv_composite_rebind_prepared(
     if(!handle || !prepared || handle==prepared)return -1;
     auto* c=reinterpret_cast<Compositor*>(handle);
     try {return c->RebindSources(paths,count,reinterpret_cast<Compositor*>(prepared));}
+    catch(const std::exception& ex) {c->InvalidatePool();c->SetError(ex);return -1;}
+    catch(...) {c->InvalidatePool();return -1;}
+}
+__declspec(dllexport) void* __cdecl cv_reservation_open(int width,int height) noexcept {
+    try {return new DecoderReservation(width,height);} catch(...) {return nullptr;}
+}
+__declspec(dllexport) int __cdecl cv_reservation_add(void* handle,const wchar_t* path,
+    double time,int strict) noexcept {
+    if(!handle)return -1;
+    try {reinterpret_cast<DecoderReservation*>(handle)->Add(path,time,strict);return 0;}
+    catch(...) {return -1;}
+}
+__declspec(dllexport) void __cdecl cv_reservation_close(void* handle) noexcept {
+    delete reinterpret_cast<DecoderReservation*>(handle);
+}
+__declspec(dllexport) int __cdecl cv_composite_rebind_reservation(
+    void* handle,const wchar_t* const* paths,int count,void* reservation) noexcept {
+    if(!handle || !reservation)return -1;
+    auto* c=reinterpret_cast<Compositor*>(handle);
+    try {return c->RebindSources(paths,count,nullptr,reinterpret_cast<DecoderReservation*>(reservation));}
     catch(const std::exception& ex) {c->InvalidatePool();c->SetError(ex);return -1;}
     catch(...) {c->InvalidatePool();return -1;}
 }
