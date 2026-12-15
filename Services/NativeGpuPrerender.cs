@@ -218,7 +218,7 @@ internal static class NativeGpuPrerender
                 (c.TimeRemap.Enabled && (!GpuOpticalFlowTiming.Enabled || c.TimeRemap.FrameInterpolation!=TimeRemapInterpolation.OpticalFlow)) ||
                 !string.IsNullOrEmpty(c.PreviewVideoPath) ||
                 (!c.IsAdjustmentLayer && (c.SourcePath.StartsWith(@"\\", StringComparison.Ordinal) ||
-                    !NativeGpuExportService.IsFrameAligned(c.SourceIn, slice.FrameRate))) ||
+                    (!GpuOpticalFlowTiming.WantsFlow(c) && !NativeGpuExportService.IsFrameAligned(c.SourceIn, slice.FrameRate)))) ||
                 !NativeGpuExportService.IsFrameAligned(c.Start, slice.FrameRate) ||
                 !NativeGpuExportService.IsFrameAligned(c.Duration, slice.FrameRate) ||
                 c.VideoFadeLead > 1e-8 || c.VideoTransition != VideoTransitionKind.None ||
@@ -269,11 +269,10 @@ internal static class NativeGpuPrerender
                 if (!asset.HasVideo || asset.ColourInfo is not
                     { BitDepth: 8, FullRange: false, Rgb: false, Profile: VideoColourSpace.Rec709 } ||
                     asset.PixelFormat is not ("yuv420p" or "nv12") ||
-                    asset.RotationDegrees != 0 || asset.VariableFrameCadence == true ||
-                    !double.IsFinite(asset.FramesPerSecond) ||
-                    !double.IsFinite(asset.NominalFramesPerSecond) ||
-                    Math.Abs(asset.FramesPerSecond - candidate.FramesPerSecond) > .001 ||
-                    Math.Abs(asset.NominalFramesPerSecond - candidate.FramesPerSecond) > .001)
+                    asset.RotationDegrees != 0 ||
+                    (!NativeGpuExportService.HasExactVideoCadence(asset,candidate.FrameRate) &&
+                        !(GpuOpticalFlowTiming.Enabled && candidate.Clips.Where(c=>!c.IsAdjustmentLayer &&
+                            string.Equals(c.SourcePath,path,StringComparison.OrdinalIgnoreCase)).All(GpuOpticalFlowTiming.WantsFlow))))
                     throw new NotSupportedException("Native pre-render requires matching unrotated 8-bit Rec.709 video.");
                 assets.Add(asset);
             }
