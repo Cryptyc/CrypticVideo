@@ -14,10 +14,11 @@ internal sealed class CacheSingleFlight<T>
         internal int Waiters;
         internal bool Done;
         internal Task? CancelTask;
+        internal readonly TaskCompletionSource<bool> Retired = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
     internal async Task<T> RunAsync(string key, Func<CancellationToken, Task<T>> worker,
-        CancellationToken token)
+        CancellationToken token, bool waitForRetiredWorker = false)
     {
         token.ThrowIfCancellationRequested();
         Flight flight;
@@ -32,6 +33,7 @@ internal sealed class CacheSingleFlight<T>
         try { return await flight.Completion.Task.WaitAsync(token).ConfigureAwait(false); }
         finally
         {
+            Task? retirement = null;
             lock (_gate)
             {
                 if (--flight.Waiters == 0 && !flight.Done)
@@ -41,8 +43,13 @@ internal sealed class CacheSingleFlight<T>
                     // CancelAsync signals synchronously but runs callbacks
                     // outside this lock. Disposal waits for those callbacks.
                     flight.CancelTask = flight.Stop.CancelAsync();
+                    if (waitForRetiredWorker) retirement = flight.Retired.Task;
                 }
             }
+            // Timeline admission retains the decoder slot until the last
+            // cancelled flight has actually stopped, not merely until its
+            // waiter has returned. Other cache callers keep the original policy.
+            if (retirement is not null) await retirement.ConfigureAwait(false);
         }
     }
 
@@ -74,6 +81,10 @@ internal sealed class CacheSingleFlight<T>
 
         try { if (cancellation is not null) await cancellation.ConfigureAwait(false); }
         catch (Exception ex) { DiagnosticsLog.LogIgnored("Cache flight cancellation", ex); }
-        finally { flight.Stop.Dispose(); }
+        finally
+        {
+            flight.Stop.Dispose();
+            flight.Retired.TrySetResult(true);
+        }
     }
 }

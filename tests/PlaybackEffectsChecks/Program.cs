@@ -2225,6 +2225,26 @@ Check("structural timeline edits preserve unaffected lane snapshots", () =>
     Expect(index.EndTime() == 0 && index.Visible(0, 2000).Count == 0, "reset retained clips");
 });
 
+Check("timeline cancelled single-flight waiter holds slot until worker retirement", () =>
+{
+    var flight = new CacheSingleFlight<int>();
+    var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var stopped = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+    using var cancel = new CancellationTokenSource();
+    var pending = flight.RunAsync("timeline", async token =>
+    {
+        started.TrySetResult(true);
+        return await stopped.Task;
+    }, cancel.Token, waitForRetiredWorker: true);
+    Expect(started.Task.Wait(5000), "worker did not start");
+    cancel.Cancel();
+    Expect(!pending.IsCompleted, "cancelled waiter returned before retirement");
+    stopped.TrySetResult(1);
+    try { pending.Wait(TimeSpan.FromSeconds(5)); }
+    catch (AggregateException ex) when (ex.InnerException is OperationCanceledException) { }
+    Expect(pending.IsCanceled, "cancelled waiter failed to retire");
+});
+
 Check("timeline media admission retains other lanes and cancels obsolete active requests", () =>
 {
     var callbacks = new System.Collections.Concurrent.ConcurrentQueue<Action>();
