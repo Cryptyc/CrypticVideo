@@ -227,9 +227,9 @@ public partial class MainWindow : Window
                 DisplayFrame(frame);
             }).GetTask();
         };
-        _compositePlayer.GpuFrameDue += (generation, time) =>
+        _compositePlayer.GpuFrameDeadlineDue += (generation, time, deadline) =>
             Dispatcher.UIThread.InvokeAsync<Task<bool>>(() =>
-                PresentGpuFirstFrameAsync(generation, time)).GetTask().Unwrap();
+                PresentGpuFirstFrameAsync(generation, time, deadline)).GetTask().Unwrap();
         _compositePlayer.SegmentFinished += (generation, end) =>
             Dispatcher.UIThread.Post(() => OnSegmentFinished(generation, end));
         _compositePlayer.PlaybackFailed += (generation, message) =>
