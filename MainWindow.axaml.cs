@@ -299,6 +299,9 @@ public partial class MainWindow : Window
         Closed += (_, _) =>
         {
             _closing = true;
+            _clipIntermediateCancel?.Cancel();
+            _nativeCachePlaybackCancel?.Cancel();
+            ReleaseClipIntermediates();
             _audioStemExport?.Cancel();
             CancelProjectResourceJobs();
             _matchFrameCancel?.Cancel();
@@ -339,7 +342,7 @@ public partial class MainWindow : Window
             if (_nativeGpuSurface is not null)
                 _ = _nativeGpuSurface.StopAsync();
             if (_gpuCompositeSurface is not null)
-                _ = _gpuCompositeSurface.StopAsync();
+                _ = StopGpuCompositingAsync();
             _motionTemplateWindow?.Close();
             _effectPresetsWindow?.Close();
         _transitionLibraryWindow?.Close();
@@ -477,6 +480,13 @@ public partial class MainWindow : Window
 
     private void RefreshRenderAfterEdit(TimelineEditImpact? selective = null)
     {
+        if (_clipIntermediates.Count != 0)
+        {
+            // Reconcile against the canonical edit, not temporary FX bypass.
+            // Compatible static clips keep their rendered source interval.
+            _ = ApplyClipIntermediates(CapturePreviewSequence(canonical: true));
+            InvalidateRenderCacheStills();
+        }
         CancelRenderCachePlanning();
         var activeSequence = _project.ActiveSequence;
         var normalizedRegions = ManualPrerenderRange.Normalize(activeSequence.PrerenderRegions,
@@ -2271,7 +2281,7 @@ public partial class MainWindow : Window
     private RenderSequence CapturePreviewSequence(bool canonical)
     {
         var source = TimelineRenderService.Capture(_project);
-        if (!canonical) source = ApplyViewerEffectBypass(source);
+        if (!canonical) source = ApplyViewerEffectBypass(ApplyClipIntermediates(source));
         if (_proxyMode == ProxyMode.Off) return source;
         var paths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var media in _project.Media)
@@ -2401,7 +2411,7 @@ public partial class MainWindow : Window
                 _gpuCompositeSurface?.IsReady == true)
             {
                 _gpuCompositeSurface.ConfigureQuality(
-                    _gpuCompositePlan.PreparedByFfmpeg
+                    (_nativeCachePlayback is not null || _gpuCompositePlan.PreparedByFfmpeg)
                         ? _gpuPreparedMonitorHighQuality
                             ? PreviewResolutionMode.Balanced
                             : PreviewResolutionMode.Performance
@@ -2448,6 +2458,8 @@ public partial class MainWindow : Window
             // decoder has emitted its last few buffered frames.
             var graphRevision = _revision;
             _activeGpuFirstPlayback = HasEligibleGpuFirstPlan();
+            var hybrid = _activeGpuFirstPlayback && _nativeCachePlayback?.UsesSoftwareFallback == true
+                ? _nativeCachePlayback : null;
             // Cancel an older graph-fingerprinting task *before* releasing
             // cache pressure or starting the new playback generation. The
             // future debounce does not own this earlier task's completion.
@@ -2473,15 +2485,15 @@ public partial class MainWindow : Window
                 _stillCache.Clear();
                 _videoScopes?.Reset();
                 _lastScopeFrame = -1;
-                if (_viewerImage is not null) _viewerImage.IsVisible = false;
+                if (hybrid is null && _viewerImage is not null) _viewerImage.IsVisible = false;
             }
             else
                 RequestRenderCacheSchedule();
 
             _activePlaybackGeneration = _compositePlayer.Play(sequence,
-                playbackStart, _decodeMode, gpuFirst: _activeGpuFirstPlayback,
+                playbackStart, _decodeMode, gpuFirst: _activeGpuFirstPlayback && hybrid is null,
                 endAt: _professionalTrimPlaybackEnd, streamVst3: streamVst3,
-                loop: _professionalTrimPlaybackEnd.HasValue);
+                loop: _professionalTrimPlaybackEnd.HasValue, rolling: hybrid);
             if (_professionalTrimPlaybackEnd.HasValue)
                 _professionalTrimLoopStarted?.Invoke(_activePlaybackGeneration, qualityStart);
             _activePlaybackRevision = graphRevision;
@@ -2490,12 +2502,16 @@ public partial class MainWindow : Window
             _activePlaybackVideoSequence = captured;
             _activePlaybackAudioIdentity = null;
             _playbackVideoStale = false;
-            _previewBackendLabel = _activeGpuFirstPlayback
+            _previewBackendLabel = hybrid is not null
+                ? "Rolling GPU/software • audio master • software only in fallback spans"
+                : _activeGpuFirstPlayback
                 ? "GPU-first • D3D11VA/HLSL • audio master • no CPU video pipe"
                 : "Buffering FFmpeg composite preview • continuous audio clock";
             if (_viewerDetail is not null)
                 _viewerDetail.Text = _previewBackendLabel;
-            SetStatus(_activeGpuFirstPlayback
+            SetStatus(hybrid is not null
+                ? "Rolling playback: native spans use timestamp-only video; software decodes fallback spans."
+                : _activeGpuFirstPlayback
                 ? "GPU-first playback: native GPU frames driven directly by the mixed-audio clock."
                 : $"Buffering continuous FFmpeg preview at {_project.PlayheadSeconds:0.00}s…");
         }
@@ -2577,6 +2593,13 @@ public partial class MainWindow : Window
         string? fallbackReason)
     {
         if (_closing || generation != _activePlaybackGeneration) return;
+        if (_activeGpuFirstPlayback && _nativeCachePlayback?.UsesSoftwareFallback == true)
+        {
+            // Producer runs ahead of presentation. Its software backend
+            // notification describes only a fallback span, not the viewer
+            // backend for the entire rolling schedule.
+            return;
+        }
         SetViewerPreviewFeedback(backend switch
         {
             VideoDecodeBackend.CachedPreview => "Playing · cached preview",
@@ -2687,7 +2710,7 @@ public partial class MainWindow : Window
             return;
         // An already-dispatched software still must not repopulate the
         // image, comparison state or scopes after a native handover.
-        if (ProfessionalGpuDisplayActive()) return;
+        if (ProfessionalGpuDisplayActive() && _nativeCachePlayback?.UsesSoftwareFallback != true) return;
         if (_previewBitmap is null || _viewerImage is null) return;
         // Return to the fixed, bounded playback bitmap after an earlier
         // full-quality paused frame; never copy 960x540 bytes into a 4K frame.

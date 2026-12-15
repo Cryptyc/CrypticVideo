@@ -634,8 +634,8 @@ struct Decoder {
         return true;
     }
 
-    bool PrepareReuse() noexcept {
-        canonicalCursor=false;
+    bool PrepareReuse(bool preserveCursor=false) noexcept {
+        if(fatal || !device || device->GetDeviceRemovedReason()!=S_OK)return false;
         // Only the compositor-only decoder path calls this, after its
         // consumer references are gone and all source fences completed.
         // A stuck key or abandoned resource must never enter another graph.
@@ -645,6 +645,10 @@ struct Decoder {
                 return false;
             if(slot.mutex->ReleaseSync(0)!=S_OK) return false;
         }
+        // Direct private lookahead transfers retain a verified, fenced
+        // decoder cursor; arbitrary seeks still use DecodeAt's normal guards.
+        if(preserveCursor)return true;
+        canonicalCursor=false;
         // The next owner seeks even if its first target is zero, identical,
         // or just after the previous owner's cursor. Do not carry EOF,
         // pending packets or a stale reference picture across ownership.
@@ -947,6 +951,37 @@ double __cdecl cv_gpu_input_wait_ms(void* handle) noexcept {
 }
 bool __cdecl cv_gpu_prepare_reuse(void* handle) noexcept {
     return handle && reinterpret_cast<Decoder*>(handle)->PrepareReuse();
+}
+bool __cdecl cv_gpu_prepare_handoff(void* handle) noexcept {
+    return handle && reinterpret_cast<Decoder*>(handle)->PrepareReuse(true);
+}
+// Decode on the decoder's own device, then return its single output slot
+// to key zero. No compositor device, texture import or shader is needed.
+int __cdecl cv_gpu_prepare_boundary(void* handle,double seconds,int strict) noexcept {
+    if(!handle)return -1;
+    if(seconds<0)return 0;
+    double pts{};int depth{};
+    const auto status=strict?cv_gpu_decode_export(handle,seconds,0,&pts,&depth):
+        cv_gpu_decode(handle,seconds,0,&pts,&depth);
+    if(status!=0)return status;
+    auto* decoder=reinterpret_cast<Decoder*>(handle);
+    auto& slot=decoder->output[0];
+    if(!slot.mutex || slot.mutex->AcquireSync(1,50)!=S_OK) {
+        decoder->fatal=true;return -1;
+    }
+    if(slot.mutex->ReleaseSync(0)!=S_OK || (strict && depth!=8)) {
+        decoder->fatal=true;return -1;
+    }
+    return 0;
+}
+bool __cdecl cv_gpu_decoder_adapter(void* handle,LUID* luid) noexcept {
+    if(!handle || !luid)return false;
+    auto* decoder=reinterpret_cast<Decoder*>(handle);
+    ComPtr<IDXGIDevice> dxgi;ComPtr<IDXGIAdapter> adapter;
+    DXGI_ADAPTER_DESC desc{};
+    if(!decoder->device || FAILED(decoder->device.As(&dxgi)) ||
+       FAILED(dxgi->GetAdapter(&adapter)) || FAILED(adapter->GetDesc(&desc)))return false;
+    *luid=desc.AdapterLuid;return true;
 }
 __declspec(dllexport) void __cdecl cv_gpu_close(void* decoder) noexcept {
     delete reinterpret_cast<Decoder*>(decoder);

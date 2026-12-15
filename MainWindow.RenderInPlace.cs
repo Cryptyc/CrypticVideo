@@ -61,7 +61,7 @@ public partial class MainWindow
         return next;
     }
     private bool RendererTransitionBusy => _renderInPlaceHandover || _gpuCompositeChanging ||
-        _nativeGpuChanging || _d3dInteropChanging;
+        _nativeGpuChanging || _d3dInteropChanging || _clipIntermediateCancel is not null;
 
     private void UpdateRendererTransitionButtons()
     {
@@ -113,7 +113,7 @@ public partial class MainWindow
         var to = new TextBox { Text = Math.Min(end, duration).ToString("R", CultureInfo.InvariantCulture) };
         var handles = new TextBox { Text = "0" };
         var quality = new ComboBox { ItemsSource = new[] {
-            "960 × 540 — lossless preview", "1920 × 1080 — lossless HD",
+            NativeGpuPrerender.PlaybackEnabled ? "960 × 540 — GPU H264 playback" : "960 × 540 — lossless preview", "1920 × 1080 — lossless HD",
             "3840 × 2160 — lossless 4K" }, SelectedIndex = 1,
             HorizontalAlignment = HorizontalAlignment.Stretch };
         void Field(string label, Control control)
@@ -130,7 +130,13 @@ public partial class MainWindow
             "Uses canonical effects (temporary FX bypass is never baked). Playback follows proxy selection; HD/4K uses originals. " +
             "Audio and export remain live. Cache tiles can extend " +
             "past your range; cache size limits apply. Original edits are never replaced. " +
-            "Software preview is used; native GPU display is stopped.",
+            (NativeGpuPrerender.PlaybackEnabled ?
+                    "Experimental native H264 playback is lossy and 540p only. Failed GPU tiles stay live; HD/4K inspection remains lossless. " +
+                    "Use Toggle GPU Pre-render Playback for a complete short sequence." :
+                NativeGpuPrerender.Enabled ?
+                    "Experimental GPU compositing is preferred for eligible tiles; unsupported or rejected tiles use FFmpeg. " +
+                    "Native GPU display is stopped while the cache is used." :
+                    "Software preview is used; native GPU display is stopped."),
             TextWrapping = TextWrapping.Wrap, FontSize = 12 });
         var message = new TextBlock { TextWrapping = TextWrapping.Wrap,
             Foreground = Brush.Parse("#B6E1FF") };

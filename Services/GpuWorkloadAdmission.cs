@@ -15,6 +15,173 @@ internal sealed class GpuWorkloadAdmission
     private readonly int[] _waiting = new int[3];
     private Lease? _offlineActive;
     private int _exports;
+    private PreviewPreparation? _previewPreparation;
+    // Native ownership cannot be recovered by forcibly closing a stalled
+    // driver. Quarantine is process-lifetime; software work remains admitted.
+    private string? _nativeQuarantineReason;
+    internal string? NativeQuarantineReason => Volatile.Read(ref _nativeQuarantineReason);
+    private readonly HashSet<Task> _activeRetirements = new();
+    internal bool NativeGpuAllowed
+    {
+        get { lock (_gate) return NativeQuarantineReason is null &&
+            _activeRetirements.All(t => t.IsCompletedSuccessfully); }
+    }
+    internal void RequireNativeGpu()
+    {
+        if (NativeQuarantineReason is { } reason)
+            throw new NotSupportedException("Native GPU work quarantined until editor restart: " + reason);
+        if (!NativeGpuAllowed)
+            throw new NotSupportedException("Previous native GPU session is still retiring.");
+    }
+
+    // Register before returning the bounded UI withdrawal. A healthy close
+    // permits GPU reuse; an unresponsive or faulted close releases only the
+    // scheduler barrier and permanently disables new native allocations.
+    internal void TrackActiveRetirement(Task drain, TimeSpan? limit = null)
+    {
+        lock (_gate)
+        {
+            if (NativeQuarantineReason is not null || drain.IsCompletedSuccessfully ||
+                !_activeRetirements.Add(drain)) return;
+            _previewPreparation?.CancelLocked();
+        }
+        _ = ObserveAsync();
+        async Task ObserveAsync()
+        {
+            string? reason = null;
+            try { await drain.WaitAsync(limit ?? TimeSpan.FromSeconds(12)).ConfigureAwait(false); }
+            catch (Exception ex) { reason = "Active GPU session retirement failed or timed out: " + ex.Message; }
+            lock (_gate)
+            {
+                if (reason is not null)
+                {
+                    Volatile.Write(ref _nativeQuarantineReason, NativeQuarantineReason ?? reason);
+                    _previewPreparation?.CancelLocked();
+                }
+                _activeRetirements.Remove(drain);
+            }
+            if (reason is not null) DiagnosticsLog.Write(reason);
+        }
+    }
+
+    private void QuarantineLocked(PreviewPreparation preparation, string reason)
+    {
+        if (!ReferenceEquals(_previewPreparation, preparation)) return;
+        Volatile.Write(ref _nativeQuarantineReason, reason);
+        // This releases only the scheduler slot, NOT the native owner.
+        // All subsequent native entry points must honor the latch.
+        _previewPreparation = null;
+    }
+
+    // Decoder lookahead is interactive work, not an offline render. It
+    // may run during preview but never competes with an active export or
+    // offline job, and only one reservation may exist process-wide.
+    internal PreviewPreparation? TryBeginPreviewPreparation()
+    {
+        lock (_gate)
+        {
+            if (!NativeGpuAllowed || _previewPreparation is not null || _offlineActive is not null || _exports != 0 ||
+                _waiting[(int)Work.ExplicitRender] != 0 ||
+                (_hasPressure && Stopwatch.GetElapsedTime(_lastPressure) < TimeSpan.FromSeconds(3)))
+                return null;
+            return _previewPreparation = new PreviewPreparation(this);
+        }
+    }
+
+    internal sealed class PreviewPreparation : IDisposable
+    {
+        private GpuWorkloadAdmission? _owner;
+        private readonly GpuWorkloadAdmission _scheduler;
+        private readonly CancellationTokenSource _cancel = new();
+        private readonly Timer _deadline;
+        private Task? _cancelling;
+        private bool _retiring;
+        private int _quarantined;
+        internal CancellationToken Token => _cancel.Token;
+        internal bool IsQuarantined => Volatile.Read(ref _quarantined) != 0;
+        internal PreviewPreparation(GpuWorkloadAdmission owner)
+        {
+            _owner = _scheduler = owner;
+            // Independent of a surface dispatcher, including after StopAsync.
+            // Covers an opening that never returns as well as unused leases.
+            _deadline = new Timer(_ => Quarantine("Decoder reservation lifetime exceeded."),
+                null, TimeSpan.FromSeconds(12), Timeout.InfiniteTimeSpan);
+        }
+
+        private void BeginRetirementLocked()
+        {
+            if (_retiring) return;
+            _retiring = true;
+            _deadline.Change(TimeSpan.FromSeconds(5), Timeout.InfiniteTimeSpan);
+        }
+
+        internal void CancelLocked()
+        {
+            BeginRetirementLocked();
+            _cancelling ??= _cancel.CancelAsync();
+        }
+
+        internal void RequestWithdrawal()
+        {
+            lock (_scheduler._gate)
+            {
+                if (ReferenceEquals(_scheduler._previewPreparation, this))
+                    CancelLocked();
+            }
+        }
+
+        internal void Quarantine(string reason)
+        {
+            lock (_scheduler._gate)
+            {
+                if (!ReferenceEquals(_scheduler._previewPreparation, this)) return;
+                Volatile.Write(ref _quarantined, 1);
+                _scheduler.QuarantineLocked(this, reason);
+                _cancelling ??= _cancel.CancelAsync();
+            }
+            DiagnosticsLog.Write("Native decoder reservation quarantined: " + reason);
+        }
+
+        // This is the only path that closes a reservation with native
+        // resources. Cancellation never constitutes a close acknowledgement.
+        internal async Task RetireAsync(Func<Task> close)
+        {
+            lock (_scheduler._gate)
+            {
+                if (ReferenceEquals(_scheduler._previewPreparation, this))
+                    BeginRetirementLocked();
+            }
+            try { await close().ConfigureAwait(false); }
+            catch (Exception ex)
+            {
+                Quarantine("Decoder reservation close failed: " + ex.Message);
+                throw;
+            }
+            Dispose();
+        }
+
+        // Call only before native ownership is acquired, or after verified
+        // retirement. A quarantined late success does not clear the latch.
+        public void Dispose()
+        {
+            var owner = Interlocked.Exchange(ref _owner, null);
+            if (owner is null) return;
+            lock (owner._gate)
+            {
+                if (ReferenceEquals(owner._previewPreparation, this))
+                    owner._previewPreparation = null;
+                _deadline.Dispose();
+            }
+            if (_cancelling is null) _cancel.Dispose();
+            else _ = DisposeAfterAsync(_cancelling, _cancel);
+        }
+        private static async Task DisposeAfterAsync(Task task, CancellationTokenSource source)
+        {
+            try { await task.ConfigureAwait(false); }
+            catch (Exception ex) { DiagnosticsLog.LogIgnored("Lookahead admission cancellation", ex); }
+            finally { source.Dispose(); }
+        }
+    }
     private long _lastPreview;
     private long _lastPressure;
     private bool _hasPreview, _hasPressure;
@@ -33,6 +200,7 @@ internal sealed class GpuWorkloadAdmission
             {
                 _lastPressure = _lastPreview;
                 _hasPressure = true;
+                _previewPreparation?.CancelLocked();
             }
             if (preempt || memoryPressure) PreemptLowerLocked(Work.ExplicitRender);
         }
@@ -53,9 +221,29 @@ internal sealed class GpuWorkloadAdmission
         lock (_gate)
         {
             _exports++;
+            _previewPreparation?.CancelLocked();
             PreemptLowerLocked(Work.ExplicitRender);
         }
         return new Lease(this, null);
+    }
+
+    /// <summary>Call while holding the foreground export lease. BeginExport
+    /// excludes new reservations and requests withdrawal; wait for confirmed
+    /// close or quarantine before selecting a backend. Software can proceed
+    /// after quarantine, while hardware selection observes the latched fault.</summary>
+    internal async Task WaitForPreviewWithdrawalAsync(CancellationToken token)
+    {
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            lock (_gate)
+            {
+                if (NativeQuarantineReason is not null ||
+                    (_previewPreparation is null &&
+                     _activeRetirements.All(t => t.IsCompletedSuccessfully))) return;
+            }
+            await Task.Delay(100, token).ConfigureAwait(false);
+        }
     }
 
     internal async Task<Lease> AcquireAsync(Work work, CancellationToken token)
@@ -65,6 +253,7 @@ internal sealed class GpuWorkloadAdmission
         lock (_gate)
         {
             _waiting[index]++;
+            if (work == Work.ExplicitRender) _previewPreparation?.CancelLocked();
             PreemptLowerLocked(work);
         }
         try
@@ -82,6 +271,8 @@ internal sealed class GpuWorkloadAdmission
                     for (var i = 0; i < index; i++)
                         higher |= _waiting[i] > 0;
                     if (_offlineActive is null && _exports == 0 &&
+                        (NativeQuarantineReason is not null ||
+                         (_previewPreparation is null && _activeRetirements.All(t => t.IsCompletedSuccessfully))) &&
                         !interactive && !memory && !higher)
                     {
                         token.ThrowIfCancellationRequested();

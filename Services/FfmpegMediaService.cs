@@ -19,6 +19,7 @@ internal static class FfmpegMediaService
         new(StringComparer.OrdinalIgnoreCase);
 
     public static bool CanUseD3D11(string path) =>
+        GpuWorkloadAdmission.Shared.NativeGpuAllowed &&
         OperatingSystem.IsWindows() && !UnavailableGpuSources.ContainsKey(path);
 
     public static void RememberGpuFailure(string path) => UnavailableGpuSources[path] = 1;
@@ -407,6 +408,8 @@ internal static class FfmpegMediaService
         PreviewAnimation? animation = null, bool exactSource = false,
         int? verifiedSourceFrames = null, SourceMediaSettings? sourceSettings = null)
     {
+        if (backend == VideoDecodeBackend.Direct3D11)
+            GpuWorkloadAdmission.Shared.RequireNativeGpu();
         if (backend == VideoDecodeBackend.Direct3D11 && !OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("D3D11 video decoding requires Windows.");
 

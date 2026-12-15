@@ -76,7 +76,8 @@ internal static class NativeGpuExportService
     }
 
     internal static bool ShouldTry(RenderSequence sequence, ExportSettings settings, bool background) =>
-        Enabled && NativeGpuDecoder.IsInstalled && SupportsSettings(sequence, settings, background);
+        Enabled && GpuWorkloadAdmission.Shared.NativeGpuAllowed &&
+        NativeGpuDecoder.IsInstalled && SupportsSettings(sequence, settings, background);
 
     internal static long FrameCount(RenderSequence sequence) =>
         SequenceTimecode.FrameAt(sequence.DurationSeconds, sequence.FrameRate);

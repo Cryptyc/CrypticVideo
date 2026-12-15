@@ -39,6 +39,12 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     private AudioGraphHandoff? _audioHandoff;
     private long _presentationTicks;
     internal long PresentationTicks => Interlocked.Read(ref _presentationTicks);
+    // Producer-side observation, before a frame can be dropped by the
+    // presentation clock. Used to verify that native spans never decode BGRA.
+    internal event Action<int, double>? SoftwareFrameProduced;
+    // Opt-in qualification observer. Real endpoint clock, not video
+    // presentation timestamps or submitted PCM bytes.
+    internal event Action<int, double, long>? DeviceClockObserved;
     private CancellationTokenSource? _videoCancellation;
     private VideoSwitchRequest? _videoSwitch;
     private sealed record VideoSwitchRequest(RenderSequence Sequence, double Time, int Graph);
@@ -104,7 +110,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
 
     public int Play(RenderSequence sequence, double start,
         PreviewDecodeMode mode, bool gpuFirst = false, double? endAt = null,
-        bool streamVst3 = false, bool loop = false)
+        bool streamVst3 = false, bool loop = false, NativeCachePlayback? rolling = null)
     {
         Stop();
         // Keep all original clip geometry for source mapping, transitions
@@ -132,7 +138,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             _videoGraph = 0;
             _cancel = cancellation;
             _playing = true;
-            _gpuFirst = gpuFirst;
+            _gpuFirst = gpuFirst || rolling is not null;
             _boundedPlayback = endAt.HasValue;
             _realtimeAudioMix = realtimeMix;
             _vst3LiveControls = vstControls;
@@ -153,7 +159,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
                 limit.CancelAfter(Timeout.InfiniteTimeSpan);
                 AudioGraphAdmission.ObservePlayback();
                 await PlayContinuouslyAsync(sequence, start, mode,
-                    generation, gpuFirst, cancellation.Token, endAt, realtimeMix, streamVst3, loop, vstControls, admission);
+                    generation, gpuFirst, cancellation.Token, endAt, realtimeMix, streamVst3, loop, vstControls, admission, rolling);
             }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
             catch (Exception ex)
@@ -356,6 +362,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         bool video, bool hardware, int maxFrames,
         bool cudaCompositing = false, bool floatAudio = false)
     {
+        if (video && (hardware || cudaCompositing))
+            GpuWorkloadAdmission.Shared.RequireNativeGpu();
         if (video) slice = TemporalVideoHistory.PrepareClock(slice);
         var info = new ProcessStartInfo
         {
@@ -498,6 +506,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
                 {
                     await process.StandardOutput.BaseStream.ReadExactlyAsync(
                         pixels.AsMemory(0, FrameBytes), token);
+                    SoftwareFrameProduced?.Invoke(generation, position + decoded / segment.Fps);
                     if (decoded == 0)
                         BackendChanged?.Invoke(generation,
                             VideoDecodeBackend.CachedPreview, null);

@@ -16,8 +16,13 @@ public partial class App : Application
         UiErrorGuard.Install(Dispatcher.UIThread);
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
-            PersistentCacheBudget.StartMaintenance();
-            desktop.MainWindow = new MainWindow();
+            if (desktop.Args is { Length: 2 } args && args[0] == "--rolling-viewer-smoke")
+                desktop.MainWindow = RollingViewerSmoke.Create(desktop, args[1]);
+            else
+            {
+                PersistentCacheBudget.StartMaintenance();
+                desktop.MainWindow = new MainWindow();
+            }
         }
         base.OnFrameworkInitializationCompleted();
     }

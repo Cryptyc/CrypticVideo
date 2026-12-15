@@ -11,7 +11,7 @@ internal sealed class NativeGpuCompositor : IDisposable
 {
     private IntPtr _handle;
     private readonly Api _api;
-    private readonly string[] _sourcePaths;
+    private string[] _sourcePaths;
     public const int MaximumSurfaces = 3;
 
     public enum FrameStatus { Presented, Busy }
@@ -118,10 +118,53 @@ internal sealed class NativeGpuCompositor : IDisposable
 
     // The render worker applies exactly the source snapshot associated
     // with its evaluated uniforms, never the mutable current UI plan.
-    internal void ApplySourcePaths(IReadOnlyList<string> paths)
+    internal bool SupportsRollingRebinding => _api.SupportsRollingRebinding;
+
+    internal sealed class DecoderReservation : IDisposable
+    {
+        private readonly Api _api;
+        private IntPtr _handle;
+        internal IntPtr Handle => _handle;
+        private DecoderReservation(Api api, IntPtr handle) { _api = api; _handle = handle; }
+        internal static DecoderReservation Open(int width, int height)
+        {
+            GpuWorkloadAdmission.Shared.RequireNativeGpu();
+            var api = Api.Current;
+            var handle = api.OpenReservation(width, height);
+            if (handle == IntPtr.Zero) throw new InvalidOperationException("Cannot create native decoder reservation.");
+            return new DecoderReservation(api, handle);
+        }
+        internal void Prepare(string path, double time, bool strict)
+        {
+            if (_handle == IntPtr.Zero) throw new ObjectDisposedException(nameof(DecoderReservation));
+            GpuWorkloadAdmission.Shared.RequireNativeGpu();
+            _api.AddReservation(_handle, path, time, strict);
+        }
+        public void Dispose() => DisposeUnpooled();
+        internal void DisposeUnpooled()
+        {
+            var handle = Interlocked.Exchange(ref _handle, IntPtr.Zero);
+            if (handle != IntPtr.Zero) _api.CloseReservation(handle);
+        }
+    }
+
+    internal int ApplySourcePaths(IReadOnlyList<string> paths, bool rolling = false,
+        NativeGpuCompositor? prepared = null, DecoderReservation? reservation = null)
     {
         if (_handle == IntPtr.Zero)
             throw new ObjectDisposedException(nameof(NativeGpuCompositor));
+        if (rolling)
+        {
+            if (prepared is null && reservation is null &&
+                _sourcePaths.SequenceEqual(paths, StringComparer.OrdinalIgnoreCase)) return 0;
+            int transferred = _api.RebindSources(_handle, paths, prepared?._handle ?? IntPtr.Zero,
+                reservation?.Handle ?? IntPtr.Zero);
+            if (transferred < 0)
+                throw new InvalidOperationException("Native rolling source rebind failed: " + _api.Error(_handle));
+            _sourcePaths = paths.ToArray();
+            RendererProfiler.Observe("Rolling decoder reservations transferred", transferred);
+            return transferred;
+        }
         if (paths.Count != _sourcePaths.Length)
             throw new InvalidOperationException("GPU source topology changed.");
         for (var i = 0; i < paths.Count; i++)
@@ -132,6 +175,7 @@ internal sealed class NativeGpuCompositor : IDisposable
                 throw new InvalidOperationException("Native GPU still replacement failed: " + _api.Error(_handle));
             _sourcePaths[i] = paths[i];
         }
+        return 0;
     }
 
     public static NativeGpuCompositor Open(GpuCompositePlan plan, int width,
@@ -140,8 +184,9 @@ internal sealed class NativeGpuCompositor : IDisposable
     // The isolated export worker receives only source paths and evaluated
     // frame uniforms, not a live project or serialized render graph.
     internal static NativeGpuCompositor OpenPaths(IReadOnlyList<string> paths,
-        int width, int height, int hdrProfile = 0)
+        int width, int height, int hdrProfile = 0, bool transparent = false)
     {
+        GpuWorkloadAdmission.Shared.RequireNativeGpu();
         if (!NativeGpuDecoder.IsInstalled)
             throw new NotSupportedException(
                 "The optional native FFmpeg 9 D3D11VA library is not installed. " +
@@ -172,7 +217,7 @@ internal sealed class NativeGpuCompositor : IDisposable
             pointerArray = Marshal.AllocHGlobal(IntPtr.Size * strings.Count);
             Marshal.Copy(strings.ToArray(), 0, pointerArray, strings.Count);
             var result = api.Open(pointerArray, strings.Count, width, height, hdrProfile,
-                out var handle);
+                out var handle, transparent);
             if (result != 0 || handle == IntPtr.Zero)
                 throw new NotSupportedException(
                     "Native GPU compositor could not initialise. It needs a " +
@@ -262,11 +307,19 @@ internal sealed class NativeGpuCompositor : IDisposable
                 "Native scrub frame discard failed: " + _api.Error(_handle));
     }
 
-    /// <summary>Diagnostic-only BGRA readback. This is deliberately called
-    /// only on an independent compositor created by parity validation, never
-    /// on the live GPU-first surface. The native code consumes mutex key 1
+    /// <summary>BGRA readback for independent parity and offline lossless
+    /// pre-render workers only, never the live GPU-first surface.
+    /// The native code consumes mutex key 1
     /// and restores 0 even if staging allocation or mapping fails.</summary>
-    public byte[] CaptureFrame(int slot, int width, int height)
+    public byte[] CaptureFrame(int slot, int width, int height) =>
+        CaptureCore(slot, width, height, retainForPng: false);
+
+    // Native qualification reads the very texture that the encoder will
+    // consume next, not a separately rendered approximation.
+    internal byte[] CaptureFrameForPngTest(int slot, int width, int height) =>
+        CaptureCore(slot, width, height, retainForPng: true);
+
+    private byte[] CaptureCore(int slot, int width, int height, bool retainForPng)
     {
         if (_handle == IntPtr.Zero)
             throw new ObjectDisposedException(nameof(NativeGpuCompositor));
@@ -276,10 +329,26 @@ internal sealed class NativeGpuCompositor : IDisposable
             throw new ArgumentOutOfRangeException(nameof(slot));
         var pixels = new byte[checked(width * height * 4)];
         using var pin = new PinnedArray<byte>(pixels);
-        if (_api.Capture(_handle, slot, pin.Pointer, pixels.Length) != 0)
+        if (_api.Capture(_handle, slot, pin.Pointer, pixels.Length, retainForPng) != 0)
             throw new InvalidOperationException(
                 "GPU parity capture failed: " + _api.Error(_handle));
         return pixels;
+    }
+
+    internal static int MaximumPngPacket(int width, int height) =>
+        checked((3 + (9 * (4 * width + 1) + 80 + 31) / 32) * height * 4 + 128);
+
+    internal void BeginPngEncoding()
+    {
+        if (_handle == IntPtr.Zero) throw new ObjectDisposedException(nameof(NativeGpuCompositor));
+        _api.BeginPng(_handle);
+    }
+
+    internal int EncodePngPacket(int slot, byte[] packet)
+    {
+        if (_handle == IntPtr.Zero) throw new ObjectDisposedException(nameof(NativeGpuCompositor));
+        using var pin = new PinnedArray<byte>(packet);
+        return _api.EncodePng(_handle, slot, pin.Pointer, packet.Length);
     }
 
     // Additive export binding. ABI-8 preview DLLs without export stay usable and
@@ -358,11 +427,12 @@ internal sealed class NativeGpuCompositor : IDisposable
 
     private sealed class Api
     {
-        private const uint ExpectedAbi = 19;
+        private const uint ExpectedAbi = 21;
         private static readonly Lazy<Api> Loader =
             new(OpenExports, LazyThreadSafetyMode.ExecutionAndPublication);
         private readonly AbiDelegate _abi;
         private readonly OpenDelegate _open;
+        private readonly OpenDelegate? _openAlpha;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate int HdrOpenDelegate(IntPtr paths,int count,int width,int height,int profile,out IntPtr handle);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -378,6 +448,7 @@ internal sealed class NativeGpuCompositor : IDisposable
         private readonly FrameDelegate _frame;
         private readonly DiscardDelegate _discard;
         private readonly CaptureDelegate _capture;
+        private readonly CaptureDelegate? _captureForPngTest;
         private readonly SharedDelegate _shared;
         private readonly CountDelegate _count;
         private readonly ErrorDelegate _error;
@@ -449,6 +520,72 @@ internal sealed class NativeGpuCompositor : IDisposable
         private delegate int MaskStatsDelegate(IntPtr handle,out MaskCacheStats stats);
         internal MaskCacheStats? MaskStats(IntPtr handle) =>
             _maskStats is not null && _maskStats(handle,out var stats)==0?stats:null;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int PngOpenDelegate(IntPtr handle);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int PngPacketDelegate(IntPtr handle, int slot, IntPtr buffer, int capacity);
+        private readonly PngOpenDelegate? _pngOpen;
+        private readonly PngPacketDelegate? _pngPacket;
+        internal void BeginPng(IntPtr handle)
+        {
+            if (_pngOpen is null || _pngPacket is null)
+                throw new NotSupportedException("Rebuild native GPU DLL for lossless PNG encoding.");
+            if (_pngOpen(handle) != 0)
+                throw new InvalidOperationException("GPU PNG encoder open failed: " + Error(handle));
+        }
+        internal int EncodePng(IntPtr handle, int slot, IntPtr buffer, int capacity)
+        {
+            int length = _pngPacket?.Invoke(handle, slot, buffer, capacity) ?? -1;
+            if (length <= 0 || length > capacity)
+                throw new InvalidOperationException("GPU PNG encoding failed: " + Error(handle));
+            return length;
+        }
+        private readonly RebindSourcesDelegate? _rebindSources;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int RebindSourcesDelegate(IntPtr handle, IntPtr paths, int count);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int RebindPreparedDelegate(IntPtr handle, IntPtr paths, int count, IntPtr prepared);
+        private readonly RebindPreparedDelegate? _rebindPrepared;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate IntPtr ReservationOpenDelegate(int width, int height);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
+        private delegate int ReservationAddDelegate(IntPtr handle,
+            [MarshalAs(UnmanagedType.LPWStr)] string path, double time, int strict);
+        private readonly ReservationOpenDelegate _reservationOpen;
+        private readonly ReservationAddDelegate _reservationAdd;
+        private readonly CloseDelegate _reservationClose;
+        private readonly RebindPreparedDelegate _rebindReservation;
+        internal IntPtr OpenReservation(int width, int height) => _reservationOpen(width, height);
+        internal void AddReservation(IntPtr handle, string path, double time, bool strict)
+        {
+            if (_reservationAdd(handle, path, time, strict ? 1 : 0) != 0)
+                throw new InvalidOperationException("Decoder reservation open, memory or boundary preparation failed.");
+        }
+        internal void CloseReservation(IntPtr handle) => _reservationClose(handle);
+        internal bool SupportsRollingRebinding => _rebindSources is not null && _rebindPrepared is not null;
+        internal int RebindSources(IntPtr handle, IReadOnlyList<string> paths, IntPtr prepared, IntPtr reservation)
+        {
+            if (_rebindSources is null || paths.Count is < 1 or > GpuCompositePlan.MaximumStages)
+                return -1;
+            var strings = new List<IntPtr>();
+            IntPtr array = IntPtr.Zero;
+            try
+            {
+                foreach (var path in paths) strings.Add(Marshal.StringToHGlobalUni(path));
+                array = Marshal.AllocHGlobal(IntPtr.Size * strings.Count);
+                Marshal.Copy(strings.ToArray(), 0, array, strings.Count);
+                if (reservation != IntPtr.Zero)
+                    return _rebindReservation(handle, array, strings.Count, reservation);
+                return prepared != IntPtr.Zero && _rebindPrepared is not null
+                    ? _rebindPrepared(handle, array, strings.Count, prepared)
+                    : _rebindSources(handle, array, strings.Count);
+            }
+            finally
+            {
+                foreach (var ptr in strings) Marshal.FreeHGlobal(ptr);
+                if (array != IntPtr.Zero) Marshal.FreeHGlobal(array);
+            }
+        }
         private readonly ReplaceStillDelegate? _replaceStill;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
         private delegate int ReplaceStillDelegate(IntPtr handle, int index,
@@ -527,9 +664,15 @@ internal sealed class NativeGpuCompositor : IDisposable
             // the real cause.
             if (_abi() != ExpectedAbi)
                 throw new NotSupportedException(
-                    "GPU compositor ABI mismatch. Rebuild the advanced-mask " +
-                    "live-update DLL with -p:BuildNativeGpuDecoder=true.");
+                    "GPU compositor ABI mismatch. Rebuild the native GPU DLL " +
+                    "with -p:BuildNativeGpuDecoder=true (decoder-only reservation ABI 21).");
+            _reservationOpen = Get<ReservationOpenDelegate>("cv_reservation_open");
+            _reservationAdd = Get<ReservationAddDelegate>("cv_reservation_add");
+            _reservationClose = Get<CloseDelegate>("cv_reservation_close");
+            _rebindReservation = Get<RebindPreparedDelegate>("cv_composite_rebind_reservation");
             _open = Get<OpenDelegate>("cv_composite_open");
+            if (NativeLibrary.TryGetExport(dll, "cv_composite_open_alpha", out var openAlpha))
+                _openAlpha = Marshal.GetDelegateForFunctionPointer<OpenDelegate>(openAlpha);
             if (NativeLibrary.TryGetExport(dll,"cv_composite_hdr_validate",out var hdrValidate))
                 _hdrValidate=Marshal.GetDelegateForFunctionPointer<HdrValidateDelegate>(hdrValidate);
             if (NativeLibrary.TryGetExport(dll,"cv_composite_open_hdr",out var hdrOpen) &&
@@ -543,6 +686,8 @@ internal sealed class NativeGpuCompositor : IDisposable
             _frame = Get<FrameDelegate>("cv_composite_render");
             _discard = Get<DiscardDelegate>("cv_composite_discard");
             _capture = Get<CaptureDelegate>("cv_composite_capture");
+            if (NativeLibrary.TryGetExport(dll, "cv_composite_capture_for_png_test", out var captureForPng))
+                _captureForPngTest = Marshal.GetDelegateForFunctionPointer<CaptureDelegate>(captureForPng);
             _shared = Get<SharedDelegate>("cv_composite_shared_handle");
             _count = Get<CountDelegate>("cv_composite_surface_count");
             _error = Get<ErrorDelegate>("cv_composite_error");
@@ -575,6 +720,16 @@ internal sealed class NativeGpuCompositor : IDisposable
                 _metrics = Marshal.GetDelegateForFunctionPointer<MetricsDelegate>(metrics);
             if(NativeLibrary.TryGetExport(dll,"cv_composite_mask_cache_stats",out var maskStats))
                 _maskStats=Marshal.GetDelegateForFunctionPointer<MaskStatsDelegate>(maskStats);
+            if (NativeLibrary.TryGetExport(dll, "cv_composite_png_open", out var pngOpen) &&
+                NativeLibrary.TryGetExport(dll, "cv_composite_png_packet", out var pngPacket))
+            {
+                _pngOpen = Marshal.GetDelegateForFunctionPointer<PngOpenDelegate>(pngOpen);
+                _pngPacket = Marshal.GetDelegateForFunctionPointer<PngPacketDelegate>(pngPacket);
+            }
+            if (NativeLibrary.TryGetExport(dll, "cv_composite_rebind_sources", out var rebindSources))
+                _rebindSources = Marshal.GetDelegateForFunctionPointer<RebindSourcesDelegate>(rebindSources);
+            if (NativeLibrary.TryGetExport(dll, "cv_composite_rebind_prepared", out var rebindPrepared))
+                _rebindPrepared = Marshal.GetDelegateForFunctionPointer<RebindPreparedDelegate>(rebindPrepared);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_replace_still", out var replaceStill))
                 _replaceStill = Marshal.GetDelegateForFunctionPointer<ReplaceStillDelegate>(replaceStill);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_prefix_cache_stats", out var graphStats))
@@ -694,9 +849,15 @@ internal sealed class NativeGpuCompositor : IDisposable
             return true;
         }
         public int Open(IntPtr paths, int count, int width, int height, int hdrProfile,
-            out IntPtr handle)
+            out IntPtr handle, bool transparent = false)
         {
             using var measurement = RendererProfiler.Measure("Native compositor open");
+            if (transparent)
+            {
+                if (hdrProfile != 0 || _openAlpha is null)
+                    throw new NotSupportedException("Rebuild the native DLL for transparent SDR intermediates.");
+                return _openAlpha(paths, count, width, height, out handle);
+            }
             if (hdrProfile != 0)
             {
                 if (_hdrOpen is null) throw new NotSupportedException("Rebuild native DLL for HDR.");
@@ -709,7 +870,10 @@ internal sealed class NativeGpuCompositor : IDisposable
             _frame(handle, times, parameters, slot, out active);
         public int Discard(IntPtr handle, int slot) => _discard(handle, slot);
         public int Capture(IntPtr handle, int slot, IntPtr destination,
-            int capacity) => _capture(handle, slot, destination, capacity);
+            int capacity, bool retainForPng = false) =>
+            retainForPng
+                ? (_captureForPngTest ?? throw new NotSupportedException("Rebuild native DLL for exact PNG qualification."))(handle, slot, destination, capacity)
+                : _capture(handle, slot, destination, capacity);
         public IntPtr SharedHandle(IntPtr handle, int slot) => _shared(handle, slot);
         public int SurfaceCount(IntPtr handle) => _count(handle);
         public string Error(IntPtr handle) =>

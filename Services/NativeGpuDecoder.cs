@@ -39,6 +39,7 @@ internal sealed class NativeGpuDecoder : IDisposable
 
     public static NativeGpuDecoder Open(string path, int width, int height)
     {
+        GpuWorkloadAdmission.Shared.RequireNativeGpu();
         if (!OperatingSystem.IsWindows() || !IsInstalled)
             throw new NotSupportedException(
                 "Native GPU decoder is not installed. Run scripts/Build-GpuDecoder.ps1 " +

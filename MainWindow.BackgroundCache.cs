@@ -161,9 +161,19 @@ public partial class MainWindow
             if (_renderCache.ManualNeedsPlanning) RequestRenderCacheSchedule();
         };
         _manualCachePoll.Start();
-        _renderCache.Changed += () => Dispatcher.UIThread.Post(() =>
+        _renderCache.Changed += () => Dispatcher.UIThread.Post(async () =>
         {
             if (_closing) return;
+            if (!_gpuCompositeChanging && _nativeCachePlayback is { IsCurrent: false })
+            {
+                try
+                {
+                    StopViewerTransportForGpuHandover();
+                    await StopGpuCompositingAsync();
+                    RestoreViewerAfterGpuHandover();
+                }
+                catch (Exception ex) { DiagnosticsLog.LogIgnored("Native cache withdrawal", ex); }
+            }
             var contentRevision = _renderCache.ManualContentRevision;
             if (contentRevision != _observedManualContentRevision)
             {
@@ -199,7 +209,7 @@ public partial class MainWindow
                 // thread. Compute graph fingerprints off-thread so a complex
                 // project never blocks pointer drags or the playhead.
                 var snapshot = CapturePreviewSequence();
-                var canonical = _renderCache.ManualRange is not null && _viewerBypassEffects
+                var canonical = _renderCache.ManualRange is not null && (_viewerBypassEffects || _clipIntermediates.Count != 0)
                     ? CapturePreviewSequence(canonical: true) : snapshot;
                 var playhead = _project.PlayheadSeconds;
                 EnsureCachePredictionSequence();
