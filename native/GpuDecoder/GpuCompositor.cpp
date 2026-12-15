@@ -832,8 +832,23 @@ float4 PSHdrDelivery(VSOut i):SV_TARGET {
 // Viewer-only shoulder on absolute linear Rec.2020 light. Preserve RGB
 // ratios; scope and export textures remain untouched. Use the reported
 // display peak only when the driver supplies a credible value.
+// HLG signal is preserved by the shared delivery compositor. Convert to
+// absolute display light only at the monitor boundary (BT.2100 reference
+// OOTF, zero black, configured nominal peak). Export remains HLG.
+float3 HlgDisplayLinear(float3 signal,float nominalPeak) {
+    const float a=.17883277,b=.28466892,c=.55991073;
+    signal=saturate(signal);
+    float3 scene=lerp(signal*signal/3.0,(exp((signal-c)/a)+b)/12.0,step(.5,signal));
+    float lum=dot(scene,float3(.2627,.6780,.0593));
+    float gamma=1.2+.42*log10(max(nominalPeak*10.0,.001));
+    return saturate(nominalPeak*scene*pow(max(lum,1e-8),gamma-1.0));
+}
 float4 PSHdrDisplay(VSOut i):SV_TARGET {
-    float3 rgb=PqLinear(BaseImage.Load(int3(int2(i.position.xy),0)).rgb);
+    float3 signal=BaseImage.Load(int3(int2(i.position.xy),0)).rgb;
+    float3 rgb=Additional.z>.5?HlgDisplayLinear(signal,Additional.y):PqLinear(signal);
+    // Scope conversion uses the very same reference transform, before
+    // display-dependent highlight compression.
+    if(Additional.w>.5)return float4(LinearPq(rgb),1);
     float peak=max(rgb.r,max(rgb.g,rgb.b));
     float target=Additional.x, source=Additional.y;
     if(target<1.0) {
@@ -3000,6 +3015,21 @@ public:
         _context->PSSetShader(_hdrDisplayPs.Get(),nullptr,0);
         std::array<Float4,22> header{};
         header[8].x=_hdrDisplayPeak; header[8].y=_hdrSourcePeak;
+        const bool hlgSignal=_deliveryMode && _hdrProfile==2;
+        header[8].z=hlgSignal?1.0f:0.0f;
+        // The delivery surface contains HLG code values, not PQ. Convert
+        // the private scope snapshot before dispatch so PQ nits/scopes
+        // never interpret HLG as ST2084. No CPU pixels or encoder changes.
+        if(hlgSignal && _scopeSnapshotReady) {
+            header[8].w=1.0f;
+            _context->UpdateSubresource(_constants.Get(),0,nullptr,header.data(),0,0);
+            _context->PSSetConstantBuffers(0,1,_constants.GetAddressOf());
+            _context->PSSetShaderResources(0,1,dest.view.GetAddressOf());
+            _context->OMSetRenderTargets(1,_scopeSnapshot.target.GetAddressOf(),nullptr);
+            submitted=true;
+            _context->Draw(3,0);
+            header[8].w=0.0f;
+        }
         _context->UpdateSubresource(_constants.Get(),0,nullptr,header.data(),0,0);
         _context->PSSetConstantBuffers(0,1,_constants.GetAddressOf());
         _context->PSSetShaderResources(0,1,dest.view.GetAddressOf());
@@ -3923,6 +3953,12 @@ __declspec(dllexport) int __cdecl cv_composite_hdr_window(void* handle,HWND wind
     try {c->OpenHdrWindow(window,peak,cll,fall);return 0;}
     catch(const std::exception& e){c->SetError(e);return -1;}
     catch(...){return -1;}
+}
+// Capability boundary: older DLLs can open a delivery raster but would
+// interpret an HLG delivery texture as PQ. Require this entry point for
+// the unified monitor; retain the legacy ABI for older applications.
+__declspec(dllexport) int __cdecl cv_composite_hdr_window_unified(void* handle,HWND window,int peak,int cll,int fall) noexcept {
+    return cv_composite_hdr_window(handle,window,peak,cll,fall);
 }
 __declspec(dllexport) int __cdecl cv_composite_hdr_validate(void* handle) noexcept {
     if(!handle) return -1;
