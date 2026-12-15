@@ -31,6 +31,11 @@ internal static class NativeGpuExportService
         var hdr = VideoColourManagement.Hdr(working);
         if (hdr && (!string.Equals(Environment.GetEnvironmentVariable(HdrOptInVariable), "1", StringComparison.Ordinal) ||
             settings.Codec != ExportVideoCodec.Hevc || settings.OutputColour != working)) return false;
+        if(hdr)
+        {
+            try { sequence=NativeHdrNestedPlan.Flatten(sequence); }
+            catch(NotSupportedException) { return false; }
+        }
         if (background || !Enum.IsDefined(settings.AudioLayout) || settings.Format != ProfessionalExportFormat.Mp4 ||
             settings.Mode is not (ExportEncoderMode.Automatic or ExportEncoderMode.HardwareOnly) ||
             settings.Codec is not (ExportVideoCodec.H264 or ExportVideoCodec.Hevc or ExportVideoCodec.Av1) ||
@@ -336,13 +341,14 @@ internal static class NativeGpuExportService
         try
         {
             progress?.Report(new RenderProgress(0, "Checking native GPU export sources…"));
-            var samples = ParityFrames(sequence, settings.Width, settings.Height);
             var hdr = VideoColourManagement.Hdr(settings.OutputColour);
+            var videoSequence=hdr?NativeHdrNestedPlan.Flatten(sequence):sequence;
+            var samples = ParityFrames(videoSequence, settings.Width, settings.Height);
             using var sourceLease = new SourceReadLease(sequence, token);
             // Probe originals rather than using UI media/proxy metadata or
             // inventing dimensions from the sequence canvas.
             var media = new List<MediaAsset>();
-            foreach (var source in sequence.Clips.Where(c => !c.IsAudio &&
+            foreach (var source in videoSequence.Clips.Where(c => !c.IsAudio &&
                          !c.IsStillImage && !c.IsAdjustmentLayer)
                      .Select(c => c.SourcePath).Distinct(StringComparer.OrdinalIgnoreCase))
             {
@@ -364,7 +370,7 @@ internal static class NativeGpuExportService
             }
             // WIC converts PNGs to BGRA8. Reject high-precision originals
             // even when a still's captured colour metadata was absent.
-            foreach (var still in sequence.Clips.Where(c => !c.IsAudio &&
+            foreach (var still in videoSequence.Clips.Where(c => !c.IsAudio &&
                          c.IsStillImage && !c.IsAdjustmentLayer)
                      .Select(c => c.SourcePath).Distinct(StringComparer.OrdinalIgnoreCase))
             {
@@ -382,9 +388,9 @@ internal static class NativeGpuExportService
                     throw new NotSupportedException("Native delivery requires original PNG dimensions.");
                 media.Add(asset);
             }
-            if (!sequence.Clips.Any(c => !c.IsAudio && !c.IsStillImage && !c.IsAdjustmentLayer))
+            if (!videoSequence.Clips.Any(c => !c.IsAudio && !c.IsStillImage && !c.IsAdjustmentLayer))
                 throw new NotSupportedException("Native export requires at least one video source.");
-            var plan = GpuCompositePlan.Build(sequence, media,nativeHdr:hdr, deliveryCanvas: true,
+            var plan = GpuCompositePlan.Build(videoSequence, media,nativeHdr:hdr, deliveryCanvas: true,
                 deliveryWidth: settings.Width, deliveryHeight: settings.Height);
             if (plan.PreparedByFfmpeg ||
                 !plan.Layers.Any(l => !l.IsAdjustment && !l.Clip.IsStillImage &&
@@ -404,7 +410,7 @@ internal static class NativeGpuExportService
                 // never nest a managed resource lease around a child process.
                 string encoderName;
                 using (RendererProfiler.Measure("Native export encode phase"))
-                    encoderName = await NativeExportWorker.EncodeAsync(plan, sequence, settings,
+                    encoderName = await NativeExportWorker.EncodeAsync(plan, videoSequence, settings,
                         video, count, progress, token, maximumOutputBytes: maximumVideoBytes).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 progress?.Report(new RenderProgress(.88, "Mixing audio and muxing native video…"));
