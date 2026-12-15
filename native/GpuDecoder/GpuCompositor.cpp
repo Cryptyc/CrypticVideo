@@ -2221,6 +2221,12 @@ class Compositor {
                 const UINT w=source.exportWidth?source.exportWidth:_width,h=source.exportHeight?source.exportHeight:_height;
                 bytes+=GpuOpticalFlow::ExposureBytes(w,h);
             }
+            if(layers[i].additional.w==5 && layers[i].flowControl.y>0 &&
+                (!_sources[i]->flow || !_sources[i]->flow->HasEndpointStorage())) {
+                const auto& source=*_sources[i];
+                const UINT w=source.exportWidth?source.exportWidth:_width,h=source.exportHeight?source.exportHeight:_height;
+                bytes+=GpuOpticalFlow::EndpointBytes(w,h);
+            }
         }
         if(ordered)
             for(const auto& target:_effectScratch)if(!target.texture)bytes+=pixels*8;
@@ -4104,6 +4110,13 @@ public:
                 if(flowMode) {
                     auto& source=*_sources[i];
                     const auto timing=layers[i].flowTiming;
+                    const auto control=layers[i].flowControl;
+                    const bool scheduled=blurMode && control.z==1;
+                    const bool freeze=blurMode?control.w==1:timing.w==1;
+                    if(blurMode && (!std::isfinite(control.x) || control.x<0 || control.x>1 ||
+                        !std::isfinite(control.y) || control.y<0 || control.y>1 ||
+                        (control.z!=0 && control.z!=1) || (control.w!=0 && control.w!=1)))
+                        throw std::runtime_error("Invalid optical flow shutter controls.");
                     const double n=timing.x,d=timing.y;
                     float phase=timing.z;
                     const float strength=blurMode?timing.z:0;
@@ -4134,13 +4147,22 @@ public:
                             double cachedFirst=(!_scrubAdmissionDisabled && _identityFresh[i])?source.flowFirst:-1;
                             double cachedSecond=cachedFirst>=0?source.flowSecond:-1;
                             source.flowFirst=source.flowSecond=-1;
-                            double previousSample=-1,previousUpper=-1,previousLower=-1;
                             const double target=times[i];
+                            auto renderExposure=[&](bool alternate) {
+                            double previousSample=-1,previousUpper=-1,previousLower=-1;
                             // Trailing shutter covers up to two sequence frame periods,
                             // bounded by the original clip start and nine samples.
                             const double exposure=blurMode?std::min({2.0*d/n*strength,
                                 static_cast<double>(timing.w),target}):0.0;
-                            const bool integrate=exposure>1e-8;
+                            const auto o0=alternate?layers[i].flowAltSamples0:layers[i].flowSamples0;
+                            const auto o1=alternate?layers[i].flowAltSamples1:layers[i].flowSamples1;
+                            std::array<double,9> offsets{o0.x,o0.y,o0.z,o0.w,o1.x,o1.y,o1.z,o1.w,0};
+                            if(!scheduled)for(int j=0;j<9;j++)offsets[j]=-exposure*(8-j)/8;
+                            const bool backwards=offsets[0]>0;
+                            for(int j=0;j<9;j++)if(!std::isfinite(offsets[j]) || std::abs(offsets[j])>16*d/n+1e-5 ||
+                                target+offsets[j]<-1e-6 || (j && (backwards?offsets[j]>offsets[j-1]+1e-6:offsets[j]<offsets[j-1]-1e-6)))
+                                throw std::runtime_error("Invalid optical flow sample clock.");
+                            const bool integrate=blurMode && std::abs(offsets[0])>1e-8;
                             const int samples=integrate?9:1;
                             if(integrate) {
                                 if(!source.flow->HasExposureStorage())
@@ -4148,7 +4170,7 @@ public:
                                 source.flow->BeginExposure(_context.Get());
                             }
                             for(int sample=0;sample<samples;sample++) {
-                                const double at=integrate?target-exposure+exposure*sample/(samples-1):target;
+                                const double at=integrate?std::max(0.0,target+offsets[sample]):target;
                                 // A tiny backward request at exact PTS lets the shutter
                                 // classify the preceding cut even at an interval endpoint.
                                 const double request=integrate?std::max(0.0,at-1e-6):at;
@@ -4157,7 +4179,8 @@ public:
                                 if(!cached) {
                                     // Resolve a previous pair's still-pending cut before its field is overwritten.
                                     if(integrate && sample>0 && previousUpper>previousLower &&
-                                        previousSample<(previousLower+previousUpper)*.5 && request>=previousUpper) {
+                                        ((!backwards && previousSample<(previousLower+previousUpper)*.5 && request>=previousUpper) ||
+                                         (backwards && previousSample>=(previousLower+previousUpper)*.5 && request<previousLower))) {
                                         submitted=true;
                                         source.flow->ResetExposureOnCut(_context.Get());
                                         fenceAttempted=true;WaitFence();fenceComplete=true;
@@ -4202,15 +4225,17 @@ public:
                                     phase=static_cast<float>(std::clamp((at-cachedFirst)/(cachedSecond-cachedFirst),0.0,1.0));
                                     submitted=true;
                                     // Freeze selects the first presentation at or after its source anchor.
-                                    source.flow->Synthesize(_context.Get(),!blurMode && timing.w==1 && phase>0?1.f:phase);
+                                    source.flow->Synthesize(_context.Get(),freeze && phase>0?1.f:phase);
                                     image=source.flow->Output();
                                     const double midpoint=(cachedFirst+cachedSecond)*.5;
-                                    crossedCut=sample>0 && previousSample<midpoint && at>=midpoint;
+                                    crossedCut=sample>0 && (backwards?previousSample>=midpoint && at<midpoint:
+                                        previousSample<midpoint && at>=midpoint);
                                 }
                                 if(integrate) {
                                     // If a sparse sample skipped an entire uncertified
                                     // source interval, discard old exposure conservatively.
-                                    const bool gap=sample>0 && cachedFirst>previousUpper+1e-7;
+                                    const bool gap=sample>0 && (backwards?
+                                        (cachedSecond>=0 && cachedSecond<previousLower-1e-7):cachedFirst>previousUpper+1e-7);
                                     submitted=true;
                                     source.flow->AccumulateExposure(_context.Get(),image,crossedCut,gap);
                                 }
@@ -4224,6 +4249,22 @@ public:
                             }
                             if(integrate) {
                                 submitted=true;source.flow->FinishExposure(_context.Get());
+                                fenceAttempted=true;WaitFence();fenceComplete=true;
+                                submitted=false;fenceAttempted=false;fenceComplete=false;
+                                source.flowSingle=false;
+                            }
+                            };
+                            renderExposure(false);
+                            if(scheduled && control.y>0) {
+                                if(!source.flow->HasEndpointStorage())
+                                    CheckNewScratchBytes(GpuOpticalFlow::EndpointBytes(flowWidth,flowHeight));
+                                submitted=true;
+                                source.flow->SaveEndpoint(_context.Get(),source.FlowView());
+                                fenceAttempted=true;WaitFence();fenceComplete=true;
+                                submitted=false;fenceAttempted=false;fenceComplete=false;
+                                renderExposure(true);
+                                submitted=true;
+                                source.flow->MixEndpoints(_context.Get(),source.FlowView(),control.y);
                                 fenceAttempted=true;WaitFence();fenceComplete=true;
                                 submitted=false;fenceAttempted=false;fenceComplete=false;
                                 source.flowSingle=false;
