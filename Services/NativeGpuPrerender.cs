@@ -216,10 +216,7 @@ internal static class NativeGpuPrerender
 
     internal static RenderSequence? Candidate(RenderSequence slice)
     {
-        bool flowOnlyHistory=GpuOpticalFlowTiming.Enabled && slice.Clips.Any(GpuOpticalFlowTiming.HasShutter) &&
-            slice.Clips.All(c=>c.NestedSequence is null && (c.SoftwareEffectStack??c.Effects.EffectStack)?.Any(e=>e.Enabled &&
-                e.Kind!=StackEffectKind.OpticalFlowMotionBlur && (StackEffectRules.IsTemporal(e.Kind) ||
-                    StackEffectRules.HasParameterKeys(e) || e.Kind==StackEffectKind.AnimatedFilmGrain))!=true);
+        bool flowOnlyHistory=FlowOnlyHistory(slice);
         if ((slice.VideoPrerollFrames != 0 && !flowOnlyHistory) ||
             (slice.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709) != VideoColourSpace.Rec709 ||
             Math.Abs(slice.Settings.AspectRatio - 16d / 9d) > .001 ||
