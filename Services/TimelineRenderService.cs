@@ -33,7 +33,8 @@ internal sealed record RenderClip(
     IReadOnlyList<StackEffect>? SourceEffects = null,
     string ClipId = "", string SourceGeneration = "", bool StableVideoClock = false,
     double MaskTimelineDuration = 0, double MaskSourceAspect = 0,
-    [property: System.Text.Json.Serialization.JsonIgnore] ClipIntermediateReference? PreviewIntermediate = null)
+    [property: System.Text.Json.Serialization.JsonIgnore] ClipIntermediateReference? PreviewIntermediate = null,
+    bool PreparedOpticalReverse = false)
 {
     public ClipTimeRemap TimeRemap => Remap ?? new();
     public double FullMaskDuration => MaskTimelineDuration>0 ? MaskTimelineDuration : MaskLocalStart+Duration;
@@ -1010,6 +1011,8 @@ internal static class TimelineRenderService
             }
         }
         token.ThrowIfCancellationRequested();
+        await using var reverse=await OpticalReversePreparation.PrepareAsync(sequence,token);
+        sequence=reverse.Sequence;
         var available = await DetectEncodersAsync(token);
         var candidates = ExportProfiles.Candidates(settings, available);
         if (!GpuWorkloadAdmission.Shared.NativeGpuAllowed)
