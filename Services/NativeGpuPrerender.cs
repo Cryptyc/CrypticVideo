@@ -310,9 +310,12 @@ internal static class NativeGpuPrerender
             var clip=candidate.Clips.Single();
             if(clip.IsAudio || clip.IsAdjustmentLayer || clip.NestedSequence is not null ||
                 clip.HasAudio || clip.PreviewIntermediate is not null ||
-                !NativeGpuExportService.IsFrameAligned(candidate.DurationSeconds,candidate.FrameRate))
+                !NativeGpuExportService.HasExactVideoEdits(candidate))
                 throw new NotSupportedException("HDR alpha requires one original independent clip.");
             var asset=await FfmpegMediaService.ProbeAsync(clip.SourcePath,token).ConfigureAwait(false);
+            if(!clip.IsStillImage && (!NativeGpuExportService.HasExactVideoCadence(asset,candidate.FrameRate) ||
+                asset.PixelFormat is not ("yuv420p10le" or "p010le" or "yuv420p" or "nv12")))
+                throw new NotSupportedException("HDR alpha native rendering requires exact original video cadence and supported pixels.");
             var plan=GpuCompositePlan.Build(candidate,new[]{asset},nativeHdr:true,exactFramePlayback:true,
                 deliveryCanvas:true,deliveryWidth:segment.Width,deliveryHeight:segment.Height);
             var settings=new ExportSettings(destination,"ffv1",segment.Width,segment.Height,20000,
