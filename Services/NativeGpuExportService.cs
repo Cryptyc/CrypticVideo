@@ -421,7 +421,7 @@ internal static class NativeGpuExportService
                 token.ThrowIfCancellationRequested();
                 progress?.Report(new RenderProgress(.88, "Mixing audio and muxing native video…"));
                 using (RendererProfiler.Measure("Native export audio mux phase"))
-                    await MuxAsync(sequence, settings, video, output, script, token).ConfigureAwait(false);
+                    await MuxAsync(sequence, settings, video, output, script, token,maximumVideoBytes).ConfigureAwait(false);
                 if (maximumVideoBytes is { } maximum && new FileInfo(output).Length > maximum)
                     throw new IOException("Native mux exceeded its output allowance.");
                 progress?.Report(new RenderProgress(.94, "Checking native export frame count and colour…"));
@@ -469,7 +469,7 @@ internal static class NativeGpuExportService
     }
 
     private static async Task MuxAsync(RenderSequence sequence, ExportSettings settings,
-        string video, string output, string script, CancellationToken token)
+        string video, string output, string script, CancellationToken token,long? maximumBytes=null)
     {
         var info = Tool("ffmpeg");
         Add(info, "-hide_banner", "-loglevel", "error", "-nostdin");
@@ -493,6 +493,7 @@ internal static class NativeGpuExportService
         Add(info, "-c:v", "copy");
         if (settings.Codec == ExportVideoCodec.Hevc) Add(info, "-tag:v", "hvc1");
         if (settings.Codec == ExportVideoCodec.Av1) Add(info, "-tag:v", "av01");
+        if(maximumBytes is {} limit)Add(info,"-fs",limit.ToString(CultureInfo.InvariantCulture));
         Add(info, "-t", sequence.DurationSeconds.ToString("0.######", CultureInfo.InvariantCulture),
             "-movflags", "+faststart", "-y", output);
         await RunTextAsync(info, "Native export audio mux", token, executionLimit: null)
