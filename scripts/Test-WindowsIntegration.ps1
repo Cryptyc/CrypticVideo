@@ -256,6 +256,7 @@ try {
     } else { Add-Step 'subject-inference' 'NotRun' 'Provide a trusted ONNX model and subject video.' }
     if ($Hardware) {
         $gpuNeeds = @('native-stage','benchmark-fixtures')
+        Invoke-Step 'optical-flow-hardware-benchmark' (Join-Path $nativeBuild 'Release/CrypticVideo.OpticalFlowSmoke.exe') @('--benchmark') -Needs @('native-build','shader-compile','optical-flow-warp') -TimeoutSeconds 600 -PassPattern '^PASS optical flow hardware benchmark'
         # Dedicated tagged SDR fixture avoids undefined colour metadata and
         # makes the no-fallback export check exercise an eligible source.
         $exportFixture = Join-Path $media 'native-export-rec709.mp4'
