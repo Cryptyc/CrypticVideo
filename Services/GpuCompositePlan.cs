@@ -121,6 +121,21 @@ internal sealed class GpuCompositePlan
         NativeHdrProfile = nativeHdrProfile;
     }
 
+    // Monitoring and delivery use identical source-raster geometry and
+    // transfer-encoded composition. Only the final output consumer differs.
+    internal static GpuCompositePlan BuildHdrMonitor(RenderSequence sequence,
+        IReadOnlyList<MediaAsset> media, int width, int height)
+    {
+        if (!sequence.FrameRate.IsValid || sequence.Clips.Where(c => !c.IsAudio).Any(c =>
+            !NativeGpuExportService.IsFrameAligned(c.Start, sequence.FrameRate) ||
+            !NativeGpuExportService.IsFrameAligned(c.Duration, sequence.FrameRate) ||
+            (!c.IsStillImage && !c.IsAdjustmentLayer &&
+                !NativeGpuExportService.IsFrameAligned(c.SourceIn, sequence.FrameRate))))
+            throw new NotSupportedException("Unified HDR requires frame-aligned video edits.");
+        return Build(sequence, media, nativeHdr: true, exactFramePlayback: true,
+            deliveryCanvas: true, deliveryWidth: width, deliveryHeight: height);
+    }
+
     public static GpuCompositePlan Build(RenderSequence sequence,
         IReadOnlyList<MediaAsset> media, bool preparedByFfmpeg = false,
         GpuCompositePlan? previous = null, bool nativeHdr = false, bool exactFramePlayback = false,
@@ -132,7 +147,7 @@ internal sealed class GpuCompositePlan
         if (sequence.VideoPrerollFrames != 0)
             throw new NotSupportedException("Pre-rolled video windows require the software timeline clock.");
         var working = sequence.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709;
-        if (nativeHdr && (working == VideoColourSpace.Rec709 || preparedByFfmpeg))
+        if (nativeHdr && (working is not (VideoColourSpace.Rec2020Pq or VideoColourSpace.Rec2020Hlg) || preparedByFfmpeg))
             throw new NotSupportedException("Native HDR requires an original PQ or HLG sequence.");
         if (!nativeHdr && working != VideoColourSpace.Rec709)
             throw new NotSupportedException(
@@ -290,6 +305,10 @@ internal sealed class GpuCompositePlan
             var grade = fx.Grade is { Enabled: true } g ? g : new ColorGrade();
             var sourceAsset = adjustment ? null : media.FirstOrDefault(m => string.Equals(m.FilePath,
                 clip.SourcePath, StringComparison.OrdinalIgnoreCase));
+            if (nativeHdr && (sourceAsset is not { HasVideo: true, IsMissing: false } ||
+                sourceAsset.ColourInfo is not { BitDepth: 10, FullRange: false, Rgb: false,
+                    Override: SourceColourOverride.Auto } assetColour || assetColour.Profile != working))
+                throw new NotSupportedException("Native HDR requires matching original source colour metadata.");
             GpuDeliveryGeometry? geometry = null;
             if (deliveryCanvas && !adjustment)
             {
