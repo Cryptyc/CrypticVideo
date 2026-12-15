@@ -178,7 +178,7 @@ public partial class MainWindow
                 }
             }
             Timeline.PreviewCacheRanges = _renderCache.Ranges;
-            Timeline.InvalidateVisual();
+            Timeline.InvalidateRuler();
             UpdateRenderCacheButton();
         });
         _renderCacheDebounce.Tick += (_, _) =>
@@ -318,7 +318,7 @@ public partial class MainWindow
             SetStatus($"Unable to save render cache preference: {ex.Message}");
         }
         Timeline.PreviewCacheRanges = _renderCache.Ranges;
-        Timeline.InvalidateVisual();
+        Timeline.InvalidateRuler();
         UpdateRenderCacheButton();
         RequestRenderCacheSchedule();
         if (_playingRequested)

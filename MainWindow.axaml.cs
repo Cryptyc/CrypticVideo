@@ -124,6 +124,8 @@ public partial class MainWindow : Window
     private bool _playbackEditKeptAudio;
     private long _stillSeekStamp;
     private bool _stillSeekCacheHit;
+    private bool _timelineScrubbing;
+    private long _scrubInspectorUpdatedAt;
     private bool _playingRequested;
     private int _gpuQualityStartSerial;
     private bool _closing;
@@ -182,6 +184,8 @@ public partial class MainWindow : Window
             SeekTo(time);
         };
         Timeline.PlayheadChanged += OnTimelineSeek;
+        Timeline.ScrubStarted += BeginTimelineScrub;
+        Timeline.ScrubCompleted += EndTimelineScrub;
         Timeline.ContextCommand += command =>
         {
             if (command == "RenderInPlace") RenderInPlace_Click(null, new RoutedEventArgs());
@@ -2152,6 +2156,7 @@ public partial class MainWindow : Window
 
     private void PausePlayback()
     {
+        _timelineScrubbing = false;
         _reverseScrubWarmCancellation?.Cancel();
         StopVoiceoverForPause();
         StopReverseShuttle();
@@ -2219,21 +2224,45 @@ public partial class MainWindow : Window
         _project.PlayheadSeconds = PreviewFrameConsistency.Snap(time,
             TimelineClipIndex.For(_project).EndTime(), _project.SequenceSettings.FrameRate);
         UpdateTimecode();
-        Timeline.Refresh();
+        Timeline.ShowPlayhead();
         UpdateInspector();
         QueueStillPreview(started);
+    }
+
+    private void BeginTimelineScrub()
+    {
+        if (_closing) return;
+        PausePlayback();
+        _timelineScrubbing = true;
+        _scrubInspectorUpdatedAt = 0;
+    }
+
+    private void EndTimelineScrub()
+    {
+        if (!_timelineScrubbing) return;
+        _timelineScrubbing = false;
+        UpdateInspector();
+        Timeline.ShowPlayhead();
     }
 
     private void OnTimelineSeek()
     {
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         GlobalResourceManager.Shared.ObserveInteractive();
-        PausePlayback();
+        if (!_timelineScrubbing || _playingRequested || _reverseActive)
+            BeginTimelineScrub();
         _project.PlayheadSeconds = PreviewFrameConsistency.Snap(
             _project.PlayheadSeconds, TimelineClipIndex.For(_project).EndTime(),
             _project.SequenceSettings.FrameRate);
         UpdateTimecode();
-        UpdateInspector();
+        // Keep animated inspector controls responsive without repeating all
+        // workspace/model-to-control synchronization for every pointer event.
+        if (_scrubInspectorUpdatedAt == 0 ||
+            System.Diagnostics.Stopwatch.GetElapsedTime(_scrubInspectorUpdatedAt).TotalMilliseconds >= 100)
+        {
+            UpdateInspector();
+            _scrubInspectorUpdatedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+        }
         QueueStillPreview(started);
     }
 

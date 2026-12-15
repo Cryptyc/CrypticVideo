@@ -102,6 +102,8 @@ public partial class TimelineView : Control
     public event Action<ClipKeyframeProperty, double>? KeyframeActivated;
     public event Action? SelectionChanged;
     public event Action? PlayheadChanged;
+    public event Action? ScrubStarted;
+    public event Action? ScrubCompleted;
     public event Action? ClipMoved;
     public event Action<TimelineClip>? AnimationDragChanged;
     /// <summary>Zoom changed by the wheel: (anchor time, anchor x inside the viewport).</summary>
@@ -1088,6 +1090,7 @@ public partial class TimelineView : Control
             SelectedClipId = null;
             SelectionChanged?.Invoke();
             _gesture = Gesture.Playhead;
+            ScrubStarted?.Invoke();
             UpdatePlayhead(point.X, e.KeyModifiers);
         }
         else
@@ -1435,6 +1438,15 @@ public partial class TimelineView : Control
 
     private void FinishGesture()
     {
+        if (_gesture == Gesture.Playhead)
+        {
+            _gesture = Gesture.None;
+            _snapGuideTime = null;
+            _snapGuideLabel = "";
+            ScrubCompleted?.Invoke();
+            InvalidateOverlay();
+            return;
+        }
         if (_gesture == Gesture.Advanced && _editChanged)
             _advancedEdit?.Complete();
         var changed = (_gesture is Gesture.Move or Gesture.TrimStart or Gesture.TrimEnd
@@ -1489,6 +1501,8 @@ public partial class TimelineView : Control
             e.Pointer.Capture(null);
             return;
         }
+        if (_gesture == Gesture.Playhead)
+            UpdatePlayhead(e.GetPosition(this).X, e.KeyModifiers, skipUnchanged: true);
         FinishGesture();
         e.Pointer.Capture(null);
     }
