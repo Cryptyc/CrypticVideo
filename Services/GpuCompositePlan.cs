@@ -173,7 +173,7 @@ internal sealed class GpuCompositePlan
         if (!sequence.FrameRate.IsValid || sequence.Clips.Where(c => !c.IsAudio).Any(c =>
             !NativeGpuExportService.IsFrameAligned(c.Start, sequence.FrameRate) ||
             !NativeGpuExportService.IsFrameAligned(c.Duration, sequence.FrameRate) ||
-            (!c.IsStillImage && !c.IsAdjustmentLayer &&
+            (!c.IsStillImage && !c.IsAdjustmentLayer && !GpuOpticalFlowTiming.WantsFlow(c) &&
                 !NativeGpuExportService.IsFrameAligned(c.SourceIn, sequence.FrameRate))))
             throw new NotSupportedException("Unified HDR requires frame-aligned video edits.");
         var plan=Build(sequence, media, nativeHdr: true, exactFramePlayback: true,
@@ -873,7 +873,7 @@ internal sealed class GpuCompositePlan
                 times[i]=clip.TimeRemap.Enabled?clip.TimeRemap.SourceAt(clip.SourceIn,local):clip.SourceIn+local;
                 param.Additional.W=shutter is null?4:5;
                 param.OrderedStack[31].Flags=new Vector4(rate.Numerator,rate.Denominator,
-                    (float)(shutter?.Amount??0),(float)Math.Clamp(local,0,2));
+                    (float)(shutter?.Amount??0),shutter is null?(clip.TimeRemap.Freeze?1:0):(float)Math.Clamp(local,0,2));
             }
             if (mask is { Shape: ClipMaskShape.Polygon, RingCount:1 } && (l.MaskPlans?[0].Sum() ?? mask.OutlineVertexCount) <= 16)
             {
