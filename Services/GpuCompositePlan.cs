@@ -19,7 +19,7 @@ internal sealed record GpuCompositeLayer(RenderClip Clip,
 
 // All rectangles are origin.xy / size.zw, normalized to their enclosing
 // raster. Decoder padding is not image content and never contributes alpha.
-internal sealed record GpuDeliveryGeometry(Vector4 Canvas, Vector4 Layer, Vector4 Texture)
+internal sealed record GpuDeliveryGeometry(Vector4 Canvas, Vector4 Layer, int RasterWidth, int RasterHeight)
 {
     internal static GpuDeliveryGeometry Create(SequenceSettings sequence, int outputWidth,
         int outputHeight, int sourceWidth, int sourceHeight, CanvasFit fit, bool still)
@@ -42,14 +42,12 @@ internal sealed record GpuDeliveryGeometry(Vector4 Canvas, Vector4 Layer, Vector
         if (fit == CanvasFit.Fill) { lw = (lw + 1) & ~1; lh = (lh + 1) & ~1; }
         // A pathological source aspect must not cause a huge software proof
         // allocation or a zero-width image on the native path.
-        if (lw is < 2 or > 16384 || lh is < 2 or > 16384)
+        if (lw is < 2 or > 8192 || lh is < 2 or > 8192 || (long)lw * lh > 16_777_216)
             throw new NotSupportedException("Native fitted layer exceeds bounded geometry.");
-        var decoderScale = Math.Min(outputWidth / (double)sourceWidth, outputHeight / (double)sourceHeight);
-        var tw = still ? outputWidth : Nearest(sourceWidth * decoderScale);
-        var th = still ? outputHeight : Nearest(sourceHeight * decoderScale);
-        if (tw < 2 || th < 2) throw new NotSupportedException("Native decoder image is too small.");
-        return new(Rect(outputWidth, outputHeight, cw, ch), Rect(cw, ch, lw, lh),
-            Rect(outputWidth, outputHeight, tw, th));
+        // The export-only decoder/WIC path directly produces this raster
+        // without first fitting it into the output box. Fill never upscales
+        // a letterboxed intermediate; zoom/pan can still reveal the source.
+        return new(Rect(outputWidth, outputHeight, cw, ch), Rect(cw, ch, lw, lh), lw, lh);
     }
 }
 
@@ -436,6 +434,8 @@ internal sealed class GpuCompositePlan
                 masks.Select(m=>m.TessellationPlan(Math.Max(sequence.Settings.Width,sequence.Settings.Height))).ToArray(),pin,orderedEffects,clockEffects,geometry));
         }
 
+        if (list.Sum(l => l.DeliveryGeometry is { } g ? (long)g.RasterWidth * g.RasterHeight : 0L) > 33_554_432)
+            throw new NotSupportedException("Native delivery source raster budget exceeded.");
         RendererProfiler.Observe("Incremental graph reused nodes", graph.Delta.ReusedNodes);
         RendererProfiler.Observe("Incremental graph reused subtrees", graph.ReusedSubtrees);
         RendererProfiler.Observe("Incremental graph dirty nodes", graph.Delta.DirtyNodes.Count);
@@ -658,7 +658,7 @@ internal sealed class GpuCompositePlan
                 param.Operation.Y = -2;
                 param.Polygon5 = geometry.Canvas;
                 param.Polygon6 = geometry.Layer;
-                param.Polygon7 = geometry.Texture;
+                param.Polygon7 = new Vector4(0, 0, 1, 1);
             }
             param.Operation.Z = l.Masks.Count;
             for (var maskIndex = 0; maskIndex < l.Masks.Count; maskIndex++)

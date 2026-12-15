@@ -51,6 +51,7 @@ using Microsoft::WRL::ComPtr;
 extern "C" {
 int __cdecl cv_gpu_open_compositor(const wchar_t*, int, int, void**) noexcept;
 int __cdecl cv_gpu_open_hdr_compositor(const wchar_t*,int,int,int,void**) noexcept;
+int __cdecl cv_gpu_open_export_compositor(const wchar_t*,int,int,int,void**) noexcept;
 int __cdecl cv_gpu_decode(void*, double, int, double*, int*) noexcept;
 int __cdecl cv_gpu_decode_export(void*, double, int, double*, int*) noexcept;
 int __cdecl cv_gpu_decode_scrub(void*,double,int,double*,int*,int,int64_t*) noexcept;
@@ -723,7 +724,9 @@ bool DeliveryUV(float2 uv,out float2 sampleUV) {
     float2 centre=layer.xy+.5*layer.zw+Transform.xy;
     float2 source=(local-centre)/(layer.zw*max(.0001,Transform.z))+.5;
     if(any(source<0)||any(source>=1))return false;
-    float2 inset=.5/MaskControl.zw;
+    uint rasterW,rasterH;
+    LayerImage.GetDimensions(rasterW,rasterH);
+    float2 inset=.5/float2(rasterW,rasterH);
     sampleUV=clamp(textureRect.xy+source*textureRect.zw,
         textureRect.xy+inset,textureRect.xy+textureRect.zw-inset);
     return true;
@@ -1138,6 +1141,7 @@ struct Source {
     int64_t scrubPts=std::numeric_limits<int64_t>::min();
     bool adjustment{};
     bool still{};
+    int exportWidth{},exportHeight{};
     ComPtr<ID3D11Texture2D> texture;
     ComPtr<ID3D11ShaderResourceView> view;
     ComPtr<IDXGIKeyedMutex> mutex;
@@ -1398,7 +1402,9 @@ class Compositor {
         ComPtr<IWICBitmapScaler> scaler;
         Check(factory->CreateBitmapScaler(&scaler),
             "Cannot allocate bounded graphics image scaler");
-        Check(scaler->Initialize(image.Get(),_width,_height,
+        const int rasterWidth=source.exportWidth?source.exportWidth:_width;
+        const int rasterHeight=source.exportHeight?source.exportHeight:_height;
+        Check(scaler->Initialize(image.Get(),rasterWidth,rasterHeight,
             WICBitmapInterpolationModeFant),
             "Cannot size title PNG to GPU canvas");
         ComPtr<IWICFormatConverter> converter;
@@ -1409,14 +1415,14 @@ class Compositor {
             WICBitmapDitherTypeNone,nullptr,0,
             WICBitmapPaletteTypeCustom),
             "Cannot decode transparent title pixels");
-        const auto stride=static_cast<UINT>(_width*4);
-        std::vector<uint8_t> pixels(static_cast<size_t>(stride)*_height);
+        const auto stride=static_cast<UINT>(rasterWidth*4);
+        std::vector<uint8_t> pixels(static_cast<size_t>(stride)*rasterHeight);
         Check(converter->CopyPixels(nullptr,stride,
             static_cast<UINT>(pixels.size()),pixels.data()),
             "Cannot upload WIC title image");
         D3D11_TEXTURE2D_DESC td{};
-        td.Width=static_cast<UINT>(_width);
-        td.Height=static_cast<UINT>(_height);
+        td.Width=static_cast<UINT>(rasterWidth);
+        td.Height=static_cast<UINT>(rasterHeight);
         td.MipLevels=td.ArraySize=1;
         td.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
         td.SampleDesc.Count=1;
@@ -1454,7 +1460,8 @@ class Compositor {
             "Decoder and GPU compositor devices cannot share D3D11 textures");
         D3D11_TEXTURE2D_DESC desc{}; source.texture->GetDesc(&desc);
         if(desc.Format!=(_hdrProfile?DXGI_FORMAT_R10G10B10A2_UNORM:DXGI_FORMAT_B8G8R8A8_UNORM) ||
-           desc.Width!=static_cast<UINT>(_width) || desc.Height!=static_cast<UINT>(_height))
+           desc.Width!=static_cast<UINT>(source.exportWidth?source.exportWidth:_width) ||
+           desc.Height!=static_cast<UINT>(source.exportHeight?source.exportHeight:_height))
             throw std::runtime_error("Decoder output format or dimensions do not match compositor.");
         Check(source.texture.As(&source.mutex),"D3D11VA layer has no keyed mutex");
         Check(_device->CreateShaderResourceView(source.texture.Get(),
@@ -1485,6 +1492,16 @@ class Compositor {
 
     void OpenDecoder(Source& source) {
         VerifySource(source);
+        if(source.exportWidth) {
+            // Dedicated stretched output has a different semantic identity
+            // from the viewer's fitted decoder. It must never enter its pool.
+            if(cv_gpu_open_export_compositor(source.path.c_str(),source.exportWidth,
+                source.exportHeight,_hdrProfile,&source.decoder)!=0)
+                throw std::runtime_error("Cannot open dedicated GPU delivery raster.");
+            BindDecoder(source);
+            VerifySource(source);
+            return;
+        }
         const DecoderKey key{Identify(source.path),_adapterId,_width,_height};
         if(!_hdrProfile && _hasAdapterId && _poolHealthy && !MemoryPressured()) {
             source.decoder=gDecoderPool.Take(key,_poolEpoch);
@@ -2477,7 +2494,7 @@ class Compositor {
         const RenderTexture& below,const RenderTexture& output,
         EffectCheckpoint* checkpoint,bool reuseEffect) {
         if(params.operation.y==-2 && (!_exportEncoder || source.adjustment ||
-            params.operation.z!=0 || params.advancedColour.w!=0))
+            !source.exportWidth || params.operation.z!=0 || params.advancedColour.w!=0))
             throw std::runtime_error("Invalid native delivery geometry stage.");
         bool effectWritten=false;
         D3D11_VIEWPORT viewport{};
@@ -2831,6 +2848,29 @@ public:
         }
         _exportEncoder=std::make_unique<cvexport::Encoder>(_device.Get(),
             _context.Get(),_width,_height,path,hevc,rateNum,rateDen,kbps,_hdrProfile,cll,fall);
+    }
+    void ConfigureExportRaster(int index,int width,int height) {
+        if(!_exportEncoder || !_poolHealthy || index<0 || index>=Count() ||
+            width<2 || height<2 || width>8192 || height>8192 ||
+            uint64_t(width)*height>16777216ull)
+            throw std::runtime_error("Invalid export source raster.");
+        auto& source=*_sources[index];
+        if(source.adjustment || source.acquired || source.exportWidth)
+            throw std::runtime_error("Invalid export source state.");
+        uint64_t pixels=uint64_t(width)*height;
+        for(const auto& other:_sources)
+            pixels+=uint64_t(other->exportWidth)*other->exportHeight;
+        if(pixels>33554432ull)throw std::runtime_error("Export source raster budget exceeded.");
+        DropSource(source);
+        CheckNewScratchBytes(uint64_t(width)*height*4);
+        source.exportWidth=width; source.exportHeight=height;
+        if(source.still) {
+            VerifySource(source);
+            LoadPng(source,source.path.c_str());
+            VerifySource(source);
+        } else OpenDecoder(source);
+        SampleMemory();
+        if(MemoryPressured())throw std::runtime_error("Export raster exceeds GPU memory budget.");
     }
     void EncodeExportFrame(int slot,int64_t frameIndex) {
         if(!_poolHealthy || !_exportEncoder || slot<0 || slot>=kPoolSize)
@@ -3947,7 +3987,15 @@ __declspec(dllexport) int __cdecl cv_composite_export_open_hdr(
     catch(const std::exception& ex) {compositor->SetError(ex);return -1;}
     catch(...) {return -1;}
 }
-__declspec(dllexport) unsigned int __cdecl cv_composite_export_abi() noexcept { return 5; }
+__declspec(dllexport) unsigned int __cdecl cv_composite_export_abi() noexcept { return 6; }
+__declspec(dllexport) int __cdecl cv_composite_export_raster(
+    void* handle,int source,int width,int height) noexcept {
+    if(!handle)return -1;
+    auto* compositor=reinterpret_cast<Compositor*>(handle);
+    try {compositor->ConfigureExportRaster(source,width,height);return 0;}
+    catch(const std::exception& ex){compositor->InvalidatePool();compositor->SetError(ex);return -1;}
+    catch(...){compositor->InvalidatePool();return -1;}
+}
 __declspec(dllexport) int __cdecl cv_composite_export_open(
     void* handle,const wchar_t* path,int hevc,int rateNum,int rateDen,int kbps) noexcept {
     if(!handle) return -1;

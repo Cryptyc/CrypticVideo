@@ -366,6 +366,12 @@ internal sealed class NativeGpuCompositor : IDisposable
         _api.BeginExport(_handle, path, codec, rateNumerator, rateDenominator, bitrateKbps,hdrProfile,cll,fall);
     }
 
+    internal void ConfigureExportRaster(int source, int width, int height)
+    {
+        if (_handle == IntPtr.Zero) throw new ObjectDisposedException(nameof(NativeGpuCompositor));
+        _api.ConfigureExportRaster(_handle, source, width, height);
+    }
+
     internal void EncodeExportFrame(int slot, long index)
     {
         if (_handle == IntPtr.Zero)
@@ -460,6 +466,9 @@ internal sealed class NativeGpuCompositor : IDisposable
         private readonly CloseDelegate _close;
         private readonly CloseDelegate? _closeUnpooled;
         private readonly ExportOpenDelegate? _exportOpen;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int ExportRasterDelegate(IntPtr handle, int source, int width, int height);
+        private readonly ExportRasterDelegate? _exportRaster;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl,CharSet=CharSet.Unicode)]
         private delegate int HdrExportOpenDelegate(IntPtr handle,[MarshalAs(UnmanagedType.LPWStr)] string path,int hevc,int numerator,int denominator,int bitrate,int cll,int fall);
         private readonly HdrExportOpenDelegate? _hdrExportOpen;
@@ -708,12 +717,14 @@ internal sealed class NativeGpuCompositor : IDisposable
             if (NativeLibrary.TryGetExport(dll,"cv_composite_export_open_hdr",out var hdrExportOpen))
                 _hdrExportOpen=Marshal.GetDelegateForFunctionPointer<HdrExportOpenDelegate>(hdrExportOpen);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_export_abi", out var exportAbi) &&
-                Marshal.GetDelegateForFunctionPointer<AbiDelegate>(exportAbi)() == 5 &&
+                Marshal.GetDelegateForFunctionPointer<AbiDelegate>(exportAbi)() == 6 &&
+                NativeLibrary.TryGetExport(dll, "cv_composite_export_raster", out var exportRaster) &&
                 NativeLibrary.TryGetExport(dll, "cv_composite_export_open", out var exportOpen) &&
                 NativeLibrary.TryGetExport(dll, "cv_composite_export_frame", out var exportFrame) &&
                 NativeLibrary.TryGetExport(dll, "cv_composite_export_finish", out var exportFinish))
             {
                 _exportOpen = Marshal.GetDelegateForFunctionPointer<ExportOpenDelegate>(exportOpen);
+                _exportRaster = Marshal.GetDelegateForFunctionPointer<ExportRasterDelegate>(exportRaster);
                 _exportFrame = Marshal.GetDelegateForFunctionPointer<ExportFrameDelegate>(exportFrame);
                 _exportFinish = Marshal.GetDelegateForFunctionPointer<ExportFinishDelegate>(exportFinish);
             }
@@ -820,6 +831,12 @@ internal sealed class NativeGpuCompositor : IDisposable
                 throw new NotSupportedException("Native export ABI unavailable; rebuild the optional GPU DLL.");
             if (_exportOpen(handle, path, (int)codec, numerator, denominator, bitrate) != 0)
                 throw new InvalidOperationException("Native GPU encoder open failed: " + Error(handle));
+        }
+
+        public void ConfigureExportRaster(IntPtr handle, int source, int width, int height)
+        {
+            if (_exportRaster is null || _exportRaster(handle, source, width, height) != 0)
+                throw new InvalidOperationException("Native source raster configuration failed: " + Error(handle));
         }
 
         public void EncodeExportFrame(IntPtr handle, int slot, long index)

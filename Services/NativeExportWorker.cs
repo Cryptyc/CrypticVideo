@@ -10,7 +10,7 @@ namespace CrypticVideo.Services;
 internal static class NativeExportWorker
 {
     internal const string Argument = "--native-export-worker";
-    private const int Magic = 0x43564543; // CVEC: codec ID and encoder identity handshake
+    private const int Magic = 0x43564544; // CVED: dedicated export source raster sizes
     private const int PrerenderMagic = 0x43565052; // CVPR: lossless SDR composite
     private const int PlaybackMagic = 0x43565043; // CVPC: bounded opaque H264 cache with encoder identity
     private const int AlphaMagic = 0x43564150; // CVAP: transparent clip intermediate
@@ -63,8 +63,11 @@ internal static class NativeExportWorker
 
     internal static byte[] Header(IReadOnlyList<string> paths, int width, int height,
         string output, bool hevc, int numerator, int denominator, int bitrate, long count,
-        int hdrProfile=0,int cll=0,int fall=0, long? prerenderMaximumBytes=null, bool transparent=false, bool gpuPlayback=false, bool av1=false)
+        int hdrProfile=0,int cll=0,int fall=0, long? prerenderMaximumBytes=null, bool transparent=false, bool gpuPlayback=false, bool av1=false,
+        IReadOnlyList<GpuDeliveryGeometry?>? geometry=null)
     {
+        if (geometry is not null && (prerenderMaximumBytes.HasValue || geometry.Count != paths.Count))
+            throw new ArgumentException("Source raster sizes require delivery mode and one entry per stage.");
         if (av1 && (hevc || prerenderMaximumBytes.HasValue || hdrProfile != 0))
             throw new ArgumentException("AV1 requires SDR delivery mode.");
         using var stream = new MemoryStream();
@@ -81,6 +84,11 @@ internal static class NativeExportWorker
             writer.Write(hdrProfile); writer.Write(cll); writer.Write(fall);
             foreach (var path in paths) writer.Write(path);
             if (prerenderMaximumBytes is { } maximum) writer.Write(maximum);
+            else for (int i = 0; i < paths.Count; ++i)
+            {
+                writer.Write(geometry?[i]?.RasterWidth ?? 0);
+                writer.Write(geometry?[i]?.RasterHeight ?? 0);
+            }
         }
         return stream.ToArray();
     }
@@ -123,7 +131,9 @@ internal static class NativeExportWorker
                 sequence.FrameRate.Denominator, settings.VideoBitrateKbps, count,
                 (int)plan.NativeHdrProfile, sequence.ColourSettings?.ExportMaxCll ?? 0,
                 sequence.ColourSettings?.ExportMaxFall ?? 0, prerenderMaximumBytes, transparent, gpuPlayback,
-                av1: settings.Codec == ExportVideoCodec.Av1),
+                av1: settings.Codec == ExportVideoCodec.Av1,
+                geometry: prerenderMaximumBytes.HasValue ? null :
+                    plan.Layers.Select(l => l.DeliveryGeometry).ToArray()),
                 input, output, process, child.ExecutionToken, encoderHandshake).ConfigureAwait(false);
             var encoderName = encoderHandshake ? EncoderName(backend, settings.Codec) : "png";
             var report = Stopwatch.StartNew();
@@ -274,6 +284,21 @@ internal static class NativeExportWorker
                 if (gpuPlayback && new FileInfo(path).Length > playbackMaximum)
                     throw new IOException("Native playback intermediate exceeded disk allowance.");
             }
+            var rasters = new (int Width, int Height)[stages];
+            if (!gpuPlayback)
+            {
+                long total = 0;
+                for (int i = 0; i < stages; ++i)
+                {
+                    int rw = reader.ReadInt32(), rh = reader.ReadInt32();
+                    if ((rw != 0 || rh != 0) && (rw is < 2 or > 8192 || rh is < 2 or > 8192 ||
+                        (long)rw * rh > 16_777_216 || string.IsNullOrEmpty(paths[i])))
+                        throw new InvalidDataException("Invalid native delivery source raster.");
+                    total += (long)rw * rh;
+                    if (total > 33_554_432) throw new InvalidDataException("Native delivery raster budget exceeded.");
+                    rasters[i] = (rw, rh);
+                }
+            }
             var renderer = NativeGpuCompositor.OpenPaths(paths, width, height,hdrProfile);
             try
             {
@@ -281,6 +306,9 @@ internal static class NativeExportWorker
                     throw new NotSupportedException("Native compositor adapter identity unavailable.");
                 var backend = EncoderForVendor(adapter.VendorId);
                 renderer.BeginExport(path, codec, numerator, denominator, bitrate,hdrProfile,cll,fall);
+                for (int i = 0; i < rasters.Length; ++i)
+                    if (rasters[i].Width != 0)
+                        renderer.ConfigureExportRaster(i, rasters[i].Width, rasters[i].Height);
                 void Ready() { output.WriteByte(Ack); output.Flush(); }
                 output.WriteByte(backend); output.Flush();
                 var times = new double[stages];
