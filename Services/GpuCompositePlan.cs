@@ -15,7 +15,7 @@ internal sealed record GpuCompositeLayer(RenderClip Clip,
     ColorGrade BasicGrade, bool Grayscale, bool IsAdjustment = false,
     IReadOnlyList<int[]>? MaskPlans = null, ClipMask? CornerPin = null,
     bool OrderedEffects = false, bool ExactClock = false,
-    GpuDeliveryGeometry? DeliveryGeometry = null);
+    GpuDeliveryGeometry? DeliveryGeometry = null,int SourceWidth=0,int SourceHeight=0);
 
 // All rectangles are origin.xy / size.zw, normalized to their enclosing
 // raster. Dedicated source textures contain only the visible fitted image.
@@ -203,6 +203,22 @@ internal sealed class GpuCompositePlan
             throw new NotSupportedException("HDR cache plus live stages exceed persistent decoder/raster capacity.");
         return new GpuCompositePlan(layers,basis.Graph,false,basis.NativeHdrProfile,true,basis._positionSpace)
             { _liveLayerCount=live?.Layers.Count??0 };
+    }
+
+    internal GpuCompositePlan ResizeHdrMonitor(int width,int height)
+    {
+        if(NativeHdrProfile==VideoColourSpace.Rec709)throw new NotSupportedException("HDR resize requires native HDR.");
+        var settings=Graph.Snapshot.Settings;
+        var layers=Layers.Select(l=>l.IsAdjustment?l:l with {
+            DeliveryGeometry=GpuDeliveryGeometry.Create(settings,width,height,l.SourceWidth,l.SourceHeight,l.Clip.Fit)
+        }).ToArray();
+        ValidateHdrScratchBudget(layers,width,height,NativeHdrProfile);
+        if(layers.Sum(l=>l.DeliveryGeometry is {} g?(long)g.RasterWidth*g.RasterHeight:0)>67_108_864)
+            throw new NotSupportedException("HDR resized raster capacity exceeded.");
+        var fitted=settings.FitWithin(width,height);
+        var position=settings.FitWithin(960,540);
+        return new GpuCompositePlan(layers,Graph,PreparedByFfmpeg,NativeHdrProfile,true,
+            new Vector2(position.Width,position.Width*(float)fitted.Height/fitted.Width)) { _liveLayerCount=_liveLayerCount };
     }
 
     public static GpuCompositePlan Build(RenderSequence sequence,
@@ -547,10 +563,11 @@ internal sealed class GpuCompositePlan
             list.Add(new GpuCompositeLayer(clip, track?.Opacity ?? 1,
                 masks, grade,
                 fx.EffectPreset == ClipEffectPreset.Grayscale, adjustment,
-                masks.Select(m=>m.TessellationPlan(Math.Max(sequence.Settings.Width,sequence.Settings.Height))).ToArray(),pin,orderedEffects,clockEffects,geometry));
+                masks.Select(m=>m.TessellationPlan(Math.Max(sequence.Settings.Width,sequence.Settings.Height))).ToArray(),pin,orderedEffects,clockEffects,geometry,
+                sourceAsset?.Width??0,sourceAsset?.Height??0));
         }
 
-        if(nativeHdr && deliveryCanvas) ValidateHdrScratchBudget(list,deliveryWidth,deliveryHeight);
+        if(nativeHdr && deliveryCanvas) ValidateHdrScratchBudget(list,deliveryWidth,deliveryHeight,working);
         if (list.Sum(l => l.DeliveryGeometry is { } g ? (long)g.RasterWidth * g.RasterHeight : 0L) > 67_108_864)
             throw new NotSupportedException("Native delivery source raster budget exceeded.");
         RendererProfiler.Observe("Incremental graph reused nodes", graph.Delta.ReusedNodes);
@@ -564,7 +581,7 @@ internal sealed class GpuCompositePlan
     // Mirrors the native size-keyed scratch slots. Reserve the maximum
     // combination per size across the session, not just one effect pass.
     // Offline callers must fall back at the requested raster, not downscale.
-    internal static void ValidateHdrScratchBudget(IReadOnlyList<GpuCompositeLayer> layers,int width,int height)
+    internal static void ValidateHdrScratchBudget(IReadOnlyList<GpuCompositeLayer> layers,int width,int height,VideoColourSpace working)
     {
         var bySize=new Dictionary<(int Width,int Height),(int Effects,bool Mask,bool Normalize)>();
         foreach(var layer in layers)
@@ -586,10 +603,8 @@ internal sealed class GpuCompositePlan
                     }
             }
             var old=bySize.GetValueOrDefault(size);
-            // Working profile is not in the layer. Reserve normalization
-            // for every non-adjustment ordered/masked source conservatively.
             bySize[size]=(Math.Max(old.Effects,effects),old.Mask||layer.Masks.Count!=0,
-                old.Normalize||!layer.IsAdjustment);
+                old.Normalize||(!layer.IsAdjustment && (layer.Clip.IsStillImage || layer.Clip.ColourInfo?.Profile!=working)));
         }
         foreach(var pair in bySize)
         {
