@@ -572,7 +572,7 @@ internal static class NativeGpuExportService
         }
     }
 
-    private static async Task ValidateContainerAsync(RenderSequence sequence, ExportSettings settings,
+    internal static async Task ValidateContainerAsync(RenderSequence sequence, ExportSettings settings,
         string output, long count, long? expectedAudioSamples, CancellationToken token)
     {
         var info = Tool("ffprobe");
@@ -661,7 +661,7 @@ internal static class NativeGpuExportService
             n.ToString(CultureInfo.InvariantCulture) + ")")) +
         "',setpts=N/(" + rate.Ffmpeg + "*TB),format=" + format;
 
-    private static async Task ValidateParityAsync(RenderSequence sequence, ExportSettings settings,
+    internal static async Task ValidateParityAsync(RenderSequence sequence, ExportSettings settings,
         string output, string script, IReadOnlyList<long> frames, CancellationToken token)
     {
         var hdr=VideoColourManagement.Hdr(settings.OutputColour);
@@ -717,7 +717,7 @@ internal static class NativeGpuExportService
         }, token).ConfigureAwait(false);
     }
 
-    private static async Task ReadSamplesAsync(ProcessStartInfo info, string name, int count,
+    internal static async Task ReadSamplesAsync(ProcessStartInfo info, string name, int count,
         int frameBytes, Action<int, byte[]> consume, CancellationToken token)
     {
         await using var child = await ChildProcess.StartScheduledAsync(info, name, token,
