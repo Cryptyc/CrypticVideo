@@ -13,7 +13,7 @@ if(NOT DEFINED FFMPEG_INCLUDE_DIR OR
     message(FATAL_ERROR "Set FFMPEG_INCLUDE_DIR to FFmpeg 9 shared-build include folder.")
 endif()
 
-add_library(CrypticVideoGpuDecode SHARED GpuDecoder.cpp GpuCompositor.cpp)
+add_library(CrypticVideoGpuDecode SHARED GpuDecoder.cpp GpuCompositor.cpp GpuOpticalFlow.cpp)
 target_compile_features(CrypticVideoGpuDecode PRIVATE cxx_std_20)
 target_compile_definitions(CrypticVideoGpuDecode PRIVATE
     WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
@@ -36,6 +36,12 @@ if(BUILD_GPU_SMOKE)
     target_compile_definitions(ShaderCompileSmoke PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
     target_link_libraries(ShaderCompileSmoke PRIVATE d3dcompiler)
     set_target_properties(ShaderCompileSmoke PROPERTIES OUTPUT_NAME "CrypticVideo.ShaderCompileSmoke")
+
+    add_executable(OpticalFlowSmoke OpticalFlowSmoke.cpp GpuOpticalFlow.cpp)
+    target_compile_features(OpticalFlowSmoke PRIVATE cxx_std_20)
+    target_compile_definitions(OpticalFlowSmoke PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+    target_link_libraries(OpticalFlowSmoke PRIVATE d3d11 d3dcompiler)
+    set_target_properties(OpticalFlowSmoke PROPERTIES OUTPUT_NAME "CrypticVideo.OpticalFlowSmoke")
 
     add_executable(GpuCompositeSmoke CompositorSmokeTest.cpp)
     target_compile_features(GpuCompositeSmoke PRIVATE cxx_std_20)
