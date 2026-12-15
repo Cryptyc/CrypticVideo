@@ -81,6 +81,9 @@ internal static class NativeExportWorker
         IProgress<RenderProgress>? progress, CancellationToken token,
         long? prerenderMaximumBytes = null, bool transparent = false, bool gpuPlayback = false)
     {
+        // The worker is a separate process and does not inherit the editor's
+        // admission latch. Check before launching it here in the parent.
+        GpuWorkloadAdmission.Shared.RequireNativeGpu();
         using var measure = RendererProfiler.Measure(prerenderMaximumBytes.HasValue ?
             "Native D3D11/PNG lossless pre-render wall" : "Native D3D11/NVENC export wall");
         await using var child = await ChildProcess.StartScheduledAsync(CreateStartInfo(),
