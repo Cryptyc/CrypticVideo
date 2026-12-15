@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <memory>
 #include <vector>
+#include <chrono>
 
 namespace {
 using Microsoft::WRL::ComPtr;
@@ -32,6 +33,7 @@ cbuffer Parameters : register(b0) {
     uint width, height, gridWidth, gridHeight;
     float phase, shutter;
     uint cut, profile;
+    uint rowOffset,denseStride,quality,padding;
 };
 float Luma(float4 c) { return dot(c.rgb, profile==0?float3(.2126,.7152,.0722):float3(.2627,.6780,.0593)); }
 bool Inside(float2 p) { return all(p >= 0) && all(p <= float2(width-1,height-1)); }
@@ -88,6 +90,7 @@ void Candidate(int2 p, int2 d, inout int2 best, inout float score) {
 }
 [numthreads(8,8,1)]
 void EstimateCS(uint3 id:SV_DispatchThreadID) {
+    id.y+=rowOffset;
     if(id.x>=gridWidth || id.y>=gridHeight) return;
     int2 p=min(int2(id.xy*8+4),int2(width-1,height-1));
     int2 best=0;
@@ -177,13 +180,16 @@ float LocalCost(float2 p,float2 d) {
 }
 [numthreads(8,8,1)]
 void RefineCS(uint3 id:SV_DispatchThreadID) {
-    if(id.x>=width || id.y>=height)return;
-    float2 p=float2(id.xy);
+    id.y+=rowOffset;
+    uint dw,dh;result.GetDimensions(dw,dh);
+    if(id.x>=dw || id.y>=dh)return;
+    float2 p=min((float2(id.xy)+.5)*denseStride-.5,float2(width-1,height-1));
     float4 seed=DenseField(p,true);
     float2 best=seed.xy;
     float error=LocalCost(p,best),score=error;
     // Two bounded local levels around the interpolated field.
-    [unroll] for(int level=0;level<2;level++) {
+    [loop] for(int level=0;level<(quality==1?1:2);level++) {
+        if(quality==1 && seed.w>.85 && error<.005)break;
         float stepSize=level==0?1:.5;
         float2 center=best;
         [unroll] for(int k=0;k<4;k++) {
@@ -340,8 +346,8 @@ ComPtr<ID3D11ComputeShader> Compile(ID3D11Device* device,const char* entry) {
     return shader;
 }
 }
-GpuOpticalFlow::GpuOpticalFlow(ID3D11Device* device,UINT w,UINT h,UINT profile)
-    :device_(device),width_(w),height_(h),gridWidth_((w+Tile-1)/Tile),gridHeight_((h+Tile-1)/Tile),profile_(profile) {
+GpuOpticalFlow::GpuOpticalFlow(ID3D11Device* device,UINT w,UINT h,UINT profile,bool interactive)
+    :device_(device),width_(w),height_(h),gridWidth_((w+Tile-1)/Tile),gridHeight_((h+Tile-1)/Tile),profile_(profile),interactive_(interactive) {
     if(!device || profile>2 || w<8 || h<8 || w>MaxWidth || h>MaxHeight ||
        device->GetFeatureLevel()<D3D_FEATURE_LEVEL_11_0)
         throw std::invalid_argument("Unsupported GPU optical flow raster or device.");
@@ -364,7 +370,13 @@ GpuOpticalFlow::GpuOpticalFlow(ID3D11Device* device,UINT w,UINT h,UINT profile)
     forward_=Allocate(gridWidth_,gridHeight_);
     backward_=Allocate(gridWidth_,gridHeight_);
     for(int i=0;i<2;i++){half_[i]=Allocate((w+1)/2,(h+1)/2);quarter_[i]=Allocate((w+3)/4,(h+3)/4);}
-    for(auto& field:dense_)field=Allocate(w,h,DXGI_FORMAT_R16G16B16A16_FLOAT);
+    // Preserve independent full-resolution fields for offline proof. Preview
+    // caps refinement raster to about 0.6M samples per direction.
+    if(interactive_)while((uint64_t)((w+denseStride_-1)/denseStride_)*((h+denseStride_-1)/denseStride_)>600000 && denseStride_<4)denseStride_*=2;
+    denseWidth_=(w+denseStride_-1)/denseStride_;denseHeight_=(h+denseStride_-1)/denseStride_;
+    for(auto& field:dense_)field=Allocate(denseWidth_,denseHeight_,DXGI_FORMAT_R16G16B16A16_FLOAT);
+    D3D11_QUERY_DESC work{D3D11_QUERY_EVENT,0};
+    Check(device_->CreateQuery(&work,&workFence_),"Optical flow work fence allocation.");
     cut_=Allocate(1,1);
     output_=Allocate(width_,height_);
 }
@@ -433,6 +445,29 @@ void GpuOpticalFlow::Dispatch(ID3D11DeviceContext* c,ID3D11ComputeShader* shader
     c->CSSetShader(nullptr,nullptr,0);
     Check(device_->GetDeviceRemovedReason(),"Optical flow dispatch device removed.");
 }
+void GpuOpticalFlow::DispatchBounded(ID3D11DeviceContext* c,ID3D11ComputeShader* shader,Surface& output,
+    ID3D11ShaderResourceView* const* inputs,Constants p,UINT w,UINT h,UINT pixelsPerDispatch) {
+    // Each stripe is an independent region of the same field; sampling
+    // always uses absolute source coordinates. Wait between stripes to
+    // prevent an arbitrarily long GPU command from exceeding the watchdog.
+    const UINT rows=std::max(8u,(pixelsPerDispatch/std::max(1u,w)/8)*8);
+    const auto start=std::chrono::steady_clock::now();
+    for(UINT y=0;y<h;y+=rows) {
+        p.rowOffset=y;
+        Dispatch(c,shader,output,inputs,p,w,std::min(rows,h-y));
+        c->End(workFence_.Get());c->Flush();
+        const auto submitted=std::chrono::steady_clock::now();
+        for(;;) {
+            HRESULT status=c->GetData(workFence_.Get(),nullptr,0,D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            if(status==S_OK)break;
+            if(status!=S_FALSE || std::chrono::steady_clock::now()-submitted>std::chrono::milliseconds(250))
+                throw std::runtime_error("Optical flow bounded dispatch timed out.");
+            Sleep(0);
+        }
+        if(std::chrono::steady_clock::now()-start>(interactive_?std::chrono::milliseconds(120):std::chrono::milliseconds(12000)))
+            throw std::runtime_error("Optical flow refinement exceeds its latency budget.");
+    }
+}
 void GpuOpticalFlow::Estimate(ID3D11DeviceContext* c,ID3D11ShaderResourceView* a,ID3D11ShaderResourceView* b) {
     ready_=outputReady_=false;
     first_.Reset(); second_.Reset();
@@ -448,14 +483,15 @@ void GpuOpticalFlow::Estimate(ID3D11DeviceContext* c,ID3D11ShaderResourceView* a
     inputs[0]=a;inputs[1]=b;
     inputs[5]=half_[0].srv.Get();inputs[6]=half_[1].srv.Get();
     inputs[7]=quarter_[0].srv.Get();inputs[8]=quarter_[1].srv.Get();
-    Dispatch(c,estimate_.Get(),forward_,inputs,p,gridWidth_,gridHeight_);
+    DispatchBounded(c,estimate_.Get(),forward_,inputs,p,gridWidth_,gridHeight_,4096);
     inputs[0]=b; inputs[1]=a;
     std::swap(inputs[5],inputs[6]);std::swap(inputs[7],inputs[8]);
-    Dispatch(c,estimate_.Get(),backward_,inputs,p,gridWidth_,gridHeight_);
+    DispatchBounded(c,estimate_.Get(),backward_,inputs,p,gridWidth_,gridHeight_,4096);
     inputs[0]=a;inputs[1]=b;inputs[2]=forward_.srv.Get();
-    Dispatch(c,refine_.Get(),dense_[0],inputs,p,width_,height_);
+    p.denseStride=denseStride_;p.quality=interactive_?1:0;
+    DispatchBounded(c,refine_.Get(),dense_[0],inputs,p,denseWidth_,denseHeight_,65536);
     inputs[0]=b;inputs[1]=a;inputs[2]=backward_.srv.Get();
-    Dispatch(c,refine_.Get(),dense_[1],inputs,p,width_,height_);
+    DispatchBounded(c,refine_.Get(),dense_[1],inputs,p,denseWidth_,denseHeight_,65536);
     inputs[0]=a;inputs[1]=b;inputs[2]=forward_.srv.Get();inputs[3]=backward_.srv.Get();
     inputs[9]=dense_[0].srv.Get();inputs[10]=dense_[1].srv.Get();
     Dispatch(c,classify_.Get(),cut_,inputs,p,1,1);
