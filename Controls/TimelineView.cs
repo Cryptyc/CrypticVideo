@@ -1202,7 +1202,8 @@ public partial class TimelineView : Control
             snapMarkers: SnapToMarkers, thresholdPixels: SnapStrengthPixels,
             snapBeats: SnapToBeats, clipCandidates: enabled && SnapToClipEdges
                 ? ClipIndex.NearEdges(candidate, null, SnapThreshold) : null).Time;
-        var time = TimelineEditing.Quantize(Project, snapped);
+        var time = PreviewFrameConsistency.Snap(snapped, ClipIndex.EndTime(),
+            Project.SequenceSettings.FrameRate);
         if (skipUnchanged && time.Equals(Project.PlayheadSeconds)) return;
         Project.PlayheadSeconds = time;
         PlayheadChanged?.Invoke();

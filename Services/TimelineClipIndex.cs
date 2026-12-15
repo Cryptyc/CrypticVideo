@@ -132,9 +132,15 @@ internal sealed class TimelineClipIndex
             .Where(entry => double.IsFinite(entry.Start) && double.IsFinite(entry.End))
             .OrderBy(entry => entry.Start).ToArray();
         _tracks[track] = sorted.Length == 0 ? null : new Node(sorted, 0, sorted.Length - 1);
-        _edges[track] = sorted.SelectMany(entry => new[]
-            { new Edge(entry.Start, entry.Clip), new Edge(entry.End, entry.Clip) })
-            .OrderBy(edge => edge.Time).ToArray();
+        var edges = new Edge[sorted.Length * 2];
+        for (var i = 0; i < sorted.Length; i++)
+        {
+            var entry = sorted[i];
+            edges[i * 2] = new Edge(entry.Start, entry.Clip);
+            edges[i * 2 + 1] = new Edge(entry.End, entry.Clip);
+        }
+        Array.Sort(edges, (a, b) => a.Time.CompareTo(b.Time));
+        _edges[track] = edges;
         _ends[track] = sorted.OrderBy(entry => entry.End).ToArray();
         TrackBuildCount++;
     }

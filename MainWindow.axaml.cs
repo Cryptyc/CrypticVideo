@@ -1673,8 +1673,8 @@ public partial class MainWindow : Window
         return PanelFrame("viewer", root);
     }
 
-    private TimelineClip? SelectedClip() =>
-        _project.Clips.FirstOrDefault(clip => clip.Id == Timeline.SelectedClipId);
+    private TimelineClip? SelectedClip() => Timeline.SelectedClipId is { } id
+        ? TimelineClipIndex.For(_project).ById(id) : null;
 
     private void StopOutdatedPlayback()
     {
@@ -2104,7 +2104,7 @@ public partial class MainWindow : Window
     private void StepFrame(int direction)
     {
         SeekTo(PreviewFrameConsistency.Step(_project.PlayheadSeconds,
-            direction, _project.ActiveSequence.DurationSeconds,
+            direction, TimelineClipIndex.For(_project).EndTime(),
             _project.SequenceSettings.FrameRate));
     }
 
@@ -2215,7 +2215,7 @@ public partial class MainWindow : Window
         GlobalResourceManager.Shared.ObserveInteractive();
         PausePlayback();
         _project.PlayheadSeconds = PreviewFrameConsistency.Snap(time,
-            _project.ActiveSequence.DurationSeconds, _project.SequenceSettings.FrameRate);
+            TimelineClipIndex.For(_project).EndTime(), _project.SequenceSettings.FrameRate);
         UpdateTimecode();
         Timeline.Refresh();
         UpdateInspector();
@@ -2227,7 +2227,7 @@ public partial class MainWindow : Window
         GlobalResourceManager.Shared.ObserveInteractive();
         PausePlayback();
         _project.PlayheadSeconds = PreviewFrameConsistency.Snap(
-            _project.PlayheadSeconds, _project.ActiveSequence.DurationSeconds,
+            _project.PlayheadSeconds, TimelineClipIndex.For(_project).EndTime(),
             _project.SequenceSettings.FrameRate);
         UpdateTimecode();
         UpdateInspector();

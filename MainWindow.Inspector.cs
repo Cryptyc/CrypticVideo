@@ -42,7 +42,7 @@ public partial class MainWindow : IClipEditHost
         {
             var clip = SelectedClip();
             var asset = clip is null ? null :
-                _project.Media.FirstOrDefault(m => m.Id == clip.MediaId);
+                TimelineMediaLookup.For(_project.Media).GetValueOrDefault(clip.MediaId);
             if (_adjustmentStrengthPanel is not null)
                 _adjustmentStrengthPanel.IsVisible = clip?.IsAdjustmentLayer == true;
             _inspector.ShowSelection(clip, asset);
