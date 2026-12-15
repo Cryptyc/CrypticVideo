@@ -68,6 +68,27 @@ internal static class NativePrerenderP1Checks
         if (stalled.NativeGpuAllowed || stalled.TryBeginPreviewPreparation() is not null)
             throw new InvalidOperationException("Late close incorrectly cleared process-lifetime quarantine.");
 
+        // Foreground export must not start hardware work merely because it
+        // requested cancellation. Its lease excludes new preparation until
+        // the previous reservation has acknowledged close (or quarantined).
+        var exporting = new GpuWorkloadAdmission();
+        var exportOwner = exporting.TryBeginPreviewPreparation() ??
+            throw new InvalidOperationException("Missing export reservation.");
+        var exportGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var exportClose = exportOwner.RetireAsync(() => exportGate.Task);
+        using (exporting.BeginExport())
+        {
+            var withdrawal = exporting.WaitForPreviewWithdrawalAsync(timeout.Token);
+            if (withdrawal.IsCompleted || !exportOwner.Token.IsCancellationRequested ||
+                exporting.TryBeginPreviewPreparation() is not null)
+                throw new InvalidOperationException("Export skipped unretired reservation.");
+            exportGate.TrySetResult();
+            await exportClose;
+            await withdrawal;
+            if (!exporting.NativeGpuAllowed || exporting.TryBeginPreviewPreparation() is not null)
+                throw new InvalidOperationException("Export lost admission after confirmed withdrawal.");
+        }
+
         // Successful close keeps normal GPU eligibility and releases only
         // after acknowledgement, not after cancellation/close initiation.
         var healthy = new GpuWorkloadAdmission();
