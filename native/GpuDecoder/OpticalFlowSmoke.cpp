@@ -18,10 +18,10 @@ Pixel Pattern(int x,int y) {
     float value=static_cast<float>(hash&255u)/255;
     return {value,value,value,1};
 }
-ComPtr<ID3D11ShaderResourceView> Input(ID3D11Device* d,int offset,bool flat=false) {
+ComPtr<ID3D11ShaderResourceView> Input(ID3D11Device* d,int offset,bool flat=false,float flatValue=.3f) {
     std::vector<Pixel> data(W*H);
     for(UINT y=0;y<H;y++) for(UINT x=0;x<W;x++)
-        data[y*W+x]=flat ? Pixel{.3f,.3f,.3f,1} : Pattern(static_cast<int>(x)-offset,static_cast<int>(y));
+        data[y*W+x]=flat ? Pixel{flatValue,flatValue,flatValue,1} : Pattern(static_cast<int>(x)-offset,static_cast<int>(y));
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width=W; desc.Height=H; desc.MipLevels=desc.ArraySize=1;
     desc.Format=DXGI_FORMAT_R32G32B32A32_FLOAT; desc.SampleDesc.Count=1;
@@ -93,6 +93,12 @@ int main() {
         Require(v[0]==0 && v[1]==0 && v[3]==0,"flat region invents motion");
         flow.Synthesize(context.Get(),.5f,.5f);
         Near(Read(device.Get(),context.Get(),flow.Output(),32,24),Pixel{.3f,.3f,.3f,1},.0001f,"static flat region");
+        auto black=Input(device.Get(),0,true,0), white=Input(device.Get(),0,true,1);
+        flow.Estimate(context.Get(),black.Get(),white.Get());
+        flow.Synthesize(context.Get(),.25f,1);
+        Near(Read(device.Get(),context.Get(),flow.Output(),32,24),Pixel{0,0,0,1},.0001f,"automatic cut first");
+        flow.Synthesize(context.Get(),.75f,1);
+        Near(Read(device.Get(),context.Get(),flow.Output(),32,24),Pixel{1,1,1,1},.0001f,"automatic cut second");
         rejected=false;
         try { flow.Synthesize(context.Get(),-1); } catch(const std::invalid_argument&) { rejected=true; }
         Require(rejected && !flow.Output(),"invalid synthesis published old output");
