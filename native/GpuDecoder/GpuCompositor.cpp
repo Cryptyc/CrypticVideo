@@ -2572,13 +2572,26 @@ class Compositor {
 
 public:
     explicit Compositor(const wchar_t* const* paths,int count,
-        int width,int height,int profile=0,bool transparent=false):_width(width),_height(height),_hdrProfile(profile),_transparent(transparent) {
+        int width,int height,int profile=0,bool transparent=false,const int* rasters=nullptr):_width(width),_height(height),_hdrProfile(profile),_transparent(transparent) {
         if(transparent && (profile || count!=1)) throw std::runtime_error("Transparent compositor requires one SDR source.");
         if(profile<0 || profile>2) throw std::runtime_error("Invalid HDR profile");
         if(!paths || count<1 || count>kMaxStages ||
             width<2 ||height<2 ||width>3840 ||height>2160 ||
             (width&1)||(height&1))
             throw std::runtime_error("GPU compositor supports 1-4 sources and even <=3840x2160 output.");
+        if(rasters) {
+            if(transparent)throw std::runtime_error("Delivery rasters cannot use transparent preview.");
+            uint64_t pixels=0;
+            for(int i=0;i<count;++i) {
+                int rw=rasters[i*2],rh=rasters[i*2+1];
+                if(rw==0 && rh==0)continue;
+                if(!paths[i] || !*paths[i] || rw<2 || rh<2 || rw>8192 || rh>8192 ||
+                    uint64_t(rw)*rh>33554432ull)
+                    throw std::runtime_error("Invalid delivery raster dimensions.");
+                pixels+=uint64_t(rw)*rh;
+                if(pixels>67108864ull)throw std::runtime_error("Delivery raster budget exceeded.");
+            }
+        }
         D3D_FEATURE_LEVEL level{};
         D3D_FEATURE_LEVEL requested[]={
             D3D_FEATURE_LEVEL_11_0,D3D_FEATURE_LEVEL_10_1};
@@ -2601,6 +2614,10 @@ public:
                 throw std::runtime_error("GPU render plan contains null source path.");
             auto source=std::make_unique<Source>();
             std::wstring path(paths[i]);
+            if(rasters) {
+                source->exportWidth=rasters[i*2]; source->exportHeight=rasters[i*2+1];
+                if(source->exportWidth)CheckNewScratchBytes(uint64_t(source->exportWidth)*source->exportHeight*4);
+            }
             if(_hdrProfile && (path.empty() || (path.size()>=4 && _wcsicmp(path.c_str()+path.size()-4,L".png")==0)))
                 throw std::runtime_error("HDR compositor accepts tagged video only.");
             if(path.empty()) {
@@ -2623,6 +2640,10 @@ public:
                 source->expectedFile=Identify(path);
                 source->identity=MakeIdentity(path,source->expectedFile);
                 OpenDecoder(*source);
+            }
+            if(source->exportWidth) {
+                SampleMemory();
+                if(MemoryPressured())throw std::runtime_error("Delivery source exceeds GPU memory budget.");
             }
             _sources.push_back(std::move(source));
         }
@@ -2709,7 +2730,7 @@ public:
             return; // Source destructors close the sessions.
         }
         for(auto& source:_sources) {
-            if(!source->decoder || source->acquired ||
+            if(!source->decoder || source->acquired || source->exportWidth ||
                 !source->decoderKey.file.Matches(Identify(source->path))) continue;
             // Drop all consumer references BEFORE handing the exclusive
             // decoder lease to another device. No pool-owned imported view.
@@ -2866,29 +2887,6 @@ public:
         }
         _exportEncoder=std::make_unique<cvexport::Encoder>(_device.Get(),
             _context.Get(),_width,_height,path,hevc,rateNum,rateDen,kbps,_hdrProfile,cll,fall);
-    }
-    void ConfigureExportRaster(int index,int width,int height) {
-        if(!_exportEncoder || !_poolHealthy || index<0 || index>=Count() ||
-            width<2 || height<2 || width>8192 || height>8192 ||
-            uint64_t(width)*height>33554432ull)
-            throw std::runtime_error("Invalid export source raster.");
-        auto& source=*_sources[index];
-        if(source.adjustment || source.acquired || source.exportWidth)
-            throw std::runtime_error("Invalid export source state.");
-        uint64_t pixels=uint64_t(width)*height;
-        for(const auto& other:_sources)
-            pixels+=uint64_t(other->exportWidth)*other->exportHeight;
-        if(pixels>67108864ull)throw std::runtime_error("Export source raster budget exceeded.");
-        DropSource(source);
-        CheckNewScratchBytes(uint64_t(width)*height*4);
-        source.exportWidth=width; source.exportHeight=height;
-        if(source.still) {
-            VerifySource(source);
-            LoadPng(source,source.path.c_str());
-            VerifySource(source);
-        } else OpenDecoder(source);
-        SampleMemory();
-        if(MemoryPressured())throw std::runtime_error("Export raster exceeds GPU memory budget.");
     }
     void EncodeExportFrame(int slot,int64_t frameIndex) {
         if(!_poolHealthy || !_exportEncoder || slot<0 || slot>=kPoolSize)
@@ -3773,11 +3771,11 @@ __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
     // ABI 21 adds lightweight decoder-only reservations.
     return 21;
 }
-static int OpenComposite(const wchar_t* const* paths,int count,int width,int height,int profile,void** result,bool transparent=false) noexcept {
+static int OpenComposite(const wchar_t* const* paths,int count,int width,int height,int profile,void** result,bool transparent=false,const int* rasters=nullptr) noexcept {
     if(!result) return -1;
     *result=nullptr;
     try {
-        auto context=std::make_unique<Compositor>(paths,count,width,height,profile,transparent);
+        auto context=std::make_unique<Compositor>(paths,count,width,height,profile,transparent,rasters);
         *result=context.release();
         gOpenFailure.clear();
         return 0;
@@ -4005,14 +4003,11 @@ __declspec(dllexport) int __cdecl cv_composite_export_open_hdr(
     catch(const std::exception& ex) {compositor->SetError(ex);return -1;}
     catch(...) {return -1;}
 }
-__declspec(dllexport) unsigned int __cdecl cv_composite_export_abi() noexcept { return 6; }
-__declspec(dllexport) int __cdecl cv_composite_export_raster(
-    void* handle,int source,int width,int height) noexcept {
-    if(!handle)return -1;
-    auto* compositor=reinterpret_cast<Compositor*>(handle);
-    try {compositor->ConfigureExportRaster(source,width,height);return 0;}
-    catch(const std::exception& ex){compositor->InvalidatePool();compositor->SetError(ex);return -1;}
-    catch(...){compositor->InvalidatePool();return -1;}
+__declspec(dllexport) unsigned int __cdecl cv_composite_export_abi() noexcept { return 7; }
+__declspec(dllexport) int __cdecl cv_composite_open_delivery(
+    const wchar_t* const* paths,int count,int width,int height,int profile,const int* rasters,void** result) noexcept {
+    if(!rasters) { if(result)*result=nullptr; return -1; }
+    return OpenComposite(paths,count,width,height,profile,result,false,rasters);
 }
 __declspec(dllexport) int __cdecl cv_composite_export_open(
     void* handle,const wchar_t* path,int hevc,int rateNum,int rateDen,int kbps) noexcept {

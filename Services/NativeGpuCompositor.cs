@@ -184,8 +184,11 @@ internal sealed class NativeGpuCompositor : IDisposable
     // The isolated export worker receives only source paths and evaluated
     // frame uniforms, not a live project or serialized render graph.
     internal static NativeGpuCompositor OpenPaths(IReadOnlyList<string> paths,
-        int width, int height, int hdrProfile = 0, bool transparent = false)
+        int width, int height, int hdrProfile = 0, bool transparent = false,
+        int[]? deliveryRasters = null)
     {
+        if (deliveryRasters is not null && (transparent || deliveryRasters.Length != paths.Count * 2))
+            throw new ArgumentException("Invalid delivery raster table.", nameof(deliveryRasters));
         GpuWorkloadAdmission.Shared.RequireNativeGpu();
         if (!NativeGpuDecoder.IsInstalled)
             throw new NotSupportedException(
@@ -216,8 +219,9 @@ internal sealed class NativeGpuCompositor : IDisposable
                 strings.Add(Marshal.StringToHGlobalUni(path));
             pointerArray = Marshal.AllocHGlobal(IntPtr.Size * strings.Count);
             Marshal.Copy(strings.ToArray(), 0, pointerArray, strings.Count);
+            using var rasterPin = deliveryRasters is null ? null : new PinnedArray<int>(deliveryRasters);
             var result = api.Open(pointerArray, strings.Count, width, height, hdrProfile,
-                out var handle, transparent);
+                out var handle, transparent, rasterPin?.Pointer ?? IntPtr.Zero);
             if (result != 0 || handle == IntPtr.Zero)
                 throw new NotSupportedException(
                     "Native GPU compositor could not initialise. It needs a " +
@@ -366,12 +370,6 @@ internal sealed class NativeGpuCompositor : IDisposable
         _api.BeginExport(_handle, path, codec, rateNumerator, rateDenominator, bitrateKbps,hdrProfile,cll,fall);
     }
 
-    internal void ConfigureExportRaster(int source, int width, int height)
-    {
-        if (_handle == IntPtr.Zero) throw new ObjectDisposedException(nameof(NativeGpuCompositor));
-        _api.ConfigureExportRaster(_handle, source, width, height);
-    }
-
     internal void EncodeExportFrame(int slot, long index)
     {
         if (_handle == IntPtr.Zero)
@@ -467,8 +465,9 @@ internal sealed class NativeGpuCompositor : IDisposable
         private readonly CloseDelegate? _closeUnpooled;
         private readonly ExportOpenDelegate? _exportOpen;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-        private delegate int ExportRasterDelegate(IntPtr handle, int source, int width, int height);
-        private readonly ExportRasterDelegate? _exportRaster;
+        private delegate int DeliveryOpenDelegate(IntPtr paths, int count, int width, int height,
+            int hdrProfile, IntPtr rasters, out IntPtr handle);
+        private readonly DeliveryOpenDelegate? _deliveryOpen;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl,CharSet=CharSet.Unicode)]
         private delegate int HdrExportOpenDelegate(IntPtr handle,[MarshalAs(UnmanagedType.LPWStr)] string path,int hevc,int numerator,int denominator,int bitrate,int cll,int fall);
         private readonly HdrExportOpenDelegate? _hdrExportOpen;
@@ -717,14 +716,14 @@ internal sealed class NativeGpuCompositor : IDisposable
             if (NativeLibrary.TryGetExport(dll,"cv_composite_export_open_hdr",out var hdrExportOpen))
                 _hdrExportOpen=Marshal.GetDelegateForFunctionPointer<HdrExportOpenDelegate>(hdrExportOpen);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_export_abi", out var exportAbi) &&
-                Marshal.GetDelegateForFunctionPointer<AbiDelegate>(exportAbi)() == 6 &&
-                NativeLibrary.TryGetExport(dll, "cv_composite_export_raster", out var exportRaster) &&
+                Marshal.GetDelegateForFunctionPointer<AbiDelegate>(exportAbi)() == 7 &&
+                NativeLibrary.TryGetExport(dll, "cv_composite_open_delivery", out var deliveryOpen) &&
                 NativeLibrary.TryGetExport(dll, "cv_composite_export_open", out var exportOpen) &&
                 NativeLibrary.TryGetExport(dll, "cv_composite_export_frame", out var exportFrame) &&
                 NativeLibrary.TryGetExport(dll, "cv_composite_export_finish", out var exportFinish))
             {
                 _exportOpen = Marshal.GetDelegateForFunctionPointer<ExportOpenDelegate>(exportOpen);
-                _exportRaster = Marshal.GetDelegateForFunctionPointer<ExportRasterDelegate>(exportRaster);
+                _deliveryOpen = Marshal.GetDelegateForFunctionPointer<DeliveryOpenDelegate>(deliveryOpen);
                 _exportFrame = Marshal.GetDelegateForFunctionPointer<ExportFrameDelegate>(exportFrame);
                 _exportFinish = Marshal.GetDelegateForFunctionPointer<ExportFinishDelegate>(exportFinish);
             }
@@ -833,12 +832,6 @@ internal sealed class NativeGpuCompositor : IDisposable
                 throw new InvalidOperationException("Native GPU encoder open failed: " + Error(handle));
         }
 
-        public void ConfigureExportRaster(IntPtr handle, int source, int width, int height)
-        {
-            if (_exportRaster is null || _exportRaster(handle, source, width, height) != 0)
-                throw new InvalidOperationException("Native source raster configuration failed: " + Error(handle));
-        }
-
         public void EncodeExportFrame(IntPtr handle, int slot, long index)
         {
             if (_exportFrame is null || _exportFrame(handle, slot, index) != 0)
@@ -871,9 +864,14 @@ internal sealed class NativeGpuCompositor : IDisposable
             return true;
         }
         public int Open(IntPtr paths, int count, int width, int height, int hdrProfile,
-            out IntPtr handle, bool transparent = false)
+            out IntPtr handle, bool transparent = false, IntPtr deliveryRasters = default)
         {
             using var measurement = RendererProfiler.Measure("Native compositor open");
+            if (deliveryRasters != IntPtr.Zero)
+            {
+                if (_deliveryOpen is null) throw new NotSupportedException("Rebuild native DLL for export ABI 7.");
+                return _deliveryOpen(paths, count, width, height, hdrProfile, deliveryRasters, out handle);
+            }
             if (transparent)
             {
                 if (hdrProfile != 0 || _openAlpha is null)
