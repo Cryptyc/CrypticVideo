@@ -311,7 +311,7 @@ internal static class TimelineEffectsCatalog
                 "Average three adjacent frames for a simulated long shutter (not optical flow).", TimelineEffectKind.VideoAdjustment,
                 (int)StackEffectKind.TemporalShutterBlur),
             new("video.optical-flow-motion-blur", "Optical Flow Motion Blur", "BLUR & FOCUS",
-                "Motion-compensated trailing shutter on supported native video; temporal approximation on software fallback.", TimelineEffectKind.VideoAdjustment,
+                "Trailing shutter over up to two frames; native GPU or SDR motion-compensated software, with temporal fallback for HDR/unsupported sources.", TimelineEffectKind.VideoAdjustment,
                 (int)StackEffectKind.OpticalFlowMotionBlur),
 
             new("transition.dissolve.in", "Dissolve In", "VIDEO TRANSITIONS",
