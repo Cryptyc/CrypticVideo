@@ -3,6 +3,7 @@ using System.Text.Json;
 using Avalonia;
 using Avalonia.Threading;
 using CrypticVideo.Services;
+using CrypticVideo.Models;
 
 namespace CrypticVideo;
 
@@ -21,6 +22,7 @@ public partial class MainWindow
         var saved = project.PlayheadSeconds;
         var offset = TimelineScroll.Offset;
         var end = TimelineClipIndex.For(project).EndTime();
+        var savedBackend = _gpuCompositeSurface;
         if (end < 1 || project.Clips.Count == 0)
             throw new InvalidOperationException("Open a populated disposable timeline first.");
         var surface = _gpuCompositeSurface;
@@ -34,7 +36,8 @@ public partial class MainWindow
         {
             token.ThrowIfCancellationRequested();
             if (_closing || !ReferenceEquals(project, _project) || revision != _revision ||
-                sequence != project.ActiveSequenceId || _playingRequested || _reverseActive)
+                sequence != project.ActiveSequenceId || _playingRequested || _reverseActive ||
+                !ReferenceEquals(savedBackend, _gpuCompositeSurface))
                 throw new OperationCanceledException("Project or transport changed during acceptance.");
         }
         var scroll = new List<double>();

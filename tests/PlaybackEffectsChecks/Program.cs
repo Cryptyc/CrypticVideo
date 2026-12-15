@@ -28,6 +28,18 @@ if (args.Length > 0 && args[0] == "--fidelity-v2")
     return;
 }
 
+if (args.Length > 0 && args[0] == "--timeline-vfr-smoke")
+{
+    try
+    {
+        if (args.Length != 2) throw new ArgumentException("Usage: --timeline-vfr-smoke <generated sparse VFR fixture>");
+        await TimelineVfrSmoke.RunAsync(args[1]);
+        Console.WriteLine("PASS real VFR floor, adjacent stepping, verified decode and generation isolation");
+    }
+    catch (Exception ex) { Console.Error.WriteLine(ex); Environment.ExitCode = 1; }
+    return;
+}
+
 if (args.Length > 0 && args[0] == "--timeline-bench")
 {
     try
@@ -2295,6 +2307,60 @@ Check("timeline media admission retains other lanes and cancels obsolete active 
     cache.EndLane(1);
     Expect(peaks is { Length: 1 } && peaks[0] == .4f, "current result missing");
     Expect(cache.EntryCount == 1, "obsolete results repopulated the cache");
+});
+
+Check("timeline and caption consumers arbitrate globally and retry saturated video demand", () =>
+{
+    var callbacks = new System.Collections.Concurrent.ConcurrentQueue<Action>();
+    var video = new System.Collections.Concurrent.ConcurrentDictionary<long,
+        (CancellationToken Token, TaskCompletionSource<byte[][]> Done)>();
+    var audio = new System.Collections.Concurrent.ConcurrentDictionary<int,
+        (CancellationToken Token, TaskCompletionSource<float[]> Done)>();
+    using var cache = new TimelineMediaCache((path, chunk, generation, token) =>
+    {
+        var done = new TaskCompletionSource<float[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        audio[chunk] = (token, done);
+        return done.Task;
+    }, callbacks.Enqueue, (path, chunk, ms, generation, token) =>
+    {
+        var done = new TaskCompletionSource<byte[][]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        video[ms] = (token, done);
+        return done.Task;
+    }, bitmapBudget: 1);
+    var media = new MediaAsset { FilePath = "fake.mp4", HasVideo = true, HasAudio = true };
+    var caption = new object();
+    void Drain() { while (callbacks.TryDequeue(out var action)) action(); }
+    void Wait(Func<bool> predicate, string message) =>
+        Expect(SpinWait.SpinUntil(() => { Drain(); return predicate(); }, 5000), message);
+    cache.BeginLane(0);
+    cache.SetRequestPriority(100);
+    cache.GetVideoFrame(media, 1);
+    cache.EndLane(0);
+    cache.BeginLane(1);
+    cache.SetRequestPriority(1);
+    cache.GetVideoFrame(media, 2);
+    cache.EndLane(1);
+    cache.BeginConsumer(caption);
+    cache.GetAudio(media, 7);
+    cache.EndConsumer(caption);
+    Wait(() => video.ContainsKey(2000) && audio.ContainsKey(7), "global priority or caption admission failed");
+    Expect(!video.ContainsKey(1000), "first lane bypassed global bitmap budget");
+    cache.SetVisibleLanes(new[] { 0 });
+    Wait(() => video[2000].Token.IsCancellationRequested, "departed lane did not cancel");
+    Expect(!audio[7].Token.IsCancellationRequested, "caption consumer lost demand");
+    video[2000].Done.TrySetResult(Array.Empty<byte[]>());
+    Wait(() => video.ContainsKey(1000), "previously denied demand did not retry automatically");
+    video[1000].Done.TrySetResult(Array.Empty<byte[]>());
+    audio[7].Done.TrySetResult(new[] { .7f });
+    Wait(() => cache.ActiveJobs == 0, "workers did not retire");
+    cache.BeginConsumer(caption);
+    var peaks = cache.GetAudio(media, 7);
+    cache.EndConsumer(caption);
+    Expect(peaks is { Length: 1 } && peaks[0] == .7f, "caption result missing");
+    cache.ReleaseConsumer(caption);
+    cache.Clear();
+    Drain();
+    Expect(cache.EntryCount == 0, "sequence reset retained old demand");
 });
 
 Check("source timestamp index uses measured VFR floors and rejects unknown coverage", () =>

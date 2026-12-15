@@ -38,6 +38,8 @@ internal sealed class TimelineMediaCache : IDisposable
     private HashSet<ChunkKey> _admitted = new();
     private bool _reconcilePosted;
     private const int MaxAudioChunks = 2048;
+    private readonly int _bitmapBudget;
+    private readonly Func<string, int, long, string, CancellationToken, Task<byte[][]>> _decodeVideo;
     private const int MaxRequestsPerConsumer = 16384;
     private CancellationTokenSource _cancellation = new();
     private long _access;
@@ -48,8 +50,16 @@ internal sealed class TimelineMediaCache : IDisposable
 
     internal TimelineMediaCache(
         Func<string, int, string, CancellationToken, Task<float[]>>? decodeAudio = null,
-        Action<Action>? dispatch = null)
+        Action<Action>? dispatch = null,
+        Func<string, int, long, string, CancellationToken, Task<byte[][]>>? decodeVideo = null,
+        int bitmapBudget = MaxFrameBitmaps)
     {
+        _bitmapBudget = Math.Clamp(bitmapBudget, 1, MaxFrameBitmaps);
+        _decodeVideo = decodeVideo ?? ((path, chunk, ms, generation, token) =>
+            TimelineDerivedCache.Shared.VideoAsync(path, chunk, ms, async ct => ms >= 0
+                ? new[] { await TimelineMediaDecoder.ReadVideoFrameAsync(path, ms / 1000d, ct) }
+                : await TimelineMediaDecoder.ReadVideoChunkAsync(path, chunk, ct), token,
+                sourceGeneration: generation));
         _dispatch = dispatch ?? (action => Dispatcher.UIThread.Post(action, DispatcherPriority.Background));
         _decodeAudio = decodeAudio ?? ((path, chunk, generation, token) =>
             TimelineDerivedCache.Shared.AudioAsync(path, chunk,
@@ -161,7 +171,7 @@ internal sealed class TimelineMediaCache : IDisposable
         foreach (var (key, priority) in ordered)
         {
             var weight = Bitmaps(key);
-            if (weight > 0 && bitmaps + weight > MaxFrameBitmaps ||
+            if (weight > 0 && bitmaps + weight > _bitmapBudget ||
                 weight == 0 && audio >= MaxAudioChunks) continue;
             selected.Add(key);
             bitmaps += weight;
@@ -304,12 +314,8 @@ internal sealed class TimelineMediaCache : IDisposable
             token.ThrowIfCancellationRequested();
             if (key.IsVideo)
             {
-                var pixels = await TimelineDerivedCache.Shared.VideoAsync(key.Path, key.Chunk,
-                    key.SingleFrameMilliseconds, async ct => key.SingleFrameMilliseconds >= 0
-                        ? new[] { await TimelineMediaDecoder.ReadVideoFrameAsync(
-                            key.Path, key.SingleFrameMilliseconds / 1000d, ct) }
-                        : await TimelineMediaDecoder.ReadVideoChunkAsync(key.Path, key.Chunk, ct), token,
-                    sourceGeneration: key.SourceGeneration);
+                var pixels = await _decodeVideo(key.Path, key.Chunk, key.SingleFrameMilliseconds,
+                    key.SourceGeneration, token);
                 _dispatch(() => CompleteVideo(key, generation, request, pixels));
             }
             else
@@ -334,6 +340,7 @@ internal sealed class TimelineMediaCache : IDisposable
 
     private async void RetireRequest(CacheEntry request, CancellationTokenSource cancellation)
     {
+        request.Cancellation = null; // No new cancellation can be scheduled after worker exit.
         // CancellationTask is assigned only on the UI thread. Retire after
         // callbacks finish so disposing the CTS cannot race CancelAsync.
         try { if (request.CancellationTask is { } task) await task; }

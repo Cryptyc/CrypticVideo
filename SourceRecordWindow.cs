@@ -41,7 +41,7 @@ internal sealed class SourceRecordWindow : Window
     private CancellationTokenSource? _decode;
     private ScrubDecoderSession? _sourceScrub;
     private string? _sourceScrubPath;
-    private string? _sourceScrubGeneration;
+    private string? _sourceScrubIdentity;
     private readonly TrimSourceFrameCache _exactFrames = new();
     private double? _verifiedSourceTime;
     private double _verifiedRequest;
@@ -471,6 +471,7 @@ internal sealed class SourceRecordWindow : Window
 
     private static string SourceIdentity(MediaAsset media)
     {
+        if (string.IsNullOrWhiteSpace(media.FilePath)) return media.Id + ":missing";
         var file = new FileInfo(media.FilePath);
         return FormattableString.Invariant($"{media.Id.Length}:{media.Id}:{media.FilePath.Length}:{media.FilePath}:{media.SourceGeneration}:{(file.Exists ? file.Length : -1)}:{file.LastWriteTimeUtc.Ticks}");
     }
@@ -529,14 +530,14 @@ internal sealed class SourceRecordWindow : Window
         _verifiedIdentity = null;
         _verifiedSourceTime = null;
         if (!string.Equals(path, _sourceScrubPath,
-            StringComparison.OrdinalIgnoreCase) || _sourceScrubGeneration != media.SourceGeneration)
+            StringComparison.OrdinalIgnoreCase) || _sourceScrubIdentity != identity)
         {
             _sourceScrub?.Complete();
             _decode?.Cancel();
             _sourceFrames.Clear();
             _sourceAccess = 0;
             _sourceScrubPath = path;
-            _sourceScrubGeneration = media.SourceGeneration;
+            _sourceScrubIdentity = identity;
         }
 
         if (!exact && !GraphicOverlayService.IsImageFile(path))
@@ -553,7 +554,7 @@ internal sealed class SourceRecordWindow : Window
             _decode?.Cancel();
             var stillCancel = new CancellationTokenSource();
             _decode = stillCancel;
-            _ = ShowStaticFrameAsync(media, _seek.Value, stillCancel);
+            _ = ShowStaticFrameAsync(media, identity, _seek.Value, stillCancel);
             return;
         }
 
@@ -631,7 +632,7 @@ internal sealed class SourceRecordWindow : Window
         _decode = cancel;
         var token = cancel.Token;
         var desired = _seek.Value;
-        var generation = media.SourceGeneration;
+        var identity = SourceIdentity(media);
         try
         {
             _frameStatus.Text = "Resolving adjacent source timestamp…";
@@ -644,7 +645,7 @@ internal sealed class SourceRecordWindow : Window
             }
             finally { _decodeGate.Release(); }
             if (_closing || token.IsCancellationRequested || !ReferenceEquals(_decode, cancel) ||
-                !ReferenceEquals(_source.SelectedItem, media) || generation != media.SourceGeneration) return;
+                !ReferenceEquals(_source.SelectedItem, media) || identity != SourceIdentity(media)) return;
             if (adjacent is not double time)
             {
                 _frameStatus.Text = "No verified adjacent source frame in the available timestamp window.";
@@ -673,7 +674,7 @@ internal sealed class SourceRecordWindow : Window
         }
     }
 
-    private async Task ShowStaticFrameAsync(MediaAsset media, double seconds,
+    private async Task ShowStaticFrameAsync(MediaAsset media, string identity, double seconds,
         CancellationTokenSource cancel)
     {
         var token = cancel.Token;
@@ -683,7 +684,7 @@ internal sealed class SourceRecordWindow : Window
             await _decodeGate.WaitAsync(token);
             try
             {
-                var identity = SourceIdentity(media);
+                if (identity != SourceIdentity(media)) return;
                 TrimSourceFrameCache.DecodedSourceFrame? verified;
                 if (GraphicOverlayService.IsImageFile(media.FilePath))
                 {
