@@ -111,7 +111,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
 
     public int Play(RenderSequence sequence, double start,
         PreviewDecodeMode mode, bool gpuFirst = false, double? endAt = null,
-        bool streamVst3 = false, bool loop = false, NativeCachePlayback? rolling = null)
+        bool streamVst3 = false, bool loop = false, INativePreviewSchedule? rolling = null)
     {
         Stop();
         // Keep all original clip geometry for source mapping, transitions
