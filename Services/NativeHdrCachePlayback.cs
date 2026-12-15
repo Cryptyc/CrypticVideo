@@ -3,7 +3,7 @@ using CrypticVideo.Models;
 namespace CrypticVideo.Services;
 
 /// <summary>Leases verified video-only Main10 tiles. Frame-aligned requested
-/// ranges select cached plans; uncovered frames select the original live plan.</summary>
+/// ranges select cached plans; uncovered frames select live HDR when eligible or software otherwise.</summary>
 internal sealed class NativeHdrCachePlayback : IDisposable, INativePreviewSchedule
 {
     private readonly BackgroundPreviewCache _cache;
@@ -109,21 +109,31 @@ internal sealed class NativeHdrCachePlayback : IDisposable, INativePreviewSchedu
             }
             // The producer uses exact half-open spans. Gaps without an
             // eligible live HDR graph are canonical colour-managed SDR.
-            var schedule=new List<NativeCachePlayback.Span>();
-            cursor=0;
-            foreach(var span in result._spans)
-            {
-                if(cursor<span.First)schedule.Add(new(cursor,span.First,result._live is null?null:result.Plan,false));
-                schedule.Add(new(span.First,span.End,result.Plan,true));
-                cursor=span.End;
-            }
-            if(cursor<total)schedule.Add(new(cursor,total,result._live is null?null:result.Plan,false));
-            result._schedule=schedule.ToArray();
+            result._schedule=BuildSchedule(total,result._spans.Select(s=>(s.First,s.End)),
+                result.Plan,result._live is not null);
             token.ThrowIfCancellationRequested();
             if (!result.IsCurrent) throw new OperationCanceledException("HDR cache changed during preparation.");
             return result;
         }
         catch { result.Dispose(); throw; }
+    }
+
+    internal static NativeCachePlayback.Span[] BuildSchedule(int total,
+        IEnumerable<(int First,int End)> intervals,GpuCompositePlan plan,bool hasLive)
+    {
+        if(total<=0)throw new ArgumentOutOfRangeException(nameof(total));
+        var schedule=new List<NativeCachePlayback.Span>();
+        int cursor=0;
+        foreach(var span in intervals.OrderBy(s=>s.First))
+        {
+            if(span.First<cursor || span.End<=span.First || span.End>total)
+                throw new ArgumentException("HDR cache intervals must be disjoint and bounded.");
+            if(cursor<span.First)schedule.Add(new(cursor,span.First,hasLive?plan:null,false));
+            schedule.Add(new(span.First,span.End,plan,true));
+            cursor=span.End;
+        }
+        if(cursor<total)schedule.Add(new(cursor,total,hasLive?plan:null,false));
+        return schedule.ToArray();
     }
 
     public void Dispose()
