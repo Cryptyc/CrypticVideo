@@ -162,8 +162,9 @@ internal static class NativeExportP1Checks
             Codec: ExportVideoCodec.Hevc, Mode: ExportEncoderMode.Automatic, OutputColour: info.Profile);
         await RenderNativeAsync(sequence, job);
 
-        async Task<byte[]> Decode(string path) => await ReadRawAsync(path, w*h*3, TimeSpan.FromMinutes(2),
-            "-map", "0:v:0", "-frames:v", "1", "-an", "-c:v", "rawvideo",
+        async Task<byte[]> Decode(string path, int frame = 0) => await ReadRawAsync(path, w*h*3, TimeSpan.FromMinutes(2),
+            "-map", "0:v:0", "-vf", $"select=eq(n\\,{frame})", "-fps_mode", "passthrough",
+            "-frames:v", "1", "-an", "-c:v", "rawvideo",
             "-threads:v", "1", "-pix_fmt", "yuv420p10le", "-f", "rawvideo");
         var original = await Decode(source);
         var delivered = await Decode(job.Destination);
@@ -196,6 +197,37 @@ internal static class NativeExportP1Checks
             CheckPatch(0,w,(2*i+1)*w/4,3*h/4,512);
             CheckPatch(w*h*2,w/2,(2*i+1)*w/8,3*h/8,i==0?448:576);
             CheckPatch(w*h*2+w*h/2,w/2,(2*i+1)*w/8,3*h/8,i==0?576:448);
+        }
+
+        // Distinct patch values on overlapping layers. Shift the top by
+        // half the canvas, so its bright neutral patches overlay darker
+        // ones; validate independent expected signal codes (not just the
+        // software reference), including opacity and a timed dissolve.
+        var back = sequence.Clips[0] with { TrackIndex = 1 };
+        var front = sequence.Clips[0] with { TrackIndex = 0,
+            Effects = new ClipEffects(PositionX: -480, Opacity: .5),
+            VideoTransition = VideoTransitionKind.Dissolve, VideoFadeIn = 1 };
+        var layered = job with { Destination = Path.Combine(directory, "hdr-blend.mp4") };
+        await RenderNativeAsync(sequence with { Clips = new[] { front, back } }, layered);
+        foreach (var (frame, weight) in new[] { (0,0d), (15,.25), (30,.5), (60,.5) })
+        {
+            var pixels = await Decode(layered.Destination, frame);
+            for (int i=0; i<4; i++)
+            {
+                double expected = codes[i]*(1-weight) + codes[i+4]*weight;
+                double actual = Patch(pixels,0,w,(2*i+1)*w/16,h/4);
+                if (Math.Abs(actual-expected)>16)
+                    throw new InvalidOperationException($"HDR signal blend frame {frame}: expected {expected:F2}, delivered {actual:F2}.");
+            }
+            // Bottom-half chroma patches have opposite values. The same
+            // source-over weight must apply to both chroma planes.
+            foreach (var (offset, low, high) in new[] { (w*h*2,448,576), (w*h*2+w*h/2,576,448) })
+            {
+                var expected = low*(1-weight)+high*weight;
+                var actual = Patch(pixels,offset,w/2,w/8,3*h/8);
+                if (Math.Abs(actual-expected)>16)
+                    throw new InvalidOperationException($"HDR chroma blend frame {frame}: expected {expected:F2}, delivered {actual:F2}.");
+            }
         }
     }
 

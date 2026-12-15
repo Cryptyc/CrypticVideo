@@ -298,7 +298,10 @@ internal sealed class GpuCompositePlan
                     throw new NotSupportedException("Native delivery requires known original source geometry.");
                 bool differentAspect = (long)sourceAsset.Width * outputCanvas.Height !=
                     (long)sourceAsset.Height * outputCanvas.Width;
-                if (differentAspect || letterboxed || (clip.Fit != CanvasFit.Fit && pin is null))
+                // All HDR delivery stages use explicit source rasters, even
+                // a same-aspect Fit. This selects the original signal-space
+                // matrix carrier rather than the viewer's PQ conversion.
+                if (nativeHdr || differentAspect || letterboxed || (clip.Fit != CanvasFit.Fit && pin is null))
                 {
                     if (pin is not null || temporalCount != 0)
                         throw new NotSupportedException("Mixed-aspect corner pin and temporal history require software rendering.");
@@ -670,6 +673,15 @@ internal sealed class GpuCompositePlan
                         clip.Keyframes.Any(k => k.Property == ClipKeyframeProperty.Zoom) ? 1 : 0,
                     geometry.RasterWidth / geometry.Layer.Z / _positionSpace.X,
                     clip.VideoFadeIn > 1e-6 || clip.VideoFadeOut > 1e-6 ? 1 : 0);
+                // The production ordinary dissolve uses FFmpeg fade's
+                // linear alpha clock, not professional-transition easing.
+                if (clip.VideoTransition == VideoTransitionKind.Dissolve)
+                {
+                    param.Transition.Y = (float)(clip.VideoFadeIn > 0
+                        ? Math.Clamp(local / clip.VideoFadeIn, 0, 1) : 1);
+                    param.Transition.Z = (float)(clip.VideoFadeOut > 0
+                        ? Math.Clamp((outStart + clip.VideoFadeOut - local) / clip.VideoFadeOut, 0, 1) : 1);
+                }
                 if (ProfessionalTransitionLibrary.IsProfessional(clip.VideoTransition))
                 {
                     var originalLength = clip.TransitionFullDuration > 0 ? clip.TransitionFullDuration : clip.Duration;

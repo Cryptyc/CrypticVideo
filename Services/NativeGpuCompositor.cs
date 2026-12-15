@@ -716,7 +716,7 @@ internal sealed class NativeGpuCompositor : IDisposable
             if (NativeLibrary.TryGetExport(dll,"cv_composite_export_open_hdr",out var hdrExportOpen))
                 _hdrExportOpen=Marshal.GetDelegateForFunctionPointer<HdrExportOpenDelegate>(hdrExportOpen);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_export_abi", out var exportAbi) &&
-                Marshal.GetDelegateForFunctionPointer<AbiDelegate>(exportAbi)() == 7 &&
+                Marshal.GetDelegateForFunctionPointer<AbiDelegate>(exportAbi)() == 8 &&
                 NativeLibrary.TryGetExport(dll, "cv_composite_open_delivery", out var deliveryOpen) &&
                 NativeLibrary.TryGetExport(dll, "cv_composite_export_open", out var exportOpen) &&
                 NativeLibrary.TryGetExport(dll, "cv_composite_export_frame", out var exportFrame) &&
@@ -869,7 +869,7 @@ internal sealed class NativeGpuCompositor : IDisposable
             using var measurement = RendererProfiler.Measure("Native compositor open");
             if (deliveryRasters != IntPtr.Zero)
             {
-                if (_deliveryOpen is null) throw new NotSupportedException("Rebuild native DLL for export ABI 7.");
+                if (_deliveryOpen is null) throw new NotSupportedException("Rebuild native DLL for export ABI 8.");
                 return _deliveryOpen(paths, count, width, height, hdrProfile, deliveryRasters, out handle);
             }
             if (transparent)

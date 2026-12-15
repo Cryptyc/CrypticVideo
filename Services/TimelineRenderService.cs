@@ -716,7 +716,12 @@ internal static class TimelineRenderService
                     ? tracks[clip.TrackIndex].Opacity : 1;
             var effectiveOpacity = clip.Effects.Opacity * trackOpacity;
             if (effectiveOpacity < 0.99999)
-                output.Append($",colorchannelmixer=aa={Number(effectiveOpacity)}");
+                // Keep the HDR alpha operation in 10-bit YUV. An RGB
+                // colorchannelmixer round trip can clip wide-gamut samples
+                // even though only alpha was requested.
+                output.Append(VideoColourManagement.Hdr(working)
+                    ? $",lut=a=val*{Number(effectiveOpacity)}"
+                    : $",colorchannelmixer=aa={Number(effectiveOpacity)}");
 
             var fadeIn = Math.Max(0, clip.VideoFadeIn);
             var fadeOut = Math.Max(0, clip.VideoFadeOut);

@@ -417,8 +417,15 @@ struct Decoder {
             ComPtr<ID3D11VideoProcessorEnumerator1> explicitEnumerator;
             CheckHr(videoContext.As(&explicitContext),"HDR requires video context 1");
             CheckHr(enumerator.As(&explicitEnumerator),"HDR requires video enumerator 1");
+            // Delivery preserves the transfer-encoded code values. For HLG
+            // use the same-transfer PQ-labelled matrix carrier on BOTH sides
+            // of the processor (including top-left chroma siting), so the
+            // driver performs only the Rec.2020 NCL matrix/range conversion,
+            // not HLG -> PQ tone/transfer mapping. Actual frame tags are
+            // still checked in ConvertFrame; the viewer retains HLG -> PQ.
             const auto inputSpace=hdrProfile==1?
                 DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020:
+                deliveryRaster?DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020:
                 DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020;
             const auto outputSpace=DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
             BOOL supported=FALSE;

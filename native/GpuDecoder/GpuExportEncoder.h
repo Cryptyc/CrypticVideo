@@ -219,7 +219,11 @@ public:
             const auto rgbFormat=profile?DXGI_FORMAT_R10G10B10A2_UNORM:DXGI_FORMAT_B8G8R8A8_UNORM;
             const auto yuvFormat=profile?DXGI_FORMAT_P010:DXGI_FORMAT_NV12;
             const auto rgbSpace=profile?DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020:DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-            const auto yuvSpace=profile==2?DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020:
+            // The export compositor holds original transfer-encoded RGB.
+            // HLG uses a PQ-labelled matrix carrier with matching transfer
+            // on the decoder and encoder VPs, not a driver HLG/PQ transform.
+            // Codec and container metadata below remain genuine HLG.
+            const auto yuvSpace=profile==2?DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020:
                 profile==1?DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020:DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
             Hr(colour->CheckVideoProcessorFormatConversion(rgbFormat,rgbSpace,yuvFormat,yuvSpace,
                 &supported), "Check explicit export colour conversion");

@@ -816,6 +816,19 @@ float4 PSHdr(VSOut i):SV_TARGET {
     }
     return float4(Additional.z>.5?LinearPq(result):result,1);
 }
+// Delivery uses the existing software contract: composite in the original
+// transfer-encoded Rec.2020 signal (PQ or HLG). The NCL RGB<->YUV
+// matrix is affine, so source-over in this space matches YUV source-over
+// apart from bounded 10-bit rounding/chroma reconstruction. No EOTF or
+// OETF is applied here; FP16 preserves intermediate code precision.
+float4 PSHdrDelivery(VSOut i):SV_TARGET {
+    float3 base=BaseImage.Sample(LinearSampler,i.uv).rgb;
+    float2 sourceUV;
+    float alpha;
+    if(!DeliveryUV(i.uv,sourceUV,alpha))return float4(base,1);
+    float3 top=LayerImage.Sample(LinearSampler,sourceUV).rgb;
+    return float4(lerp(base,top,saturate(Grade.x)*alpha),1);
+}
 // Viewer-only shoulder on absolute linear Rec.2020 light. Preserve RGB
 // ratios; scope and export textures remain untouched. Use the reported
 // display peak only when the driver supplies a credible value.
@@ -1354,6 +1367,7 @@ class Compositor {
     ComPtr<ID3D11VertexShader> _vs;
     ComPtr<ID3D11PixelShader> _ps, _maskPs, _stackPs, _deliveryMaskPs;
     int _hdrProfile{};
+    bool _deliveryMode{};
     const bool _transparent;
     ComPtr<IDXGISwapChain4> _hdrSwap;
     HWND _hdrWindow{};
@@ -2729,7 +2743,7 @@ class Compositor {
 
 public:
     explicit Compositor(const wchar_t* const* paths,int count,
-        int width,int height,int profile=0,bool transparent=false,const int* rasters=nullptr):_width(width),_height(height),_hdrProfile(profile),_transparent(transparent) {
+        int width,int height,int profile=0,bool transparent=false,const int* rasters=nullptr):_width(width),_height(height),_hdrProfile(profile),_deliveryMode(rasters!=nullptr),_transparent(transparent) {
         if(transparent && (profile || count!=1)) throw std::runtime_error("Transparent compositor requires one SDR source.");
         if(profile<0 || profile>2) throw std::runtime_error("Invalid HDR profile");
         if(!paths || count<1 || count>kMaxStages ||
@@ -2741,7 +2755,10 @@ public:
             uint64_t pixels=0;
             for(int i=0;i<count;++i) {
                 int rw=rasters[i*2],rh=rasters[i*2+1];
-                if(rw==0 && rh==0)continue;
+                if(rw==0 && rh==0) {
+                    if(profile)throw std::runtime_error("HDR delivery requires explicit source rasters.");
+                    continue;
+                }
                 if(!paths[i] || !*paths[i] || rw<2 || rh<2 || rw>8192 || rh>8192 ||
                     uint64_t(rw)*rh>33554432ull)
                     throw std::runtime_error("Invalid delivery raster dimensions.");
@@ -2809,7 +2826,7 @@ public:
         // variants once per process, but create device-local shader objects.
         static const auto vertexBytecode=CompileShader("VSMain","vs_4_0");
         static const auto pixelBytecode=CompileShader("PSMain","ps_4_0");
-        auto selectedBytecode=_hdrProfile?CompileShader("PSHdr","ps_4_0"):pixelBytecode;
+        auto selectedBytecode=_hdrProfile?CompileShader(_deliveryMode?"PSHdrDelivery":"PSHdr","ps_4_0"):pixelBytecode;
         Check(_device->CreateVertexShader(vertexBytecode->GetBufferPointer(),
             vertexBytecode->GetBufferSize(),nullptr,&_vs),
             "Cannot create HLSL vertex shader");
@@ -3035,8 +3052,8 @@ public:
         return static_cast<int>(_pngEncoder->Packet(_context.Get(),bytes,size_t(capacity)));
     }
     void StartExport(const wchar_t* path,int hevc,int rateNum,int rateDen,int kbps,int cll=0,int fall=0) {
-        if(!_poolHealthy || _exportEncoder || _pngEncoder)
-            throw std::runtime_error("Invalid native export session.");
+        if(!_poolHealthy || _exportEncoder || _pngEncoder || (_hdrProfile && !_deliveryMode))
+            throw std::runtime_error("Invalid native export session (HDR requires delivery compositor).");
         if(!_hdrProfile) {
             for(size_t i=0;i<_pingpong.size();++i) DropScratch(i);
             _scratchFormat=DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -4160,7 +4177,7 @@ __declspec(dllexport) int __cdecl cv_composite_export_open_hdr(
     catch(const std::exception& ex) {compositor->SetError(ex);return -1;}
     catch(...) {return -1;}
 }
-__declspec(dllexport) unsigned int __cdecl cv_composite_export_abi() noexcept { return 7; }
+__declspec(dllexport) unsigned int __cdecl cv_composite_export_abi() noexcept { return 8; }
 __declspec(dllexport) int __cdecl cv_composite_open_delivery(
     const wchar_t* const* paths,int count,int width,int height,int profile,const int* rasters,void** result) noexcept {
     if(!rasters) { if(result)*result=nullptr; return -1; }
