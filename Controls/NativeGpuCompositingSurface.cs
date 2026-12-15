@@ -1375,7 +1375,9 @@ internal sealed class NativeGpuCompositingSurface : Control
         IsVisible = false;
         var previous = _retirement;
         _retirement = ReleaseAsync(previous, discardDecoders, warm, cancellation);
-        _teardown = WithdrawAsync(ResourceRetirement);
+        var drain = ResourceRetirement;
+        GpuWorkloadAdmission.Shared.TrackActiveRetirement(drain);
+        _teardown = WithdrawAsync(drain);
         return _teardown;
     }
 
