@@ -1062,7 +1062,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
             (RequireNativePrerender ? "-required" : "") : "";
         if ((preferNative || hdrInspection) && GpuOpticalFlowTiming.Enabled &&
             descriptor.Slice.Clips.Any(GpuOpticalFlowTiming.WantsFlow))
-            policy += "\noptical-flow-abi28-v3";
+            policy += "\noptical-flow-abi29-v4";
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
             descriptor.Key + "\ncontent-v1|" + identity + policy))).ToLowerInvariant();
         var verified = descriptor with { Key = key, FilePath = Path.Combine(_folder, key + (nativePlayback || hdrInspection ? ".mp4" : ".mkv")),
