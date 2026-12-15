@@ -726,7 +726,7 @@ internal sealed class GpuCompositePlan
     private (double[] Times, GpuLayerConstants[] Layers) EvaluateCore(
         double timelineTime, long? exportIndex, SequenceFrameRate? exportRate)
     {
-        if (exportIndex is null && timelineTime >= 0 && (ExactFramePlayback || Layers.Any(l => l.ExactClock)))
+        if (exportIndex is null && timelineTime >= 0 && (ExactFramePlayback || Layers.Any(l => l.ExactClock || l.Clip.TimeRemap.Enabled)))
         {
             var frameRate = Graph.Snapshot.FrameRate;
             exportIndex = SequenceTimecode.FrameAt(timelineTime,frameRate);
@@ -763,8 +763,6 @@ internal sealed class GpuCompositePlan
                 ? l.IsAdjustment || clip.IsStillImage ? 0 : sourceTime
                 : -1;
             if (!active) continue;
-            if (clip.TimeRemap.Enabled)
-                times[i] = GpuOpticalFlowTiming.Evaluate(clip, local, Graph.Snapshot.FrameRate).First;
 
             float Key(ClipKeyframeProperty p) =>
                 (float)ClipKeyframeMath.Evaluate(fx, clip.Keyframes, p, local);
@@ -855,6 +853,7 @@ internal sealed class GpuCompositePlan
                 var timing = GpuOpticalFlowTiming.Evaluate(clip, local, Graph.Snapshot.FrameRate);
                 // ABI 26: mode 3 reserves ordered slot 31 (zero opcode) for
                 // source frame period and interpolation phase. Monitor uniforms remain independent.
+                times[i] = timing.First;
                 param.Additional.W = 3;
                 param.OrderedStack[31].Flags = new Vector4(Graph.Snapshot.FrameRate.Numerator,
                     Graph.Snapshot.FrameRate.Denominator, timing.Phase, 0);
