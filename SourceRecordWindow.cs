@@ -48,6 +48,7 @@ internal sealed class SourceRecordWindow : Window
     private string? _verifiedIdentity;
     private string? _displayedIdentity;
     private readonly DispatcherTimer _settle = new() { Interval = TimeSpan.FromMilliseconds(180) };
+    private readonly DispatcherTimer _exactIdle = new() { Interval = TimeSpan.FromSeconds(2) };
     private readonly Dictionary<int, (byte[] Pixels, long Access)> _sourceFrames = new();
     private long _sourceAccess;
     private const int MaximumSourceStills = 12; // About 24 MiB of BGRA.
@@ -129,6 +130,13 @@ internal sealed class SourceRecordWindow : Window
         };
         root.Children.Add(imageHolder);
         _settle.Tick += (_, _) => { _settle.Stop(); RequestFrame(exact: true); };
+        _exactIdle.Tick += (_, _) =>
+        {
+            if (!_closing && _decodeGate.Wait(0))
+                try { _exactFrames.ReleaseIdlePipes(); }
+                finally { _decodeGate.Release(); }
+        };
+        _exactIdle.Start();
         _seek.PropertyChanged += (_, e) =>
         {
             if (e.Property == Slider.ValueProperty && !_updating)
@@ -256,6 +264,7 @@ internal sealed class SourceRecordWindow : Window
         {
             _closing = true;
             _settle.Stop();
+            _exactIdle.Stop();
             _sourceScrub?.Complete();
             _decode?.Cancel();
             _sourceFrames.Clear();
@@ -460,8 +469,11 @@ internal sealed class SourceRecordWindow : Window
         _feedback.Text = $"Loaded '{subclip.Name}'. Choose a destination and insert or overwrite.";
     }
 
-    private static string SourceIdentity(MediaAsset media) =>
-        media.Id + "\u001f" + media.FilePath + "\u001f" + media.SourceGeneration;
+    private static string SourceIdentity(MediaAsset media)
+    {
+        var file = new FileInfo(media.FilePath);
+        return FormattableString.Invariant($"{media.Id.Length}:{media.Id}:{media.FilePath.Length}:{media.FilePath}:{media.SourceGeneration}:{(file.Exists ? file.Length : -1)}:{file.LastWriteTimeUtc.Ticks}");
+    }
 
     private double MarkingTime() =>
         _source.SelectedItem is MediaAsset media &&

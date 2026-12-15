@@ -182,7 +182,15 @@ internal sealed class TimelineMediaCache : IDisposable
         }
         // Demand exceeding the pending budget is retained, and automatically
         // reconsidered when workers finish. No repaint is needed to retry it.
-        var pending = _cache.Values.Count(entry => !entry.Finished);
+        // A newly visible high-priority item may displace a lower-ranked
+        // queued item, but not an already-running worker still in demand.
+        var queuedBudget = Math.Max(0, MaxPendingEntries - _cache.Values.Count(e => e.Started && !e.Finished));
+        var queued = ordered.Where(pair => selected.Contains(pair.Key) &&
+            (!_cache.TryGetValue(pair.Key, out var e) || !e.Started && !e.Finished))
+            .Take(queuedBudget).Select(pair => pair.Key).ToHashSet();
+        foreach (var pair in _cache.Where(pair => !pair.Value.Started && !pair.Value.Finished &&
+            !queued.Contains(pair.Key)).ToArray())
+            _cache.Remove(pair.Key);
         foreach (var (key, priority) in ordered)
         {
             if (!selected.Contains(key)) continue;
@@ -191,10 +199,9 @@ internal sealed class TimelineMediaCache : IDisposable
                 entry.Priority = priority;
                 continue;
             }
-            if (pending >= MaxPendingEntries) continue;
+            if (!queued.Contains(key)) continue;
             _cache.Add(key, new CacheEntry { LastUsed = ++_access,
                 RequestOrder = ++_requestOrder, Priority = priority });
-            pending++;
         }
         TrimCompleted();
         if (redraw) Updated?.Invoke();

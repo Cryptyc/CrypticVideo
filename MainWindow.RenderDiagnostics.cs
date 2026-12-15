@@ -244,6 +244,15 @@ public partial class MainWindow
         var exportLive = new Button { Content = "Export live metrics (.json)…" };
         liveActions.Children.Add(exportLive);
         root.Children.Add(liveActions);
+        var timelineRun = new Button { Content = "Run timeline UI acceptance" };
+        var timelineStop = new Button { Content = "Cancel timeline acceptance", IsEnabled = false };
+        var timelineResult = new TextBlock { TextWrapping = TextWrapping.Wrap,
+            Text = "Use a disposable project, ideally 10,000 clips. Exercises actual scroll and paused preview submission using the currently active backend; restores cursor and scroll position." };
+        var timelineActions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 7 };
+        timelineActions.Children.Add(timelineRun);
+        timelineActions.Children.Add(timelineStop);
+        root.Children.Add(timelineActions);
+        root.Children.Add(timelineResult);
 
         var (resourcePanel, RefreshResourceJobs) = CreateResourceJobPanel();
         root.Children.Add(resourcePanel);
@@ -518,6 +527,33 @@ public partial class MainWindow
             }
             catch (Exception ex) { status.Text = "Cannot export report: " + ex.Message; }
         }
+        timelineStop.Click += (_, _) => _rendererBenchmarkCancel?.Cancel();
+        timelineRun.Click += async (_, _) =>
+        {
+            if (_rendererBenchmarkCancel is not null || _rendererFidelityCancel is not null) return;
+            using var stop = new CancellationTokenSource();
+            _rendererBenchmarkCancel = stop;
+            timelineRun.IsEnabled = run.IsEnabled = parityRun.IsEnabled = false;
+            timelineStop.IsEnabled = true;
+            try
+            {
+                var report = await RunTimelineUiAcceptanceAsync(stop.Token);
+                timelineResult.Text = report;
+                if (!stop.IsCancellationRequested && _rendererDiagnosticsWindow == window)
+                    await SaveJsonAsync("Export timeline UI acceptance", "timeline-ui-acceptance.json", report);
+            }
+            catch (OperationCanceledException) { timelineResult.Text = "Timeline acceptance cancelled."; }
+            catch (Exception ex) { timelineResult.Text = "Timeline acceptance failed: " + ex.Message; }
+            finally
+            {
+                if (ReferenceEquals(_rendererBenchmarkCancel, stop)) _rendererBenchmarkCancel = null;
+                if (_rendererDiagnosticsWindow == window)
+                {
+                    timelineRun.IsEnabled = run.IsEnabled = parityRun.IsEnabled = true;
+                    timelineStop.IsEnabled = false;
+                }
+            }
+        };
         exportLive.Click += async (_, _) =>
         {
             var snapshot = lastSnapshot ?? RendererProfiler.Capture(
