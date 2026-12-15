@@ -10,9 +10,9 @@ namespace CrypticVideo.Services;
 internal sealed class GpuWorkloadAdmission
 {
     internal static GpuWorkloadAdmission Shared { get; } = new();
-    internal enum Work { ExplicitRender, Proxy, Cache }
+    internal enum Work { ExplicitRender, Proxy, Cache, Tracking }
     private readonly object _gate = new();
-    private readonly int[] _waiting = new int[3];
+    private readonly int[] _waiting = new int[4];
     private Lease? _offlineActive;
     private int _exports;
     private PreviewPreparation? _previewPreparation;
@@ -239,10 +239,21 @@ internal sealed class GpuWorkloadAdmission
             lock (_gate)
             {
                 if (NativeQuarantineReason is not null ||
-                    (_previewPreparation is null &&
+                    (_previewPreparation is null && _offlineActive?.Kind!=Work.Tracking &&
                      _activeRetirements.All(t => t.IsCompletedSuccessfully))) return;
             }
             await Task.Delay(100, token).ConfigureAwait(false);
+        }
+    }
+
+    internal Lease? TryAcquireTracking()
+    {
+        lock(_gate)
+        {
+            if(!NativeGpuAllowed || _offlineActive is not null || _exports!=0 || _previewPreparation is not null ||
+                _waiting.Any(x=>x>0) || (_hasPreview && Stopwatch.GetElapsedTime(_lastPreview)<TimeSpan.FromMilliseconds(500)) ||
+                (_hasPressure && Stopwatch.GetElapsedTime(_lastPressure)<TimeSpan.FromSeconds(3)))return null;
+            return _offlineActive=new Lease(this,Work.Tracking);
         }
     }
 
@@ -312,7 +323,7 @@ internal sealed class GpuWorkloadAdmission
         {
             _owner = owner;
             Kind = kind;
-            if (kind is Work.Proxy or Work.Cache) _preemption = new CancellationTokenSource();
+            if (kind is Work.Proxy or Work.Cache or Work.Tracking) _preemption = new CancellationTokenSource();
         }
 
         // Called only with the admission gate held. CancelAsync marks the
