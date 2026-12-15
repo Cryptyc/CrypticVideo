@@ -2214,6 +2214,57 @@ Check("structural timeline edits preserve unaffected lane snapshots", () =>
     Expect(index.EndTime() == 0 && index.Visible(0, 2000).Count == 0, "reset retained clips");
 });
 
+Check("timeline media admission retains other lanes and cancels obsolete active requests", () =>
+{
+    var callbacks = new System.Collections.Concurrent.ConcurrentQueue<Action>();
+    var jobs = new System.Collections.Concurrent.ConcurrentDictionary<int,
+        (CancellationToken Token, TaskCompletionSource<float[]> Completion)>();
+    using var cache = new TimelineMediaCache((path, chunk, generation, token) =>
+    {
+        var completion = new TaskCompletionSource<float[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Deliberately ignore cancellation until the test completes the old
+        // worker: a cancelled slot must not admit a third active decoder.
+        jobs[chunk] = (token, completion);
+        return completion.Task;
+    }, callbacks.Enqueue);
+    var media = new MediaAsset { FilePath = "fake.wav", HasAudio = true };
+    void Drain() { while (callbacks.TryDequeue(out var callback)) callback(); }
+    void Wait(Func<bool> condition, string reason)
+    {
+        Expect(SpinWait.SpinUntil(() => { Drain(); return condition(); }, 5000), reason);
+    }
+    void Lane(int lane, params (int Chunk, double Priority)[] requests)
+    {
+        cache.BeginLane(lane);
+        foreach (var request in requests)
+        {
+            cache.SetRequestPriority(request.Priority);
+            cache.GetAudioPyramid(media, request.Chunk);
+        }
+        cache.EndLane(lane);
+    }
+    Lane(0, (1, 100), (2, 0), (3, 10));
+    Wait(() => jobs.ContainsKey(2) && jobs.ContainsKey(3), "nearest jobs not admitted first");
+    Expect(!jobs.ContainsKey(1) && cache.ActiveJobs == 2, "decoder admission exceeded limit");
+    Lane(1, (4, 0));
+    Expect(!jobs[2].Token.IsCancellationRequested && !jobs[3].Token.IsCancellationRequested,
+        "retained lane lost its active jobs");
+    cache.SetVisibleLanes(new[] { 1 });
+    Expect(jobs[2].Token.IsCancellationRequested && jobs[3].Token.IsCancellationRequested &&
+        cache.ActiveJobs == 2 && !jobs.ContainsKey(4), "obsolete worker released a slot before exit");
+    jobs[2].Completion.TrySetResult(new[] { .2f });
+    Wait(() => jobs.ContainsKey(4), "current viewport failed to acquire released slot");
+    Expect(!jobs.ContainsKey(1), "obsolete queued work was dispatched");
+    jobs[3].Completion.TrySetResult(new[] { .3f });
+    jobs[4].Completion.TrySetResult(new[] { .4f });
+    Wait(() => cache.ActiveJobs == 0, "workers failed to drain");
+    cache.BeginLane(1);
+    var peaks = cache.GetAudio(media, 4);
+    cache.EndLane(1);
+    Expect(peaks is { Length: 1 } && peaks[0] == .4f, "current result missing");
+    Expect(cache.EntryCount == 1, "obsolete results repopulated the cache");
+});
+
 Check("source timestamp index uses measured VFR floors and rejects unknown coverage", () =>
 {
     var index = new SourceTimestampIndex();

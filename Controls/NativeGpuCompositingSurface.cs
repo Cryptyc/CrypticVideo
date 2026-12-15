@@ -111,6 +111,8 @@ internal sealed class NativeGpuCompositingSurface : Control
     private long _renderStarted;
     private long _lastAdmittedAt;
     private long _lastGpuPresentationAt;
+    private long _stillLatencyStart;
+    private long _stillLatencyEpoch;
     private long _frames;
     // Coalesce rapid paused scrubs to ONE pending native frame. Live
     // playback deadlines never enter this queue; they drop when busy.
@@ -561,11 +563,13 @@ internal sealed class NativeGpuCompositingSurface : Control
     /// <summary>Paused seek and frame stepping remain entirely GPU-resident,
     /// even while a prior native frame is in flight. Only the latest target
     /// is retained, and the three-texture pool stays fixed size.</summary>
-    public bool RequestStillTime(double timelineTime)
+    public bool RequestStillTime(double timelineTime, long requestStarted = 0)
     {
         if (!_ready || !double.IsFinite(timelineTime) || timelineTime < 0)
             return false;
         ++_stillRequestEpoch;
+        _stillLatencyEpoch = _stillRequestEpoch;
+        _stillLatencyStart = requestStarted != 0 ? requestStarted : Stopwatch.GetTimestamp();
         InvalidateScopes();
         _latestStillTime = timelineTime;
         _lastStillTime = timelineTime;
@@ -593,6 +597,7 @@ internal sealed class NativeGpuCompositingSurface : Control
     public void CancelPendingStillTime()
     {
         ++_stillRequestEpoch;
+        _stillLatencyStart = 0;
         _latestAudioFrame = -1;
         _lastSubmittedAudioFrame = -1;
         _lastPresentedAudioFrame = -1;
@@ -795,6 +800,13 @@ internal sealed class NativeGpuCompositingSurface : Control
                 _imported[slot]!, 1, 0);
             _lastPresentedSlot = slot;
             _lastGpuPresentationAt = Stopwatch.GetTimestamp();
+            if (!audioDeadline && currentPlan && _stillLatencyStart != 0 &&
+                stillEpoch == _stillLatencyEpoch && stillEpoch == _stillRequestEpoch)
+            {
+                RendererProfiler.Observe("Timeline scrub native texture submission ms",
+                    Stopwatch.GetElapsedTime(_stillLatencyStart).TotalMilliseconds);
+                _stillLatencyStart = 0;
+            }
             if (audioDeadline)
                 _lastPresentedAudioFrame = scheduledFrame;
             FrameSubmitted?.Invoke(timelineTime, result.activeLayers,

@@ -38,6 +38,25 @@ internal sealed class TimelineMediaCache : IDisposable
     private long _access;
     private long _frame;
     private long _requestOrder;
+    private double _priority;
+    private readonly Action<Action> _dispatch;
+    private readonly Func<string, int, string, CancellationToken, Task<float[]>> _decodeAudio;
+
+    internal TimelineMediaCache(
+        Func<string, int, string, CancellationToken, Task<float[]>>? decodeAudio = null,
+        Action<Action>? dispatch = null)
+    {
+        _dispatch = dispatch ?? (action => Dispatcher.UIThread.Post(action));
+        _decodeAudio = decodeAudio ?? ((path, chunk, generation, token) =>
+            TimelineDerivedCache.Shared.AudioAsync(path, chunk,
+                ct => TimelineMediaDecoder.ReadAudioChunkAsync(path, chunk, ct),
+                token, sourceGeneration: generation));
+    }
+
+    internal int ActiveJobs => _running;
+    internal int EntryCount => _cache.Count;
+    public void SetRequestPriority(double distance) =>
+        _priority = double.IsFinite(distance) ? Math.Max(0, distance) : double.MaxValue;
     private int _frameBitmaps;
     private int _generation;
     private bool _disposed;
@@ -54,6 +73,7 @@ internal sealed class TimelineMediaCache : IDisposable
         public bool Started;
         public CancellationTokenSource? Cancellation;
         public long RequestOrder;
+        public double Priority;
         public WriteableBitmap[]? Frames;
         public float[]? Peaks;
         public WaveformPeakPyramid? Pyramid;
@@ -75,6 +95,7 @@ internal sealed class TimelineMediaCache : IDisposable
         _frame++;
         _frameBitmaps = 0;
         _requestOrder = 0;
+        _priority = 0;
         _rendering = true;
     }
 
@@ -143,7 +164,8 @@ internal sealed class TimelineMediaCache : IDisposable
         {
             var next = _cache.Where(pair => !pair.Value.Started &&
                 !pair.Value.Finished && pair.Value.LastFrame == _frame)
-                .OrderBy(pair => pair.Value.RequestOrder).FirstOrDefault();
+                .OrderBy(pair => pair.Value.Priority)
+                .ThenBy(pair => pair.Value.RequestOrder).FirstOrDefault();
             if (next.Value is null) return;
             next.Value.Started = true;
             _running++;
@@ -216,7 +238,7 @@ internal sealed class TimelineMediaCache : IDisposable
                 entry.RequestOrder = ++_requestOrder;
                 _frameBitmaps += Bitmaps(key);
             }
-            _recordingLane?.Add(key);
+            if (_recordingLane?.Add(key) == true) entry.Priority = _priority;
             return entry;
         }
 
@@ -226,7 +248,7 @@ internal sealed class TimelineMediaCache : IDisposable
             return null;
 
         entry = new CacheEntry { LastUsed = ++_access, LastFrame = _frame,
-            RequestOrder = ++_requestOrder };
+            RequestOrder = ++_requestOrder, Priority = _priority };
         _frameBitmaps += Bitmaps(key);
         _cache.Add(key, entry);
         _recordingLane?.Add(key);
@@ -253,15 +275,13 @@ internal sealed class TimelineMediaCache : IDisposable
                             key.Path, key.SingleFrameMilliseconds / 1000d, ct) }
                         : await TimelineMediaDecoder.ReadVideoChunkAsync(key.Path, key.Chunk, ct), token,
                     sourceGeneration: key.SourceGeneration);
-                Dispatcher.UIThread.Post(() => CompleteVideo(key, generation, request, pixels));
+                _dispatch(() => CompleteVideo(key, generation, request, pixels));
             }
             else
             {
-                var peaks = await TimelineDerivedCache.Shared.AudioAsync(key.Path, key.Chunk,
-                    ct => TimelineMediaDecoder.ReadAudioChunkAsync(key.Path, key.Chunk, ct), token,
-                    sourceGeneration: key.SourceGeneration);
+                var peaks = await _decodeAudio(key.Path, key.Chunk, key.SourceGeneration, token);
                 var pyramid = new WaveformPeakPyramid(peaks);
-                Dispatcher.UIThread.Post(() => CompleteAudio(key, generation, request, peaks, pyramid));
+                _dispatch(() => CompleteAudio(key, generation, request, peaks, pyramid));
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -269,11 +289,11 @@ internal sealed class TimelineMediaCache : IDisposable
         {
             // An invalid, moved or unreadable media file must not crash Render.
             // Mark this chunk as failed, avoiding an infinite FFmpeg retry loop.
-            Dispatcher.UIThread.Post(() => Fail(key, generation, request));
+            _dispatch(() => Fail(key, generation, request));
         }
         finally
         {
-            Dispatcher.UIThread.Post(() =>
+            _dispatch(() =>
             {
                 request.Cancellation = null;
                 cancellation.Dispose();

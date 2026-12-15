@@ -242,29 +242,29 @@ public partial class TimelineView : Control
         using var measurement = RendererProfiler.Measure("Timeline lane render recording ms");
         var viewLeft = Math.Max(HeaderWidth, _viewportLeft);
         var viewRight = Math.Min(Bounds.Width, _viewportLeft + _viewportWidth + 100);
-        var y = RulerHeight + i * TrackHeight;
-        context.FillRectangle(i % 2 == 0 ? _evenTrack : _bg, new Rect(0, y, Bounds.Width, TrackHeight));
-        context.FillRectangle(_header, new Rect(0, y, HeaderWidth - 1, TrackHeight - 1));
-        context.DrawLine(_borderPen, new Point(0, y + TrackHeight), new Point(Bounds.Width, y + TrackHeight));
+        var headerY = RulerHeight + i * TrackHeight;
+        context.FillRectangle(i % 2 == 0 ? _evenTrack : _bg, new Rect(0, headerY, Bounds.Width, TrackHeight));
+        context.FillRectangle(_header, new Rect(0, headerY, HeaderWidth - 1, TrackHeight - 1));
+        context.DrawLine(_borderPen, new Point(0, headerY + TrackHeight), new Point(Bounds.Width, headerY + TrackHeight));
         var definition = Project.Tracks[i];
         var name = definition.Name;
         Label(context, name.Length > 18 ? name[..17] + "…" : name,
-            11, y + 13, 11,
+            11, headerY + 13, 11,
             definition.Visible ? _text : _muted);
         if (!string.IsNullOrWhiteSpace(definition.GroupId))
             Label(context, "◧ " + (definition.GroupId.Length > 11
                 ? definition.GroupId[..11] : definition.GroupId),
-                11, y + 25, 9, _muted);
+                11, headerY + 25, 9, _muted);
         if (definition.Kind == TimelineTrackKind.Video && !definition.Visible)
-            Label(context, "HIDDEN", 77, y + 14, 9, _playhead);
+            Label(context, "HIDDEN", 77, headerY + 14, 9, _playhead);
         // M/S are real hit-tested track controls, not decorative symbols.
         var strip = Project.AudioTracks[i];
-        DrawTrackHeaderButton(context, y, 0, "M", strip.Mute, _playhead);
-        DrawTrackHeaderButton(context, y, 1, "S", strip.Solo, _greenTop);
-        DrawTrackHeaderButton(context, y, 2, Project.LockedTracks[i] ? "X" : "L",
+        DrawTrackHeaderButton(context, headerY, 0, "M", strip.Mute, _playhead);
+        DrawTrackHeaderButton(context, headerY, 1, "S", strip.Solo, _greenTop);
+        DrawTrackHeaderButton(context, headerY, 2, Project.LockedTracks[i] ? "X" : "L",
             Project.LockedTracks[i], _lockActive);
-        DrawTrackHeaderButton(context, y, 3, "T", definition.Targeted, _greenTop);
-        DrawTrackHeaderButton(context, y, 4, "SY", definition.SyncLocked, _greenTop);
+        DrawTrackHeaderButton(context, headerY, 3, "T", definition.Targeted, _greenTop);
+        DrawTrackHeaderButton(context, headerY, 4, "SY", definition.SyncLocked, _greenTop);
 
         using (context.PushClip(new Rect(HeaderWidth, RulerHeight + i * TrackHeight,
             Math.Max(0, Bounds.Width - HeaderWidth), TrackHeight)))
@@ -285,6 +285,9 @@ public partial class TimelineView : Control
                         clip.IsAudio ? _green : _blue,
                     _selected.Contains(clip.Id) ? _selectedClipPen : _borderPen, rect, 5, 5);
 
+                var focus = XAt(Project.PlayheadSeconds);
+                if (focus < viewLeft || focus > viewRight) focus = (viewLeft + viewRight) / 2;
+                MediaCache?.SetRequestPriority(Math.Abs(focus - Math.Clamp(focus, x, Math.Max(x, endX))));
                 var asset = clip.MediaId is { } mediaId &&
                     mediaById.TryGetValue(mediaId, out var found) ? found : null;
                 // Filmstrips and waveforms are clipped to their owning clip.

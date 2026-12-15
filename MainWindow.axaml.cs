@@ -123,6 +123,7 @@ public partial class MainWindow : Window
     private bool _renderCacheDeferredForLiveGpu;
     private bool _playbackEditKeptAudio;
     private long _stillSeekStamp;
+    private bool _stillSeekCacheHit;
     private bool _playingRequested;
     private int _gpuQualityStartSerial;
     private bool _closing;
@@ -2212,6 +2213,7 @@ public partial class MainWindow : Window
 
     private void SeekTo(double time)
     {
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
         GlobalResourceManager.Shared.ObserveInteractive();
         PausePlayback();
         _project.PlayheadSeconds = PreviewFrameConsistency.Snap(time,
@@ -2219,11 +2221,12 @@ public partial class MainWindow : Window
         UpdateTimecode();
         Timeline.Refresh();
         UpdateInspector();
-        QueueStillPreview();
+        QueueStillPreview(started);
     }
 
     private void OnTimelineSeek()
     {
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
         GlobalResourceManager.Shared.ObserveInteractive();
         PausePlayback();
         _project.PlayheadSeconds = PreviewFrameConsistency.Snap(
@@ -2231,7 +2234,7 @@ public partial class MainWindow : Window
             _project.SequenceSettings.FrameRate);
         UpdateTimecode();
         UpdateInspector();
-        QueueStillPreview();
+        QueueStillPreview(started);
     }
 
     private RenderSequence CapturePreviewSequence() => CapturePreviewSequence(canonical: false);
@@ -2664,7 +2667,6 @@ public partial class MainWindow : Window
         var keepRefined = frame.Generation < 0 && RefinedStillCovers(frame.TimelineTime);
         if (!keepRefined && !ReferenceEquals(_viewerImage.Source, _previewBitmap))
             _viewerImage.Source = _previewBitmap;
-        ObservePreviewLatency(frame);
         using (RendererProfiler.Measure("Avalonia BGRA bitmap copy"))
         using (var framebuffer = _previewBitmap.Lock())
         {
@@ -2685,6 +2687,7 @@ public partial class MainWindow : Window
         _viewerImage.IsVisible = true;
         if (_previewPlaceholder is not null) _previewPlaceholder.IsVisible = false;
         _viewerImage.InvalidateVisual();
+        ObservePreviewLatency(frame);
         // The optional native decoder follows this existing audio-master
         // presentation time, without changing FFmpeg fallback frame timing.
         ScheduleNativeGpuVideo(frame);
@@ -2752,24 +2755,32 @@ public partial class MainWindow : Window
                 ? "Edit → fresh playback frame (audio kept)"
                 : "Edit → fresh playback frame (audio restarted)", ms);
         }
-        else if (_stillSeekStamp != 0)
+        else if (_stillSeekStamp != 0 &&
+            PreviewFrameConsistency.FrameAt(frame.TimelineTime, _project.SequenceSettings.FrameRate) ==
+            PreviewFrameConsistency.FrameAt(_project.PlayheadSeconds, _project.SequenceSettings.FrameRate))
         {
-            RendererProfiler.Observe("Paused seek → displayed frame",
-                System.Diagnostics.Stopwatch.GetElapsedTime(
-                    _stillSeekStamp).TotalMilliseconds);
+            var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(_stillSeekStamp).TotalMilliseconds;
+            RendererProfiler.Observe("Paused seek → displayed frame", elapsed);
+            RendererProfiler.Observe(_stillSeekCacheHit
+                ? "Timeline scrub cached software submission ms"
+                : "Timeline scrub uncached software submission ms", elapsed);
             _stillSeekStamp = 0;
         }
     }
 
-    private void QueueStillPreview()
+    private void QueueStillPreview() => QueueStillPreview(0);
+
+    private void QueueStillPreview(long requestStarted)
     {
         if (_playingRequested || _closing) return;
+        var started = requestStarted != 0 ? requestStarted : System.Diagnostics.Stopwatch.GetTimestamp();
         _reverseScrubWarmCancellation?.Cancel();
         NoteCacheSeek(_project.PlayheadSeconds);
         // A paused GPU-first-compatible timeline seeks directly on native
         // decoder textures. Avoid an unnecessary FFmpeg BGRA still render.
-        if (TryPresentGpuStill()) return;
-        _stillSeekStamp = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (TryPresentGpuStill(started)) { _stillSeekStamp = 0; return; }
+        _stillSeekStamp = started;
+        _stillSeekCacheHit = false;
         RequestRenderCacheSchedule();
         SetViewerPreviewFeedback("Resolving preview frame…");
         _stillCache.SetCapacity(AdaptivePreviewPolicy.StillCacheFrames());
@@ -2815,6 +2826,7 @@ public partial class MainWindow : Window
 
             if (_stillCache.TryGet(revision, frame, proxyRevision, out var cached))
             {
+                _stillSeekCacheHit = true;
                 // A cached backward frame can be displayed instantly even
                 // while the forward decoder stays hot. If the cursor moves
                 // ahead again, the session resumes from the same process.

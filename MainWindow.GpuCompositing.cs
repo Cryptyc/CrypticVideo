@@ -493,7 +493,9 @@ public partial class MainWindow
 
     /// <summary>Paused native preview also seeks on GPU without invoking the
     /// software still decoder. An occupied/lost pool falls back to FFmpeg.</summary>
-    private bool TryPresentGpuStill()
+    private bool TryPresentGpuStill() => TryPresentGpuStill(0);
+
+    private bool TryPresentGpuStill(long requestStarted)
     {
         if (_closing || _playingRequested || !HasEligibleGpuFirstPlan() ||
             _project.Clips.Count == 0)
@@ -507,7 +509,7 @@ public partial class MainWindow
                     : PreviewResolutionMode.Performance
                 : _previewResolutionMode,
             _project.SequenceSettings, paused: true);
-        if (!_gpuCompositeSurface.RequestStillTime(time))
+        if (!_gpuCompositeSurface.RequestStillTime(time, requestStarted))
             return false;
         // A GPU still supersedes any earlier software UHD bitmap and seek.
         ClearHighFidelityStill(releaseMemory: true);
