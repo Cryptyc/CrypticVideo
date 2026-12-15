@@ -49,10 +49,16 @@ void EstimateCS(uint3 id:SV_DispatchThreadID) {
     int2 p=min(int2(id.xy*8+4),int2(width-1,height-1));
     int2 best=0;
     float score=Cost(p,best);
+    // Directly test small displacements before the broad coarse search;
+    // fine texture may not correlate at a four-pixel stride.
+    [loop] for(int sy=-3;sy<=3;sy++)
+        [loop] for(int sx=-3;sx<=3;sx++)
+            Candidate(p,int2(sx,sy),best,score);
     [loop] for(int y=-24;y<=24;y+=4)
         [loop] for(int x=-24;x<=24;x+=4)
             Candidate(p,int2(x,y),best,score);
-    [unroll] for(int step=2;step>=1;step/=2) {
+    [unroll] for(int pass=0;pass<2;pass++) {
+        int step=2-pass;
         int2 origin=best;
         [unroll] for(int y=-1;y<=1;y++)
             [unroll] for(int x=-1;x<=1;x++)
@@ -172,7 +178,7 @@ void GpuOpticalFlow::ValidateInput(ID3D11ShaderResourceView* v) const {
         throw std::invalid_argument("Invalid optical flow source view.");
     D3D11_TEXTURE2D_DESC d{};
     texture->GetDesc(&d);
-    if(d.Width!=width_ || d.Height!=height_ || d.SampleDesc.Count!=1 || d.ArraySize!=1 ||
+    if(d.Width!=width_ || d.Height!=height_ || d.SampleDesc.Count!=1 || d.ArraySize!=1 || d.MipLevels!=1 ||
        texture.Get()==output_.texture.Get() || texture.Get()==forward_.texture.Get() ||
        texture.Get()==backward_.texture.Get() ||
        (view.Format!=DXGI_FORMAT_B8G8R8A8_UNORM && view.Format!=DXGI_FORMAT_R8G8B8A8_UNORM &&
