@@ -31,8 +31,10 @@ struct alignas(16) LayerConstants {
     Float4 maskBank[3640];
     struct OrderedEffect { Float4 value,first,second,flags; } ordered[32];
     Float4 flowTiming,flowControl,flowSamples0,flowSamples1,flowAltSamples0,flowAltSamples1;
+    int32_t flowPrefixSlots[8];
+    struct FlowPrefixValue { Float4 value,second; } flowPrefixValues[144];
 };
-static_assert(sizeof(LayerConstants)==60736, "HLSL parameter layout must be stable");
+static_assert(sizeof(LayerConstants)==65376, "HLSL parameter layout must be stable");
 struct FrameMetrics {
     double gpuMs, decodeMs;
     uint64_t usageBytes, budgetBytes;
@@ -456,7 +458,7 @@ int wmain(int argc, wchar_t** argv) {
     GetEnvironmentVariableW(L"CV_GPU_CACHE_TEST_MODE",mode,32);
     const bool required=_wcsicmp(mode,L"optional")!=0;
     std::puts(required?"GPU cache qualification: REQUIRED":"GPU cache qualification: OPTIONAL (parity only if denied)");
-    if(cv_composite_abi()!=29) {
+    if(cv_composite_abi()!=30) {
         std::fputs("Phase 7 fidelity capture compositor ABI mismatch.\n",stderr);
         return 3;
     }
