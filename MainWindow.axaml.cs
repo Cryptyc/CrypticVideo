@@ -2561,6 +2561,13 @@ public partial class MainWindow : Window
         string? fallbackReason)
     {
         if (_closing || generation != _activePlaybackGeneration) return;
+        if (_activeGpuFirstPlayback && _nativeCachePlayback?.UsesSoftwareFallback == true)
+        {
+            // Producer runs ahead of presentation. Its software backend
+            // notification describes only a fallback span, not the viewer
+            // backend for the entire rolling schedule.
+            return;
+        }
         SetViewerPreviewFeedback(backend switch
         {
             VideoDecodeBackend.CachedPreview => "Playing · cached preview",
