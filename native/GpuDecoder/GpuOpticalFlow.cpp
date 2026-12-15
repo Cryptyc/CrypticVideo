@@ -25,9 +25,9 @@ SamplerState linearClamp : register(s0);
 cbuffer Parameters : register(b0) {
     uint width, height, gridWidth, gridHeight;
     float phase, shutter;
-    uint cut, padding;
+    uint cut, profile;
 };
-float Luma(float4 c) { return dot(c.rgb, float3(.2126,.7152,.0722)); }
+float Luma(float4 c) { return dot(c.rgb, profile==0?float3(.2126,.7152,.0722):float3(.2627,.6780,.0593)); }
 bool Inside(float2 p) { return all(p >= 0) && all(p <= float2(width-1,height-1)); }
 float Cost(int2 p, int2 d) {
     float sum=0;
@@ -151,10 +151,44 @@ void ClassifyCS(uint3 id:SV_DispatchThreadID) {
     result[uint2(0,0)]=float4(raw/64,residual/64,bad/64,
         (raw/64>.20 && residual/64>.16 && bad/64>.55)?1:0);
 }
+float3 DecodeSignal(float3 signal) {
+    signal=saturate(signal);
+    if(profile==1) {
+        float3 p=pow(signal,1.0/(2523.0/32.0));
+        return pow(max(p-3424.0/4096.0,0)/max(2413.0/128.0-2392.0/128.0*p,1e-6),1.0/(2610.0/16384.0));
+    }
+    if(profile==2) {
+        const float a=.17883277,b=.28466892,c=.55991073;
+        return lerp(signal*signal/3.0,(exp((signal-c)/a)+b)/12.0,step(.5,signal));
+    }
+    return signal;
+}
+float3 EncodeSignal(float3 light) {
+    light=saturate(light);
+    if(profile==1) {
+        float3 p=pow(light,2610.0/16384.0);
+        return pow((3424.0/4096.0+2413.0/128.0*p)/(1+2392.0/128.0*p),2523.0/32.0);
+    }
+    if(profile==2) {
+        const float a=.17883277,b=.28466892,c=.55991073;
+        return lerp(sqrt(3*light),a*log(max(12*light-b,1e-8))+c,step(1.0/12.0,light));
+    }
+    return light;
+}
+float4 LinearPixel(bool fromFirst,int2 p) {
+    p=clamp(p,int2(0,0),int2(width-1,height-1));
+    float4 c=fromFirst?first.Load(int3(p,0)):second.Load(int3(p,0));
+    return float4(DecodeSignal(c.rgb),c.a);
+}
+float4 Working(bool fromFirst,float2 p) {
+    if(profile==0)return fromFirst?AColor(p):BColor(p);
+    int2 q=int2(floor(p));float2 f=frac(p);
+    return lerp(lerp(LinearPixel(fromFirst,q),LinearPixel(fromFirst,q+int2(1,0)),f.x),
+                lerp(LinearPixel(fromFirst,q+int2(0,1)),LinearPixel(fromFirst,q+1),f.x),f.y);
+}
 float4 At(float2 p,float t) {
-    if(t<=0) return AColor(p);
-    if(t>=1) return BColor(p);
-    if(cut!=0 || cutInfo.Load(int3(0,0,0)).w>.5) return t<.5 ? AColor(p) : BColor(p);
+    if(t<=0) return Working(true,p);
+    if(t>=1) return Working(false,p);
     float2 a=p-t*F(p).xy;
     a=p-t*F(a).xy;
     float2 b=p-(1-t)*B(p).xy;
@@ -162,18 +196,26 @@ float4 At(float2 p,float t) {
     float4 f=F(a), g=B(b);
     float wa=Inside(a)&&Inside(a+f.xy) ? Reliability(f,B(a+f.xy))*(1-t) : 0;
     float wb=Inside(b)&&Inside(b+g.xy) ? Reliability(g,F(b+g.xy))*t : 0;
-    if(wa+wb<.05) return t<.5 ? AColor(p) : BColor(p);
-    return (AColor(a)*wa+BColor(b)*wb)/(wa+wb);
+    if(wa+wb<.05) return Working(t<.5,p);
+    return (Working(true,a)*wa+Working(false,b)*wb)/(wa+wb);
 }
 [numthreads(8,8,1)]
 void SynthesizeCS(uint3 id:SV_DispatchThreadID) {
     if(id.x>=width || id.y>=height) return;
     float2 p=float2(id.xy);
-    if(shutter<=0 || cut!=0 || cutInfo.Load(int3(0,0,0)).w>.5) { result[id.xy]=At(p,phase); return; }
+    if(cut!=0 || cutInfo.Load(int3(0,0,0)).w>.5 ||
+       (shutter<=0 && (phase<=0 || phase>=1))) {
+        result[id.xy]=phase<.5?first.Load(int3(id.xy,0)):second.Load(int3(id.xy,0));
+        return;
+    }
     float4 color=0;
-    [unroll] for(int i=0;i<5;i++)
-        color+=At(p,saturate(phase+shutter*(i/4.0-.5)));
-    result[id.xy]=color/5;
+    if(shutter<=0)color=At(p,phase);
+    else {
+        [unroll] for(int i=0;i<5;i++)
+            color+=At(p,saturate(phase+shutter*(i/4.0-.5)));
+        color/=5;
+    }
+    result[id.xy]=float4(EncodeSignal(color.rgb),color.a);
 }
 )HLSL";
 ComPtr<ID3D11ComputeShader> Compile(ID3D11Device* device,const char* entry) {
@@ -189,9 +231,9 @@ ComPtr<ID3D11ComputeShader> Compile(ID3D11Device* device,const char* entry) {
     return shader;
 }
 }
-GpuOpticalFlow::GpuOpticalFlow(ID3D11Device* device,UINT w,UINT h)
-    :device_(device),width_(w),height_(h),gridWidth_((w+Tile-1)/Tile),gridHeight_((h+Tile-1)/Tile) {
-    if(!device || w<8 || h<8 || w>MaxWidth || h>MaxHeight ||
+GpuOpticalFlow::GpuOpticalFlow(ID3D11Device* device,UINT w,UINT h,UINT profile)
+    :device_(device),width_(w),height_(h),gridWidth_((w+Tile-1)/Tile),gridHeight_((h+Tile-1)/Tile),profile_(profile) {
+    if(!device || profile>2 || w<8 || h<8 || w>MaxWidth || h>MaxHeight ||
        device->GetFeatureLevel()<D3D_FEATURE_LEVEL_11_0)
         throw std::invalid_argument("Unsupported GPU optical flow raster or device.");
     estimate_=Compile(device,"EstimateCS");
@@ -248,6 +290,7 @@ void GpuOpticalFlow::ValidateInput(ID3D11ShaderResourceView* v) const {
        texture.Get()==output_.texture.Get() || texture.Get()==forward_.texture.Get() ||
        texture.Get()==backward_.texture.Get() ||
        (view.Format!=DXGI_FORMAT_B8G8R8A8_UNORM && view.Format!=DXGI_FORMAT_R8G8B8A8_UNORM &&
+        !(profile_ && view.Format==DXGI_FORMAT_R10G10B10A2_UNORM) &&
         view.Format!=DXGI_FORMAT_R16G16B16A16_FLOAT && view.Format!=DXGI_FORMAT_R32G32B32A32_FLOAT))
         throw std::invalid_argument("Optical flow source raster/format mismatch or alias.");
 }
@@ -278,7 +321,7 @@ void GpuOpticalFlow::Estimate(ID3D11DeviceContext* c,ID3D11ShaderResourceView* a
     ready_=outputReady_=false;
     first_.Reset(); second_.Reset();
     ValidateContext(c); ValidateInput(a); ValidateInput(b);
-    Constants p{width_,height_,gridWidth_,gridHeight_,0,0,0,0};
+    Constants p{width_,height_,gridWidth_,gridHeight_,0,0,0,profile_};
     ID3D11ShaderResourceView* inputs[5]{a,b,nullptr,nullptr,nullptr};
     Dispatch(c,estimate_.Get(),forward_,inputs,p,gridWidth_,gridHeight_);
     inputs[0]=b; inputs[1]=a;
@@ -293,7 +336,7 @@ void GpuOpticalFlow::Synthesize(ID3D11DeviceContext* c,float t,float shutter,boo
     if(!ready_ || !std::isfinite(t) || t<0 || t>1 ||
        !std::isfinite(shutter) || shutter<0 || shutter>1)
         throw std::invalid_argument("Invalid optical flow synthesis request.");
-    Constants p{width_,height_,gridWidth_,gridHeight_,t,shutter,cut?1u:0u,0};
+    Constants p{width_,height_,gridWidth_,gridHeight_,t,shutter,cut?1u:0u,profile_};
     ID3D11ShaderResourceView* inputs[5]{first_.Get(),second_.Get(),forward_.srv.Get(),backward_.srv.Get(),cut_.srv.Get()};
     Dispatch(c,synthesize_.Get(),output_,inputs,p,width_,height_);
     outputReady_=true;
