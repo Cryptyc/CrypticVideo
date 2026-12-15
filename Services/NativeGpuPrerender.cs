@@ -21,7 +21,9 @@ internal static class NativeGpuPrerender
 
     internal const string HdrOptInVariable = "CRYPTICVIDEO_EXPERIMENTAL_HDR_PRERENDER";
     internal const string HdrPolicyVersion = "main10-hdr-inspection-native-or-software-v2";
-    internal static bool HdrEnabled => Enabled && NativeGpuExportService.Enabled &&
+    // HDR cache identity remains selected even when native admission is lost;
+    // the canonical software encoder is still eligible.
+    internal static bool HdrEnabled => Environment.GetEnvironmentVariable(OptInVariable)=="1" && NativeGpuExportService.Enabled &&
         Environment.GetEnvironmentVariable(HdrOptInVariable) == "1" &&
         Environment.GetEnvironmentVariable(NativeGpuExportService.HdrOptInVariable) == "1";
 
@@ -86,7 +88,7 @@ internal static class NativeGpuPrerender
                     maximumVideoBytes: budget).ConfigureAwait(false);
             }
             catch(Exception ex) when(ex is NotSupportedException or InvalidOperationException or
-                IOException or UnauthorizedAccessException or TimeoutException or ArgumentException or
+                IOException or InvalidDataException or UnauthorizedAccessException or TimeoutException or ArgumentException or
                 System.Text.Json.JsonException or System.ComponentModel.Win32Exception)
             {
                 token.ThrowIfCancellationRequested();
@@ -131,7 +133,9 @@ internal static class NativeGpuPrerender
             var hlg=profile==VideoColourSpace.Rec2020Hlg;
             foreach(var arg in new[]{"-/filter_complex",script,"-map","[vout]","-an","-c:v","libx265",
                 "-preset","fast","-crf","12","-pix_fmt","yuv420p10le","-profile:v","main10",
-                "-threads","2","-x265-params",hlg?"pools=2:frame-threads=2:chromaloc=2":"pools=2:frame-threads=2:chromaloc=0",
+                "-threads","2","-x265-params",hlg?
+                    "pools=2:frame-threads=2:chromaloc=2:colorprim=9:transfer=18:colormatrix=9:range=limited":
+                    "pools=2:frame-threads=2:chromaloc=0:colorprim=9:transfer=16:colormatrix=9:range=limited",
                 "-color_range","tv","-colorspace","bt2020nc","-color_primaries","bt2020",
                 "-color_trc",VideoColourManagement.TransferTag(profile),"-chroma_sample_location",hlg?"topleft":"left",
                 "-frames:v",N(NativeGpuExportService.FrameCount(sequence)),"-fs",N(budget),"-f","mp4","-y",destination})
