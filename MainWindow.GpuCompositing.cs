@@ -516,7 +516,7 @@ public partial class MainWindow
             PlayCurrentSegment();
             return false;
         }
-        var admission = hdr ? _embeddedHdr!.RequestTimeAsync(timelineTime,generation,deadline) :
+        var admission = hdr ? _embeddedHdr!.RequestTimeAsync(timelineTime,generation,deadline,()=>_compositePlayer.Generation==generation) :
             Task.FromResult(System.Diagnostics.Stopwatch.GetTimestamp()<deadline &&
                 _gpuCompositeSurface!.RequestTime(timelineTime));
         _project.PlayheadSeconds = timelineTime;
@@ -546,6 +546,11 @@ public partial class MainWindow
         // The HDR surface coalesces paused requests from the settled playhead.
         if (HasEligibleHdrFirstPlan())
         {
+            if(!_embeddedHdr!.Covers(time))
+            {
+                _embeddedHdr.HideForSoftware(time);
+                return false;
+            }
             _seekCancellation?.Cancel();
             _seekBurstActive=false;
             _viewerDisplayedFrameValid=false;
