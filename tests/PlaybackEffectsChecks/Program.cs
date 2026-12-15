@@ -1562,7 +1562,7 @@ Check("actual VFR optical flow and shutter plan preserve requested timestamps an
         evaluated=plan.EvaluateExport(4,rate);
         Expect(evaluated.Layers[0].Additional.W==5,"shutter descriptor missing");
         Near(evaluated.Times[0],clip.SourceIn+4d/30,"shutter source clock");
-        Near(evaluated.Layers[0].OrderedStack[31].Flags.Z,.75,"shutter amount");
+        Near(evaluated.Layers[0].FlowTiming.Z,.75,"shutter amount");
         var software=StackEffectFilterBuilder.Video(new[]{effect},motionFlowRate:rate);
         Expect(software.Contains("minterpolate=fps=120/1") && software.Contains("maskedmerge=planes=7") && software.Contains("c3_expr=A"),"SDR motion fallback");
         Expect(StackEffectFilterBuilder.Video(new[]{effect},bitDepth:10,motionFlowRate:rate).Contains("maskedmerge=planes=7") &&
