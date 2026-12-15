@@ -64,11 +64,13 @@ internal sealed class GpuCompositePlan
     public bool PreparedByFfmpeg { get; }
     internal bool ExactFramePlayback { get; }
     public VideoColourSpace NativeHdrProfile { get; }
+    private readonly Vector2 _positionSpace;
 
     private GpuCompositePlan(IReadOnlyList<GpuCompositeLayer> layers,
         RenderExecutionGraph graph, bool preparedByFfmpeg, VideoColourSpace nativeHdrProfile,
-        bool exactFramePlayback)
+        bool exactFramePlayback, Vector2 positionSpace)
     {
+        _positionSpace = positionSpace;
         Layers = Array.AsReadOnly(layers.ToArray());
         SourcePaths = Array.AsReadOnly(layers.Select(l =>
             l.IsAdjustment ? "" : l.Clip.SourcePath).ToArray());
@@ -81,7 +83,8 @@ internal sealed class GpuCompositePlan
 
     public static GpuCompositePlan Build(RenderSequence sequence,
         IReadOnlyList<MediaAsset> media, bool preparedByFfmpeg = false,
-        GpuCompositePlan? previous = null, bool nativeHdr = false, bool exactFramePlayback = false)
+        GpuCompositePlan? previous = null, bool nativeHdr = false, bool exactFramePlayback = false,
+        bool deliveryCanvas = false)
     {
         using var timing = RendererProfiler.Measure("GPU native advanced graph planning");
         if (sequence.Clips.Any(c => c.PreviewIntermediate is not null))
@@ -95,12 +98,15 @@ internal sealed class GpuCompositePlan
             throw new NotSupportedException(
                 "PQ/HLG/Rec.2020 requires explicit FFmpeg tone-mapped preparation " +
                 "before SDR D3D11VA display; raw HDR must not be converted as Rec.709.");
-        if (Math.Abs(sequence.Settings.AspectRatio - 16d / 9d) > .001)
+        if (!deliveryCanvas && Math.Abs(sequence.Settings.AspectRatio - 16d / 9d) > .001)
             throw new NotSupportedException(
                 "Native phase 5 hardware compositing currently uses a 16:9 canvas.");
 
+        var aspect = deliveryCanvas ? sequence.Settings.AspectRatio : 16d / 9d;
+        var positionSpace = sequence.Settings.FitWithin(960, 540);
         var graph = RenderExecutionGraphBuilder.Build(sequence,
-            new RenderGraphRequest(960, 540, working,
+            new RenderGraphRequest(deliveryCanvas ? positionSpace.Width : 960,
+                deliveryCanvas ? positionSpace.Height : 540, working,
                 IncludeVideo: true, IncludeAudio: false),
             previous?.PreparedByFfmpeg == false && !preparedByFfmpeg ? previous.Graph : null);
         var nodes = graph.Nodes.Where(node => node.Stage is
@@ -297,20 +303,20 @@ internal sealed class GpuCompositePlan
             {
                 // New analytic effects are defined on the fitted canvas.
                 // Non-16:9 PNGs cannot use the native approximation safely.
-                if (clip.IsStillImage && expanded)
+                if (clip.IsStillImage && (expanded || deliveryCanvas))
                 {
                     var still = media.FirstOrDefault(m => string.Equals(m.FilePath,
                         clip.SourcePath, StringComparison.OrdinalIgnoreCase));
                     if (still is null || still.Height <= 0 || still.RotationDegrees != 0 ||
-                        Math.Abs(still.Width / (double)still.Height - 16d / 9d) > .005)
-                        throw new NotSupportedException("Canvas-relative effects need a fitted 16:9 native source.");
+                        Math.Abs(still.Width / (double)still.Height - aspect) > .005)
+                        throw new NotSupportedException("Canvas-relative effects need a canvas-matched native source.");
                 }
                 if (clip.IsStillImage && masks.Length > 0)
                 {
                     var stillMaskAsset = media.FirstOrDefault(m => string.Equals(m.FilePath,
                         clip.SourcePath, StringComparison.OrdinalIgnoreCase));
                     if (stillMaskAsset is not null && (stillMaskAsset.Height <= 0 ||
-                        Math.Abs(stillMaskAsset.Width/(double)stillMaskAsset.Height - 16d/9d) > .005 ||
+                        Math.Abs(stillMaskAsset.Width/(double)stillMaskAsset.Height - aspect) > .005 ||
                         stillMaskAsset.RotationDegrees != 0))
                         throw new NotSupportedException("Non-canvas still masks require fitted-raster software rendering.");
                 }
@@ -339,10 +345,10 @@ internal sealed class GpuCompositePlan
                         throw new NotSupportedException("Native clock effects require matching source cadence; exact PTS is verified by the decoder.");
                     if (asset is null || asset.IsMissing ||
                         asset.Width <= 0 || asset.Height <= 0 ||
-                        Math.Abs(asset.Width / (double)asset.Height - 16d / 9d) > .005 ||
+                        Math.Abs(asset.Width / (double)asset.Height - aspect) > .005 ||
                         asset.RotationDegrees != 0)
                         throw new NotSupportedException(
-                            "Native decoding needs available unrotated 16:9 media.");
+                            "Native decoding needs available unrotated canvas-matched media.");
                 }
                 // GPU compositor can rasterise the existing Skia title PNG.
                 // The metadata remains editable; motion is animated on GPU.
@@ -357,7 +363,8 @@ internal sealed class GpuCompositePlan
         RendererProfiler.Observe("Incremental graph reused nodes", graph.Delta.ReusedNodes);
         RendererProfiler.Observe("Incremental graph reused subtrees", graph.ReusedSubtrees);
         RendererProfiler.Observe("Incremental graph dirty nodes", graph.Delta.DirtyNodes.Count);
-        return new GpuCompositePlan(list, graph, preparedByFfmpeg, nativeHdr ? working : VideoColourSpace.Rec709, exactFramePlayback);
+        return new GpuCompositePlan(list, graph, preparedByFfmpeg, nativeHdr ? working : VideoColourSpace.Rec709, exactFramePlayback,
+            deliveryCanvas ? new Vector2(positionSpace.Width, (float)(positionSpace.Width / aspect)) : new Vector2(960, 540));
     }
 
     private static bool ExpandedSpatial(StackEffectKind kind) =>
@@ -491,8 +498,8 @@ internal sealed class GpuCompositePlan
             var param = new GpuLayerConstants
             {
                 Transform = new Vector4(
-                    Key(ClipKeyframeProperty.PositionX) / 960f,
-                    Key(ClipKeyframeProperty.PositionY) / 540f,
+                    Key(ClipKeyframeProperty.PositionX) / _positionSpace.X,
+                    Key(ClipKeyframeProperty.PositionY) / _positionSpace.Y,
                     Key(ClipKeyframeProperty.Zoom),
                     Key(ClipKeyframeProperty.Rotation) * MathF.PI / 180f),
                 Colour = new Vector4((float)opacity, (float)grade.Exposure,

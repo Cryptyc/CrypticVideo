@@ -181,12 +181,12 @@ class Encoder {
     }
 public:
     Encoder(ID3D11Device* device, ID3D11DeviceContext* immediate,
-        int w, int h, const wchar_t* path, int hevc, int rateNum, int rateDen, int kbps,
+        int w, int h, const wchar_t* path, int codecKind, int rateNum, int rateDen, int kbps,
         int hdrProfile=0,int cll=0,int fall=0)
         : width(w), height(h), profile(hdrProfile), maxCll(cll), maxFall(fall) {
         try {
-            if (rateNum <= 0 || rateDen <= 0 || kbps <= 0 || (hevc != 0 && hevc != 1) ||
-                profile<0 || profile>2 || (profile && !hevc) || cll<0 || cll>10000 || fall<0 || fall>cll)
+            if (rateNum <= 0 || rateDen <= 0 || kbps <= 0 || (codecKind < 0 || codecKind > 2) ||
+                profile<0 || profile>2 || (profile && codecKind != 1) || cll<0 || cll>10000 || fall<0 || fall>cll)
                 throw std::runtime_error("Invalid native export settings.");
             // Match the actual compositor device, never the system default
             // adapter or a CPU-uploaded frame. Unknown adapters fail closed.
@@ -271,11 +271,10 @@ public:
                     qsvDevice, hwFrames, AV_HWFRAME_MAP_READ | AV_HWFRAME_MAP_DIRECT),
                     "Derive direct Quick Sync frame context");
             }
-            const char* name = qsv ? (hevc ? "hevc_qsv" : "h264_qsv") :
-                amf ? (hevc ? "hevc_amf" : "h264_amf") :
-                (hevc ? "hevc_nvenc" : "h264_nvenc");
-            const auto* implementation = api.avcodec_find_encoder_by_name(name);
-            if (!implementation) throw std::runtime_error(std::string("Pinned FFmpeg has no encoder: ") + name);
+            const std::string name = std::string(codecKind == 2 ? "av1" : codecKind == 1 ? "hevc" : "h264") +
+                (qsv ? "_qsv" : amf ? "_amf" : "_nvenc");
+            const auto* implementation = api.avcodec_find_encoder_by_name(name.c_str());
+            if (!implementation) throw std::runtime_error("Pinned FFmpeg has no encoder: " + name);
             codec = api.avcodec_alloc_context3(implementation);
             if (!codec) throw std::runtime_error("Cannot allocate hardware encoder context.");
             const auto filename = Utf8(path);
@@ -312,7 +311,8 @@ public:
             stream->time_base = codec->time_base;
             stream->avg_frame_rate = codec->framerate;
             Av(api.avcodec_parameters_from_context(stream->codecpar, codec), "Copy hardware encoder parameters");
-            if (hevc) stream->codecpar->codec_tag = MKTAG('h','v','c','1');
+            if (codecKind == 1) stream->codecpar->codec_tag = MKTAG('h','v','c','1');
+            if (codecKind == 2) stream->codecpar->codec_tag = MKTAG('a','v','0','1');
             Av(api.avio_open(&mux->pb, filename.c_str(), AVIO_FLAG_WRITE), "Open native MP4");
             Av(api.avformat_write_header(mux, nullptr), "Write native MP4 header");
             frame = api.av_frame_alloc();

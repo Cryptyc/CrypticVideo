@@ -10,7 +10,7 @@ namespace CrypticVideo.Services;
 internal static class NativeExportWorker
 {
     internal const string Argument = "--native-export-worker";
-    private const int Magic = 0x43564542; // CVEB: encoder identity handshake
+    private const int Magic = 0x43564543; // CVEB: encoder identity handshake
     private const int PrerenderMagic = 0x43565052; // CVPR: lossless SDR composite
     private const int PlaybackMagic = 0x43565043; // CVPC: bounded opaque H264 cache with encoder identity
     private const int AlphaMagic = 0x43564150; // CVAP: transparent clip intermediate
@@ -27,7 +27,10 @@ internal static class NativeExportWorker
     };
 
     internal static string EncoderName(byte backend, bool hevc) =>
-        (hevc ? "hevc_" : "h264_") + (backend switch
+        EncoderName(backend, hevc ? ExportVideoCodec.Hevc : ExportVideoCodec.H264);
+
+    internal static string EncoderName(byte backend, ExportVideoCodec codec) =>
+        ExportProfiles.CodecName(codec) + "_" + (backend switch
         {
             1 => "nvenc",
             2 => "qsv",
@@ -60,8 +63,10 @@ internal static class NativeExportWorker
 
     internal static byte[] Header(IReadOnlyList<string> paths, int width, int height,
         string output, bool hevc, int numerator, int denominator, int bitrate, long count,
-        int hdrProfile=0,int cll=0,int fall=0, long? prerenderMaximumBytes=null, bool transparent=false, bool gpuPlayback=false)
+        int hdrProfile=0,int cll=0,int fall=0, long? prerenderMaximumBytes=null, bool transparent=false, bool gpuPlayback=false, bool av1=false)
     {
+        if (av1 && (hevc || prerenderMaximumBytes.HasValue || hdrProfile != 0))
+            throw new ArgumentException("AV1 requires SDR delivery mode.");
         using var stream = new MemoryStream();
         using (var writer = new BinaryWriter(stream, System.Text.Encoding.UTF8, leaveOpen: true))
         {
@@ -70,7 +75,7 @@ internal static class NativeExportWorker
             writer.Write(gpuPlayback ? PlaybackMagic : transparent ? AlphaMagic : prerenderMaximumBytes.HasValue ? PrerenderMagic : Magic);
             writer.Write(paths.Count);
             writer.Write(width); writer.Write(height);
-            writer.Write(output); writer.Write(hevc);
+            writer.Write(output); writer.Write((byte)(av1 ? 2 : hevc ? 1 : 0));
             writer.Write(numerator); writer.Write(denominator);
             writer.Write(bitrate); writer.Write(count);
             writer.Write(hdrProfile); writer.Write(cll); writer.Write(fall);
@@ -117,9 +122,10 @@ internal static class NativeExportWorker
                 settings.Codec == ExportVideoCodec.Hevc, sequence.FrameRate.Numerator,
                 sequence.FrameRate.Denominator, settings.VideoBitrateKbps, count,
                 (int)plan.NativeHdrProfile, sequence.ColourSettings?.ExportMaxCll ?? 0,
-                sequence.ColourSettings?.ExportMaxFall ?? 0, prerenderMaximumBytes, transparent, gpuPlayback),
+                sequence.ColourSettings?.ExportMaxFall ?? 0, prerenderMaximumBytes, transparent, gpuPlayback,
+                av1: settings.Codec == ExportVideoCodec.Av1),
                 input, output, process, child.ExecutionToken, encoderHandshake).ConfigureAwait(false);
-            var encoderName = encoderHandshake ? EncoderName(backend, settings.Codec == ExportVideoCodec.Hevc) : "png";
+            var encoderName = encoderHandshake ? EncoderName(backend, settings.Codec) : "png";
             var report = Stopwatch.StartNew();
             for (long index = 0; index < count; index++)
             {
@@ -228,7 +234,7 @@ internal static class NativeExportWorker
             if (stages is < 1 or > GpuCompositePlan.MaximumStages)
                 throw new InvalidDataException("Invalid native worker stage count.");
             var path = reader.ReadString();
-            var hevc = reader.ReadBoolean();
+            var codec = (ExportVideoCodec)reader.ReadByte();
             var numerator = reader.ReadInt32();
             var denominator = reader.ReadInt32();
             var bitrate = reader.ReadInt32();
@@ -238,14 +244,14 @@ internal static class NativeExportWorker
             if (count is < 1 or > int.MaxValue ||
                 !new Models.SequenceFrameRate(numerator, denominator).IsValid ||
                 bitrate is < 500 or > 120000 || hdrProfile is < 0 or > 2 ||
-                (hdrProfile != 0 && !hevc) || cll is < 0 or > 10000 || fall < 0 || fall > cll)
+                !Enum.IsDefined(codec) || (hdrProfile != 0 && codec != ExportVideoCodec.Hevc) || cll is < 0 or > 10000 || fall < 0 || fall > cll)
                 throw new InvalidDataException("Invalid native worker export settings.");
             var paths = new string[stages];
             for (var i = 0; i < stages; i++) paths[i] = reader.ReadString();
             if (prerender)
             {
                 var maximum = reader.ReadInt64();
-                if (hdrProfile != 0 || count > (transparent ? MaximumClipFrames : BackgroundPreviewCache.SegmentFrames) ||
+                if (codec != ExportVideoCodec.H264 || hdrProfile != 0 || count > (transparent ? MaximumClipFrames : BackgroundPreviewCache.SegmentFrames) ||
                     (transparent && stages != 1) ||
                     width is not (960 or 1920 or 3840) || height != width * 9 / 16 ||
                     maximum < 1024 * 1024 || maximum > 16384L * 1024 * 1024)
@@ -258,7 +264,7 @@ internal static class NativeExportWorker
             if (gpuPlayback)
             {
                 playbackMaximum = reader.ReadInt64();
-                if (hevc || hdrProfile != 0 || width != 960 || height != 540 ||
+                if (codec != ExportVideoCodec.H264 || hdrProfile != 0 || width != 960 || height != 540 ||
                     count > BackgroundPreviewCache.SegmentFrames ||
                     playbackMaximum < 1024 * 1024 || playbackMaximum > 16384L * 1024 * 1024)
                     throw new InvalidDataException("Invalid GPU playback intermediate settings.");
@@ -274,7 +280,7 @@ internal static class NativeExportWorker
                 var adapter = renderer.ReadAdapterIdentity() ??
                     throw new NotSupportedException("Native compositor adapter identity unavailable.");
                 var backend = EncoderForVendor(adapter.VendorId);
-                renderer.BeginExport(path, hevc, numerator, denominator, bitrate,hdrProfile,cll,fall);
+                renderer.BeginExport(path, codec, numerator, denominator, bitrate,hdrProfile,cll,fall);
                 void Ready() { output.WriteByte(Ack); output.Flush(); }
                 output.WriteByte(backend); output.Flush();
                 var times = new double[stages];

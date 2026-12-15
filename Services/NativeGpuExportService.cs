@@ -33,14 +33,13 @@ internal static class NativeGpuExportService
             settings.Codec != ExportVideoCodec.Hevc || settings.OutputColour != working)) return false;
         if (background || !Enum.IsDefined(settings.AudioLayout) || settings.Format != ProfessionalExportFormat.Mp4 ||
             settings.Mode is not (ExportEncoderMode.Automatic or ExportEncoderMode.HardwareOnly) ||
-            settings.Codec is not (ExportVideoCodec.H264 or ExportVideoCodec.Hevc) ||
+            settings.Codec is not (ExportVideoCodec.H264 or ExportVideoCodec.Hevc or ExportVideoCodec.Av1) ||
             settings.OutputColour != working || settings.SdrPreview ||
             settings.TwoPass || settings.SubtitleFile is not null || settings.SubtitleSrtText is not null ||
             settings.CaptionDelivery != SubtitleDeliveryMode.BurnIn ||
             settings.Width is < 128 or > 3840 || settings.Height is < 128 or > 2160 ||
             (settings.Width & 1) != 0 || (settings.Height & 1) != 0 ||
-            settings.Width * 9L != settings.Height * 16L ||
-            Math.Abs(sequence.Settings.AspectRatio - 16d / 9d) > .001 ||
+            (long)settings.Width * sequence.Settings.Height != (long)settings.Height * sequence.Settings.Width ||
             !sequence.FrameRate.IsValid ||
             sequence.Clips.Any(c => c.NestedSequence is not null || c.PreviewVideoPath is not null ||
                 (!c.IsAudio && !c.IsAdjustmentLayer &&
@@ -245,10 +244,15 @@ internal static class NativeGpuExportService
                     !header.AsSpan(12, 4).SequenceEqual("IHDR"u8) ||
                     header[24] is not (1 or 2 or 4 or 8))
                     throw new NotSupportedException("Native export only supports PNG stills of up to 8-bit precision.");
+                var asset = await FfmpegMediaService.ProbeAsync(still, token).ConfigureAwait(false);
+                if (asset.Width <= 0 || asset.Height <= 0 ||
+                    Math.Abs(asset.Width / (double)asset.Height - sequence.Settings.AspectRatio) > .005)
+                    throw new NotSupportedException("Native delivery requires canvas-matched PNG stills.");
+                media.Add(asset);
             }
-            if (media.Count == 0)
+            if (!sequence.Clips.Any(c => !c.IsAudio && !c.IsStillImage && !c.IsAdjustmentLayer))
                 throw new NotSupportedException("Native export requires at least one video source.");
-            var plan = GpuCompositePlan.Build(sequence, media,nativeHdr:hdr);
+            var plan = GpuCompositePlan.Build(sequence, media,nativeHdr:hdr, deliveryCanvas: true);
             if (plan.PreparedByFfmpeg ||
                 !plan.Layers.Any(l => !l.IsAdjustment && !l.Clip.IsStillImage &&
                     l.Clip.Start <= 0 && l.Clip.Start + l.Clip.Duration > 0))
@@ -265,18 +269,22 @@ internal static class NativeGpuExportService
                 var count = FrameCount(sequence);
                 // The isolated worker owns its scheduled CPU/disk lease;
                 // never nest a managed resource lease around a child process.
-                var encoderName = await NativeExportWorker.EncodeAsync(plan, sequence, settings,
-                    video, count, progress, token).ConfigureAwait(false);
+                string encoderName;
+                using (RendererProfiler.Measure("Native export encode phase"))
+                    encoderName = await NativeExportWorker.EncodeAsync(plan, sequence, settings,
+                        video, count, progress, token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 progress?.Report(new RenderProgress(.88, "Mixing audio and muxing native video…"));
-                await MuxAsync(sequence, settings, video, output, script, token).ConfigureAwait(false);
+                using (RendererProfiler.Measure("Native export audio mux phase"))
+                    await MuxAsync(sequence, settings, video, output, script, token).ConfigureAwait(false);
                 progress?.Report(new RenderProgress(.94, "Checking native export frame count and colour…"));
                 await ValidateContainerAsync(sequence, settings, output, count, token).ConfigureAwait(false);
                 if (settings.OutputColour == VideoColourSpace.Rec2020Pq)
                     await ValidateHdrLightAsync(sequence,output,token).ConfigureAwait(false);
                 progress?.Report(new RenderProgress(.97, "Comparing decoded delivery against FFmpeg reference…"));
-                await ValidateParityAsync(sequence, settings, output, script,
-                    samples, token).ConfigureAwait(false);
+                using (RendererProfiler.Measure("Native export parity phase"))
+                    await ValidateParityAsync(sequence, settings, output, script,
+                        samples, token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 if (new FileInfo(output).Length <= 0)
                     throw new InvalidOperationException("Native GPU export produced an empty file.");
@@ -336,6 +344,7 @@ internal static class NativeGpuExportService
         else Add(info, "-map", "0:v:0", "-an");
         Add(info, "-c:v", "copy");
         if (settings.Codec == ExportVideoCodec.Hevc) Add(info, "-tag:v", "hvc1");
+        if (settings.Codec == ExportVideoCodec.Av1) Add(info, "-tag:v", "av01");
         Add(info, "-t", sequence.DurationSeconds.ToString("0.######", CultureInfo.InvariantCulture),
             "-movflags", "+faststart", "-y", output);
         await RunTextAsync(info, "Native export audio mux", token, executionLimit: null)
@@ -430,7 +439,7 @@ internal static class NativeGpuExportService
         var hdr=VideoColourManagement.Hdr(settings.OutputColour);
         var duration = Real(v, "duration");
         var start = Real(v, "start_time");
-        if (Value(v, "codec_name") != (settings.Codec == ExportVideoCodec.Hevc ? "hevc" : "h264") ||
+        if (Value(v, "codec_name") != ExportProfiles.CodecName(settings.Codec) ||
             Integer(v, "width") != settings.Width || Integer(v, "height") != settings.Height ||
             Value(v, "pix_fmt") != (hdr ? "yuv420p10le" : "yuv420p") ||
             (hdr && (Value(v,"profile")!="Main 10" || Value(v,"chroma_location") !=
@@ -483,12 +492,15 @@ internal static class NativeGpuExportService
                 "-fps_mode", "passthrough", "-c:v", "rawvideo", "-threads:v", "1",
                 "-pix_fmt", format, "-f", "rawvideo", "pipe:1");
         var bytes = checked(settings.Width * settings.Height * (hdr?3:4));
-        // Keep only two full-resolution frames in memory, even at 4K.
-        // Serialize reference samples on disk; don't hold competing global
-        // resource leases for two simultaneous FFmpeg processes.
-        using var expected = new FileStream(output + ".samples", FileMode.CreateNew,
-            FileAccess.ReadWrite, FileShare.None, 1024 * 1024,
-            FileOptions.DeleteOnClose | FileOptions.SequentialScan);
+        // Retain exact samples without disk I/O on small deliveries.
+        // Large deliveries retain the original bounded-memory scratch path;
+        // the full reference graph and sample coverage remain unchanged.
+        var sampleBytes = checked((long)bytes * frames.Count);
+        using Stream expected = sampleBytes <= 64L * 1024 * 1024
+            ? new MemoryStream((int)sampleBytes)
+            : new FileStream(output + ".samples", FileMode.CreateNew,
+                FileAccess.ReadWrite, FileShare.None, 1024 * 1024,
+                FileOptions.DeleteOnClose | FileOptions.SequentialScan);
         await ReadSamplesAsync(reference, "Native export reference", frames.Count, bytes,
             (_, pixels) => expected.Write(pixels), token).ConfigureAwait(false);
         expected.Position = 0;

@@ -119,7 +119,7 @@ internal sealed class ExportWindow : Window
 
         _codec = new ComboBox
         {
-            ItemsSource = new[] { "H.264 / AVC", "H.265 / HEVC" },
+            ItemsSource = new[] { "H.264 / AVC", "H.265 / HEVC", "AV1" },
             SelectedIndex = 0,
             HorizontalAlignment = HorizontalAlignment.Stretch
         };
@@ -410,7 +410,7 @@ internal sealed class ExportWindow : Window
         (ExportEncoderMode)Math.Clamp(_mode.SelectedIndex, 0, Modes.Length - 1);
 
     private ExportVideoCodec OutputCodec() =>
-        _codec.SelectedIndex == 1 ? ExportVideoCodec.Hevc : ExportVideoCodec.H264;
+        (ExportVideoCodec)Math.Clamp(_codec.SelectedIndex, 0, 2);
 
     private VideoColourSpace OutputColour() =>
         (VideoColourSpace)Math.Clamp(_outputColour.SelectedIndex, 0, 2);

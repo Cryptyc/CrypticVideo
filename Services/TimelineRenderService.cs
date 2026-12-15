@@ -122,6 +122,11 @@ internal static class TimelineRenderService
         ("libx264", "H.264 — x264 (software)"),
         ("libopenh264", "H.264 — OpenH264 (software)"),
         ("libx265", "H.265 / HEVC — x265 (software)"),
+        ("libsvtav1", "AV1 — SVT-AV1 (software)"),
+        ("libaom-av1", "AV1 — libaom (software)"),
+        ("av1_nvenc", "AV1 — NVIDIA NVENC"),
+        ("av1_qsv", "AV1 — Intel Quick Sync"),
+        ("av1_amf", "AV1 — AMD AMF"),
         ("mpeg4", "MPEG-4 Part 2 — software compatibility"),
         ("h264_nvenc", "H.264 — NVIDIA NVENC"),
         ("hevc_nvenc", "H.265 / HEVC — NVIDIA NVENC"),
@@ -992,7 +997,7 @@ internal static class TimelineRenderService
                     "No compatible software encoder was found for the requested codec. Select H.264 or Automatic.",
                 ExportEncoderMode.Manual =>
                     $"The bundled FFmpeg build does not include '{settings.Encoder}'.",
-                _ => "No usable encoder is compiled for this format. Try H.264 or Manual compatibility."
+                _ => "No usable encoder is compiled for this codec. Choose another codec or install a compatible FFmpeg build."
             });
 
         string? lastFailure = null;

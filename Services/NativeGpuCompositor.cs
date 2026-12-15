@@ -355,10 +355,15 @@ internal sealed class NativeGpuCompositor : IDisposable
     // simply cannot enter the opt-in native export path.
     internal void BeginExport(string path, bool hevc, int rateNumerator,
         int rateDenominator, int bitrateKbps,int hdrProfile=0,int cll=0,int fall=0)
+        => BeginExport(path, hevc ? ExportVideoCodec.Hevc : ExportVideoCodec.H264,
+            rateNumerator, rateDenominator, bitrateKbps, hdrProfile, cll, fall);
+
+    internal void BeginExport(string path, ExportVideoCodec codec, int rateNumerator,
+        int rateDenominator, int bitrateKbps, int hdrProfile=0, int cll=0, int fall=0)
     {
         if (_handle == IntPtr.Zero)
             throw new ObjectDisposedException(nameof(NativeGpuCompositor));
-        _api.BeginExport(_handle, path, hevc, rateNumerator, rateDenominator, bitrateKbps,hdrProfile,cll,fall);
+        _api.BeginExport(_handle, path, codec, rateNumerator, rateDenominator, bitrateKbps,hdrProfile,cll,fall);
     }
 
     internal void EncodeExportFrame(int slot, long index)
@@ -703,7 +708,7 @@ internal sealed class NativeGpuCompositor : IDisposable
             if (NativeLibrary.TryGetExport(dll,"cv_composite_export_open_hdr",out var hdrExportOpen))
                 _hdrExportOpen=Marshal.GetDelegateForFunctionPointer<HdrExportOpenDelegate>(hdrExportOpen);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_export_abi", out var exportAbi) &&
-                Marshal.GetDelegateForFunctionPointer<AbiDelegate>(exportAbi)() == 3 &&
+                Marshal.GetDelegateForFunctionPointer<AbiDelegate>(exportAbi)() == 4 &&
                 NativeLibrary.TryGetExport(dll, "cv_composite_export_open", out var exportOpen) &&
                 NativeLibrary.TryGetExport(dll, "cv_composite_export_frame", out var exportFrame) &&
                 NativeLibrary.TryGetExport(dll, "cv_composite_export_finish", out var exportFinish))
@@ -800,20 +805,20 @@ internal sealed class NativeGpuCompositor : IDisposable
                 $" · lifetime hits/misses {stats.Hits}/{stats.Misses}" +
                 $" · returns/evictions {stats.Returns}/{stats.Evictions}";
         }
-        public void BeginExport(IntPtr handle, string path, bool hevc,
+        public void BeginExport(IntPtr handle, string path, ExportVideoCodec codec,
             int numerator, int denominator, int bitrate,int hdrProfile,int cll,int fall)
         {
             if (hdrProfile != 0)
             {
                 if (_hdrExportOpen is null || _exportOpen is null)
                     throw new NotSupportedException("Rebuild the native DLL for HDR export.");
-                if (_hdrExportOpen(handle,path,hevc?1:0,numerator,denominator,bitrate,cll,fall)!=0)
+                if (_hdrExportOpen(handle,path,(int)codec,numerator,denominator,bitrate,cll,fall)!=0)
                     throw new InvalidOperationException("Native HDR encoder failed: "+Error(handle));
                 return;
             }
             if (_exportOpen is null)
                 throw new NotSupportedException("Native export ABI unavailable; rebuild the optional GPU DLL.");
-            if (_exportOpen(handle, path, hevc ? 1 : 0, numerator, denominator, bitrate) != 0)
+            if (_exportOpen(handle, path, (int)codec, numerator, denominator, bitrate) != 0)
                 throw new InvalidOperationException("Native GPU encoder open failed: " + Error(handle));
         }
 

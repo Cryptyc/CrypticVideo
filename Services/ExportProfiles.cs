@@ -5,7 +5,7 @@ using CrypticVideo.Models;
 namespace CrypticVideo.Services;
 
 /// <summary>The requested output codec for automatic encoder selection.</summary>
-internal enum ExportVideoCodec { H264, Hevc }
+internal enum ExportVideoCodec { H264, Hevc, Av1 }
 
 /// <summary>
 /// Auto prefers a tested GPU encoder and retries a software encoder on failure.
@@ -80,6 +80,19 @@ internal static class ExportProfiles
         { "h264_nvenc", "h264_qsv", "h264_amf" };
     private static readonly string[] HevcGpu =
         { "hevc_nvenc", "hevc_qsv", "hevc_amf" };
+    private static readonly string[] Av1Gpu =
+        { "av1_nvenc", "av1_qsv", "av1_amf" };
+    private static readonly string[] Av1Software =
+        { "libsvtav1", "libaom-av1" };
+
+    internal static string CodecName(ExportVideoCodec codec) => codec switch
+    {
+        ExportVideoCodec.H264 => "h264",
+        ExportVideoCodec.Hevc => "hevc",
+        ExportVideoCodec.Av1 => "av1",
+        _ => throw new ArgumentOutOfRangeException(nameof(codec))
+    };
+
     private static readonly string[] H264Software =
         { "libx264", "libopenh264", "mpeg4" };
     private static readonly string[] HevcSoftware =
@@ -87,7 +100,8 @@ internal static class ExportProfiles
 
     public static bool IsGpu(string name) =>
         H264Gpu.Contains(name, StringComparer.Ordinal) ||
-        HevcGpu.Contains(name, StringComparer.Ordinal);
+        HevcGpu.Contains(name, StringComparer.Ordinal) ||
+        Av1Gpu.Contains(name, StringComparer.Ordinal);
 
     public static bool NeedsProbe(string name) =>
         IsGpu(name) || name.EndsWith("_mf", StringComparison.Ordinal);
@@ -104,9 +118,18 @@ internal static class ExportProfiles
                  e.Name.StartsWith("hevc_", StringComparison.Ordinal))).ToArray();
 
         var hdr = settings.OutputColour != VideoColourSpace.Rec709;
-        var gpu = hdr || settings.Codec == ExportVideoCodec.Hevc ? HevcGpu : H264Gpu;
-        var software = hdr || settings.Codec == ExportVideoCodec.Hevc ?
-            HevcSoftware : H264Software;
+        var gpu = hdr ? HevcGpu : settings.Codec switch
+        {
+            ExportVideoCodec.Hevc => HevcGpu,
+            ExportVideoCodec.Av1 => Av1Gpu,
+            _ => H264Gpu
+        };
+        var software = hdr ? HevcSoftware : settings.Codec switch
+        {
+            ExportVideoCodec.Hevc => HevcSoftware,
+            ExportVideoCodec.Av1 => Av1Software,
+            _ => H264Software
+        };
         IEnumerable<string> names = settings.Mode switch
         {
             ExportEncoderMode.HardwareOnly => gpu,
