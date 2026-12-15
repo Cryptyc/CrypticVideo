@@ -16,6 +16,114 @@ namespace CrypticVideo;
 public partial class MainWindow
 {
     private NativeHdrMonitorWindow? _nativeHdrMonitor;
+    private NativeHdrMonitorView? _embeddedHdr;
+    private Grid? _hdrViewerSurface;
+    private Task _embeddedHdrRetirement=Task.CompletedTask;
+    private Button? _embeddedHdrButton;
+
+    // Native child HWNDs cannot be composited with Avalonia editor overlays.
+    // Return to the ordinary viewer before interactive comparison or editing.
+    private bool HdrViewerToolsCompatible() =>
+        !_viewerBypassEffects && !_viewerTransformEnabled && !_viewerGuidesEnabled &&
+        _professionalGuide == ViewerGuideMode.Off &&
+        _professionalSignal == ViewerSignalMode.Clean &&
+        (_viewerComparison?.Mode ?? ViewerComparisonMode.After) == ViewerComparisonMode.After &&
+        _keyColorPicker?.Active != true && _maskOverlay?.Editable != true;
+
+    private bool HasEligibleHdrFirstPlan() =>
+        _embeddedHdr?.IsReady == true && !_closing && HdrViewerToolsCompatible() &&
+        !IsCurrentFidelityRejected() && GpuWorkloadAdmission.Shared.NativeGpuAllowed &&
+        _gpuCompositePlan is null && _nativeGpuSurface?.IsReady != true &&
+        _d3dInteropPreview?.IsReady != true;
+
+    private void ToggleEmbeddedHdr()
+    {
+        if (_embeddedHdr is { } existing) { existing.Invalidate(); return; }
+        if (_closing || _hdrViewerSurface is null || !_embeddedHdrRetirement.IsCompleted) return;
+        try
+        {
+            if (!OperatingSystem.IsWindows() || RendererTransitionBusy || _gpuCompositePlan is not null ||
+                _nativeGpuSurface?.IsReady == true || _d3dInteropPreview?.IsReady == true ||
+                _nativeHdrMonitor is not null || !HdrViewerToolsCompatible() || IsCurrentFidelityRejected())
+                throw new NotSupportedException("Disable other GPU modes and viewer editing overlays before enabling native HDR.");
+            var project=_project;
+            var sequence=project.ActiveSequenceId;
+            var revision=_revision;
+            var proxies=_proxies.Revision;
+            var snapshot=TimelineRenderService.Capture(project);
+            var plan=GpuCompositePlan.BuildHdrMonitor(snapshot,project.Media.ToArray(),
+                NativeHdrMonitorView.RenderWidth,NativeHdrMonitorView.RenderHeight);
+            var surface=_hdrViewerSurface;
+            var view=new NativeHdrMonitorView(plan,project.ColourSettings,() =>
+                !_closing && ReferenceEquals(project,_project) &&
+                sequence==project.ActiveSequenceId && revision==_revision &&
+                proxies==_proxies.Revision && HdrViewerToolsCompatible() &&
+                !IsCurrentFidelityRejected() && GpuWorkloadAdmission.Shared.NativeGpuAllowed &&
+                _gpuCompositePlan is null && _nativeGpuSurface?.IsReady!=true &&
+                _d3dInteropPreview?.IsReady!=true ? project.PlayheadSeconds : null,
+                embedded:true,externalClock:()=>_playingRequested && _activeGpuFirstPlayback);
+            _embeddedHdr=view;
+            view.Ready+=() =>
+            {
+                if (!ReferenceEquals(_embeddedHdr,view) || !HasEligibleHdrFirstPlan()) return;
+                SetStatus("Native HDR10 viewer active; playback uses the mixed-audio clock.");
+                RefreshProfessionalViewerTools();
+                if (_playingRequested) PlayCurrentSegment();
+            };
+            view.ScopesReady+=sample =>
+            {
+                if (!ReferenceEquals(_embeddedHdr,view) || !HasEligibleHdrFirstPlan() ||
+                    !_colourWorkspaceVisible || _videoScopes is null) return;
+                _videoScopes.HdrNits=true;
+                _videoScopes.Update(sample);
+                _nativeScopeSampleAvailable=true;
+                RefreshProfessionalScopesStatus();
+            };
+            view.Withdrawn+=reason =>
+            {
+                if (!ReferenceEquals(_embeddedHdr,view)) return;
+                _embeddedHdr=null;
+                var wasGpuFirst=_activeGpuFirstPlayback;
+                _activeGpuFirstPlayback=false;
+                if (wasGpuFirst) StopOutdatedPlayback();
+                _embeddedHdrRetirement=RetireEmbeddedHdrAsync(view,surface);
+                _nativeScopeSampleAvailable=false;
+                if (_videoScopes is { } scopes) { scopes.HdrNits=false; scopes.Reset(); }
+                RefreshProfessionalViewerTools();
+                if (_closing) return;
+                SetStatus(reason is null ? "Native HDR withdrawn; SDR preview restored." :
+                    "Native HDR unavailable: "+reason+"; SDR preview restored.");
+                // Avoid re-entering the transport while an edit or a frame
+                // deadline is invalidating the view.
+                Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+                {
+                    if (_closing) return;
+                    if (_playingRequested && _activePlaybackGeneration < 0) PlayCurrentSegment();
+                    else if (!_playingRequested) QueueStillPreview();
+                });
+            };
+            surface.Children.Add(view);
+            RefreshProfessionalViewerTools();
+        }
+        catch(Exception ex)
+        {
+            _embeddedHdr?.Invalidate();
+            SetStatus("Native HDR viewer unavailable: "+ex.Message);
+        }
+    }
+
+    private static async Task RetireEmbeddedHdrAsync(NativeHdrMonitorView view,Grid surface)
+    {
+        try { await view.ShutdownAsync(); }
+        catch(Exception ex) { DiagnosticsLog.LogIgnored("Embedded HDR teardown",ex); }
+        finally { surface.Children.Remove(view); }
+    }
+
+    private async Task ShutdownEmbeddedHdrAsync()
+    {
+        _embeddedHdr?.Invalidate();
+        await _embeddedHdrRetirement;
+    }
     private ProfessionalViewerOverlay? _professionalViewerOverlay;
     private Button? _professionalGuidesButton, _professionalSignalButton,
         _professionalZebraButton, _professionalHdrButton;
@@ -134,6 +242,9 @@ public partial class MainWindow
             "The source HDR working space and final HDR export remain intact. " +
             "Requires an eligible 16:9 sequence no longer than five minutes.");
         tools.Children.Add(_professionalHdrButton);
+        _embeddedHdrButton = Tool("Native HDR: Off",
+            "Present a native HDR10 swapchain inside the main viewer; uses original media and the audio-master playback scheduler. Editing overlays require SDR fallback.",
+            ToggleEmbeddedHdr);
         var nativeHdr = new Button
         {
             Content = "Native HDR monitor", Classes = { "ghost" },
@@ -144,6 +255,8 @@ public partial class MainWindow
         {
             try
             {
+                if (_embeddedHdr is not null || !_embeddedHdrRetirement.IsCompleted)
+                    throw new NotSupportedException("Disable the main HDR viewer first.");
                 if (_nativeHdrMonitor is not null) { _nativeHdrMonitor.Activate(); return; }
                 var project = _project;
                 var sequence = project.ActiveSequenceId;
@@ -206,6 +319,20 @@ public partial class MainWindow
     private void RefreshProfessionalScopesStatus()
     {
         if (_professionalScopesNote is null) return;
+        var hdrDisplay=HasEligibleHdrFirstPlan();
+        if (_videoScopes is { } scopes && scopes.HdrNits!=hdrDisplay)
+        {
+            scopes.HdrNits=hdrDisplay;
+            scopes.Reset();
+            _nativeScopeSampleAvailable=false;
+        }
+        if (hdrDisplay)
+        {
+            SetProfessionalText(_professionalScopesNote,_nativeScopeSampleAvailable ?
+                "Native HDR scopes · pre-display PQ / Rec.2020 · luminance in nits." :
+                "Waiting for native HDR scope sample.");
+            return;
+        }
         var gpuDisplay = ProfessionalGpuDisplayActive();
         if (gpuDisplay != _professionalGpuScopesSuspended || _scopeSignalMode != _professionalSignal)
         {
@@ -238,6 +365,13 @@ public partial class MainWindow
                 _project.SequenceSettings.AspectRatio;
         }
         var native = ProfessionalGpuDisplayActive();
+        if (_embeddedHdrButton is not null)
+        {
+            SetProfessionalButton(_embeddedHdrButton,_embeddedHdr?.IsReady==true ? "Native HDR: On" :
+                _embeddedHdr is not null ? "Native HDR: Opening" : "Native HDR: Off");
+            _embeddedHdrButton.IsEnabled=_embeddedHdr is not null ||
+                (_embeddedHdrRetirement.IsCompleted && VideoColourManagement.Hdr(_project.ColourSettings.WorkingSpace));
+        }
         _gpuCompositeSurface?.ConfigureMonitoring(
             _professionalSignal, _professionalZebraThreshold);
 
@@ -305,6 +439,7 @@ public partial class MainWindow
                         colour.PreviewToneMap) +
                       " · peak " + colour.HdrPeakNits + " nits (source setting)"
                     : "");
+            if (HasEligibleHdrFirstPlan()) label="Native HDR10 · original Rec.2020 · 1920×1080 · audio master";
             SetProfessionalText(_professionalMonitorStatus, label);
             SetProfessionalTip(_professionalMonitorStatus, label);
         }
