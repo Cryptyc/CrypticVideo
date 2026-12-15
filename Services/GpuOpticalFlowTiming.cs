@@ -10,7 +10,8 @@ internal static class GpuOpticalFlowTiming
     internal static bool Enabled => Environment.GetEnvironmentVariable(OptInVariable)=="1";
 
     internal static bool HasShutter(RenderClip clip) =>
-        clip.Effects.EffectStack?.Any(e=>e.Enabled && e.Kind==StackEffectKind.OpticalFlowMotionBlur)==true;
+        clip.Effects.EffectStack?.Any(e=>e.Enabled && e.Kind==StackEffectKind.OpticalFlowMotionBlur &&
+            (e.AmountKeys is { Count: > 0 } ? e.AmountKeys.Any(k=>k.Amount>1e-6) : e.Amount>1e-6))==true;
     internal static bool WantsFlow(RenderClip clip) => !clip.IsAudio &&
         (clip.TimeRemap.Enabled && clip.TimeRemap.FrameInterpolation==TimeRemapInterpolation.OpticalFlow || HasShutter(clip));
 
