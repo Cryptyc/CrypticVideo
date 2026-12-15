@@ -167,6 +167,7 @@ internal sealed class GpuCompositePlan
     internal static GpuCompositePlan BuildHdrMonitor(RenderSequence sequence,
         IReadOnlyList<MediaAsset> media, int width, int height)
     {
+        sequence=NativeHdrNestedPlan.Flatten(sequence);
         if (!sequence.FrameRate.IsValid || sequence.Clips.Where(c => !c.IsAudio).Any(c =>
             !NativeGpuExportService.IsFrameAligned(c.Start, sequence.FrameRate) ||
             !NativeGpuExportService.IsFrameAligned(c.Duration, sequence.FrameRate) ||
@@ -183,6 +184,7 @@ internal sealed class GpuCompositePlan
         bool deliveryCanvas = false, int deliveryWidth = 0, int deliveryHeight = 0)
     {
         using var timing = RendererProfiler.Measure("GPU native advanced graph planning");
+        if(nativeHdr && deliveryCanvas) sequence=NativeHdrNestedPlan.Flatten(sequence);
         if (sequence.Clips.Any(c => c.PreviewIntermediate is not null))
             throw new NotSupportedException("Alpha-preserving FFV1 clip intermediates use software video preview.");
         if (sequence.VideoPrerollFrames != 0)
@@ -655,8 +657,11 @@ internal sealed class GpuCompositePlan
                     "Unsupported transition reached GPU HLSL backend.")
             };
             var easing = clip.VideoTransitionEasing;
-            incoming = ClipKeyframeMath.Ease(incoming, easing);
-            outgoing = ClipKeyframeMath.Ease(outgoing, easing);
+            if(!l.IsAdjustment || NativeHdrProfile==VideoColourSpace.Rec709)
+            {
+                incoming = ClipKeyframeMath.Ease(incoming, easing);
+                outgoing = ClipKeyframeMath.Ease(outgoing, easing);
+            }
             var strength = l.IsAdjustment ? Key(
                 ClipKeyframeProperty.AdjustmentStrength) : 1;
             var opacity = fx.Opacity * l.TrackOpacity * strength;
