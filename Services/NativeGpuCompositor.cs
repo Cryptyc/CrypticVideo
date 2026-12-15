@@ -181,6 +181,19 @@ internal sealed class NativeGpuCompositor : IDisposable
     public static NativeGpuCompositor Open(GpuCompositePlan plan, int width,
         int height) => OpenPaths(plan.SourcePaths, width, height, (int)plan.NativeHdrProfile);
 
+    internal static NativeGpuCompositor OpenHdrMonitor(GpuCompositePlan plan, int width, int height)
+    {
+        if (plan.NativeHdrProfile is not (VideoColourSpace.Rec2020Pq or VideoColourSpace.Rec2020Hlg) ||
+            plan.Layers.Any(layer => layer.DeliveryGeometry is null))
+            throw new NotSupportedException("Unified HDR monitoring requires an original HDR delivery-raster plan.");
+        var rasters = plan.Layers.SelectMany(layer => new[]
+        {
+            layer.DeliveryGeometry!.RasterWidth, layer.DeliveryGeometry!.RasterHeight
+        }).ToArray();
+        return OpenPaths(plan.SourcePaths, width, height, (int)plan.NativeHdrProfile,
+            deliveryRasters: rasters);
+    }
+
     // The isolated export worker receives only source paths and evaluated
     // frame uniforms, not a live project or serialized render graph.
     internal static NativeGpuCompositor OpenPaths(IReadOnlyList<string> paths,
@@ -689,7 +702,7 @@ internal sealed class NativeGpuCompositor : IDisposable
             if (NativeLibrary.TryGetExport(dll,"cv_composite_hdr_validate",out var hdrValidate))
                 _hdrValidate=Marshal.GetDelegateForFunctionPointer<HdrValidateDelegate>(hdrValidate);
             if (NativeLibrary.TryGetExport(dll,"cv_composite_open_hdr",out var hdrOpen) &&
-                NativeLibrary.TryGetExport(dll,"cv_composite_hdr_window",out var hdrWindow) &&
+                NativeLibrary.TryGetExport(dll,"cv_composite_hdr_window_unified",out var hdrWindow) &&
                 NativeLibrary.TryGetExport(dll,"cv_composite_hdr_present",out var hdrPresent))
             {
                 _hdrOpen=Marshal.GetDelegateForFunctionPointer<HdrOpenDelegate>(hdrOpen);
@@ -847,7 +860,8 @@ internal sealed class NativeGpuCompositor : IDisposable
         public uint Abi() => _abi();
         public void OpenHdrWindow(IntPtr handle,IntPtr window,int peak,int cll,int fall)
         {
-            if (_hdrWindow is null || _hdrWindow(handle,window,peak,cll,fall)!=0)
+            if (_hdrWindow is null) throw new NotSupportedException("Rebuild the native DLL for unified HDR monitoring.");
+            if (_hdrWindow(handle,window,peak,cll,fall)!=0)
                 throw new InvalidOperationException("Native HDR window failed: "+Error(handle));
         }
         public bool ValidateHdrDisplay(IntPtr handle)
