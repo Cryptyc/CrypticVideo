@@ -37,6 +37,7 @@ public:
     void AccumulateExposure(ID3D11DeviceContext*,ID3D11ShaderResourceView*,bool crossedCut,bool forceReset);
     void FinishExposure(ID3D11DeviceContext*);
     ID3D11ShaderResourceView* Forward() const noexcept { return ready_ ? forward_.srv.Get() : nullptr; }
+    ID3D11ShaderResourceView* CutInfo() const noexcept {return ready_?cut_.srv.Get():nullptr;}
     ID3D11ShaderResourceView* Backward() const noexcept { return ready_ ? backward_.srv.Get() : nullptr; }
     ID3D11ShaderResourceView* Output() const noexcept { return outputReady_ ? output_.srv.Get() : nullptr; }
 private:
