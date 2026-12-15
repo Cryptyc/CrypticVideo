@@ -15,6 +15,7 @@ internal static class NativeGpuExportService
 {
     internal const string OptInVariable = "CRYPTICVIDEO_EXPERIMENTAL_NATIVE_GPU_EXPORT";
     internal const int MaximumParitySamples = 32;
+    private const long InMemoryParityLimit=64L*1024*1024;
     internal const string HdrOptInVariable = "CRYPTICVIDEO_EXPERIMENTAL_NATIVE_HDR_EXPORT";
     private static readonly SemaphoreSlim NativeSession = new(1, 1);
 
@@ -339,7 +340,7 @@ internal static class NativeGpuExportService
 
     internal static async Task<ExportResult> RenderAsync(RenderSequence sequence,
         ExportSettings settings, IProgress<RenderProgress>? progress, CancellationToken token,
-        long? maximumVideoBytes = null)
+        long? maximumVideoBytes = null,long? maximumParityScratchBytes=null)
     {
         if (!ShouldTry(sequence, settings, background: false))
             throw new NotSupportedException("Native GPU export is not eligible.");
@@ -350,6 +351,9 @@ internal static class NativeGpuExportService
             var hdr = VideoColourManagement.Hdr(settings.OutputColour);
             var videoSequence=hdr?NativeHdrNestedPlan.Flatten(sequence):sequence;
             var samples = ParityFrames(videoSequence, settings.Width, settings.Height);
+            var scratch=ParityScratchBytes(settings.Width,settings.Height,samples.Length,hdr);
+            if(maximumParityScratchBytes is {} reserved && scratch>reserved)
+                throw new IOException("Native delivery exceeds the reserved parity scratch budget.");
             using var sourceLease = new SourceReadLease(sequence, token);
             // Probe originals rather than using UI media/proxy metadata or
             // inventing dimensions from the sequence canvas.
@@ -428,7 +432,7 @@ internal static class NativeGpuExportService
                 progress?.Report(new RenderProgress(.97, "Comparing decoded delivery against FFmpeg reference…"));
                 using (RendererProfiler.Measure("Native export parity phase"))
                     await ValidateParityAsync(sequence, settings, output, script,
-                        samples, token).ConfigureAwait(false);
+                        samples, token,maximumParityScratchBytes).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 if (new FileInfo(output).Length <= 0)
                     throw new InvalidOperationException("Native GPU export produced an empty file.");
@@ -663,8 +667,16 @@ internal static class NativeGpuExportService
             n.ToString(CultureInfo.InvariantCulture) + ")")) +
         "',setpts=N/(" + rate.Ffmpeg + "*TB),format=" + format;
 
+    internal static long ParityScratchBytes(int width,int height,int samples,bool hdr)
+    {
+        if(width<=0 || height<=0 || samples<=0 || samples>MaximumParitySamples)
+            throw new ArgumentOutOfRangeException(nameof(samples));
+        long bytes=checked((long)width*height*(hdr?3:4)*samples);
+        return bytes>InMemoryParityLimit?bytes:0;
+    }
+
     internal static async Task ValidateParityAsync(RenderSequence sequence, ExportSettings settings,
-        string output, string script, IReadOnlyList<long> frames, CancellationToken token)
+        string output, string script, IReadOnlyList<long> frames, CancellationToken token,long? maximumScratchBytes=null)
     {
         var hdr=VideoColourManagement.Hdr(settings.OutputColour);
         var format=hdr?"yuv420p10le":"bgra";
@@ -691,7 +703,12 @@ internal static class NativeGpuExportService
         // Large deliveries retain the original bounded-memory scratch path;
         // the full reference graph and sample coverage remain unchanged.
         var sampleBytes = checked((long)bytes * frames.Count);
-        using Stream expected = sampleBytes <= 64L * 1024 * 1024
+        var scratch=ParityScratchBytes(settings.Width,settings.Height,frames.Count,hdr);
+        if(maximumScratchBytes is {} limit && scratch>limit)
+            throw new IOException("Parity comparison exceeds reserved scratch storage.");
+        if(scratch>0 && new DriveInfo(Path.GetPathRoot(Path.GetFullPath(output))!).AvailableFreeSpace<scratch+128L*1024*1024)
+            throw new IOException("Insufficient free disk space for full-resolution parity comparison.");
+        using Stream expected = sampleBytes <= InMemoryParityLimit
             ? new MemoryStream((int)sampleBytes)
             : new FileStream(output + ".samples", FileMode.CreateNew,
                 FileAccess.ReadWrite, FileShare.None, 1024 * 1024,
