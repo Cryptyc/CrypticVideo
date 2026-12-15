@@ -181,6 +181,23 @@ internal sealed class GpuWorkloadAdmission
         return new Lease(this, null);
     }
 
+    /// <summary>Call while holding the foreground export lease. BeginExport
+    /// excludes new reservations and requests withdrawal; wait for confirmed
+    /// close or quarantine before selecting a backend. Software can proceed
+    /// after quarantine, while hardware selection observes the latched fault.</summary>
+    internal async Task WaitForPreviewWithdrawalAsync(CancellationToken token)
+    {
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            lock (_gate)
+            {
+                if (_previewPreparation is null) return;
+            }
+            await Task.Delay(100, token).ConfigureAwait(false);
+        }
+    }
+
     internal async Task<Lease> AcquireAsync(Work work, CancellationToken token)
     {
         var index = (int)work;
