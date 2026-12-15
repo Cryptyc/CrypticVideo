@@ -390,8 +390,15 @@ internal static class NativeGpuExportService
             "-of", "json", output);
         var json = await RunTextAsync(info, "Native delivery metadata validation", token,
             TimeSpan.FromSeconds(45)).ConfigureAwait(false);
+        // Ordinary FFmpeg delivery does not pad a legitimate short audio
+        // programme to the end of the video. Only require full duration
+        // when an unmuted captured source spans the end of the sequence.
+        var fullAudio = sequence.Clips.Any(c => c.HasAudio &&
+            c.Start + c.Duration >= sequence.DurationSeconds - .001 &&
+            (sequence.AudioTracks is null || c.TrackIndex < 0 ||
+             c.TrackIndex >= sequence.AudioTracks.Count || !sequence.AudioTracks[c.TrackIndex].Mute));
         ValidateMetadata(json, settings, sequence.FrameRate, count,
-            TimelineRenderService.HasAudio(sequence));
+            TimelineRenderService.HasAudio(sequence), requireFullAudioDuration: fullAudio);
     }
 
     private static async Task ValidateHdrLightAsync(RenderSequence sequence,string path,CancellationToken token)
@@ -413,7 +420,7 @@ internal static class NativeGpuExportService
     }
 
     internal static void ValidateMetadata(string json, ExportSettings settings,
-        SequenceFrameRate rate, long count, bool hasAudio)
+        SequenceFrameRate rate, long count, bool hasAudio, bool requireFullAudioDuration = true)
     {
         using var document = JsonDocument.Parse(json);
         var streams = document.RootElement.GetProperty("streams").EnumerateArray().ToArray();
@@ -459,7 +466,8 @@ internal static class NativeGpuExportService
             Math.Abs(Real(audios[0], "start_time")) > .001 ||
             !double.IsFinite(Real(audios[0], "duration")) ||
             Real(audios[0], "duration") <= 0 ||
-            Math.Abs(Real(audios[0], "duration") - duration) > 1024d / 48000 + .001))
+            Real(audios[0], "duration") > duration + 1024d / 48000 + .001 ||
+            (requireFullAudioDuration && Real(audios[0], "duration") < duration - 1024d / 48000 - .001)))
             throw new InvalidOperationException("Native delivery failed audio stream validation.");
     }
 

@@ -18,11 +18,11 @@ internal sealed record GpuCompositeLayer(RenderClip Clip,
     GpuDeliveryGeometry? DeliveryGeometry = null);
 
 // All rectangles are origin.xy / size.zw, normalized to their enclosing
-// raster. Decoder padding is not image content and never contributes alpha.
+// raster. Dedicated source textures contain only the visible fitted image.
 internal sealed record GpuDeliveryGeometry(Vector4 Canvas, Vector4 Layer, int RasterWidth, int RasterHeight)
 {
     internal static GpuDeliveryGeometry Create(SequenceSettings sequence, int outputWidth,
-        int outputHeight, int sourceWidth, int sourceHeight, CanvasFit fit, bool still)
+        int outputHeight, int sourceWidth, int sourceHeight, CanvasFit fit)
     {
         if (!SequenceSettings.IsValid(sequence) || outputWidth < 2 || outputHeight < 2 ||
             sourceWidth is < 2 or > 8192 || sourceHeight is < 2 or > 8192 || !Enum.IsDefined(fit))
@@ -232,7 +232,8 @@ internal sealed class GpuCompositePlan
                     (clip.VideoFadeIn != 0 || clip.VideoFadeOut != 0))))
                 throw new NotSupportedException("Native HDR currently supports matching original 10-bit tagged video, normal blend, transforms, opacity and dissolves only.");
             if ((!nativeHdr && clip.ColourInfo is { Profile: not VideoColourSpace.Rec709 }) ||
-                clip.ColourInfo?.FullRange == true || clip.ColourInfo?.Rgb == true)
+                ((!deliveryCanvas || !clip.IsStillImage) &&
+                    (clip.ColourInfo?.FullRange == true || clip.ColourInfo?.Rgb == true)))
                 throw new NotSupportedException(
                     "Non-Rec.709 or full-range media needs colour-managed preparation.");
 
@@ -373,7 +374,7 @@ internal sealed class GpuCompositePlan
                             clip.VideoTransition is not (VideoTransitionKind.None or VideoTransitionKind.Dissolve))
                             throw new NotSupportedException("Mixed-aspect masks, raster effects, rotation and motion transitions require software rendering.");
                         geometry = GpuDeliveryGeometry.Create(sequence.Settings, deliveryWidth, deliveryHeight,
-                            sourceAsset.Width, sourceAsset.Height, clip.Fit, clip.IsStillImage);
+                            sourceAsset.Width, sourceAsset.Height, clip.Fit);
                     }
                 }
                 // Preserve the existing preview and spatial-effect admission.

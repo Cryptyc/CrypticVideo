@@ -108,6 +108,21 @@ if (args.Length > 0 && args[0] == "--media-search-scene-smoke")
     return;
 }
 
+if (args.Length > 0 && args[0] == "--native-export-p1")
+{
+    try
+    {
+        await CrypticVideo.Tests.NativeExportP1Checks.RunAsync(args.Skip(1).ToArray());
+        Console.WriteLine("PASS native GPU export P1 acceptance");
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine("FAIL native GPU export P1 acceptance: " + ex);
+        Environment.ExitCode = 1;
+    }
+    return;
+}
+
 if (args.Length > 0 && args[0] == "--native-export-smoke")
 {
     try
@@ -1520,22 +1535,22 @@ Check("native GPU export admission preserves software, HDR, professional and fra
     Expect(!Eligible(settings with { OutputColour = VideoColourSpace.Rec2020Pq }), "HDR quantized");
     Expect(!Eligible(settings with { Format = ProfessionalExportFormat.MovProRes }), "master overridden");
     Expect(Eligible(settings with { Width = 1080, Height = 1920 }), "letterboxed portrait rejected");
-    var fit = GpuDeliveryGeometry.Create(SequenceSettings.Default, 1920, 1080, 1080, 1920, CanvasFit.Fit, false);
+    var fit = GpuDeliveryGeometry.Create(SequenceSettings.Default, 1920, 1080, 1080, 1920, CanvasFit.Fit);
     Expect(Math.Abs(fit.Layer.Z - 608f/1920) < .001 && fit.Layer.W == 1 &&
         fit.RasterWidth == 608 && fit.RasterHeight == 1080, "portrait Fit must preserve visible source rect");
-    var fill = GpuDeliveryGeometry.Create(SequenceSettings.Default, 1920, 1080, 1080, 1920, CanvasFit.Fill, false);
+    var fill = GpuDeliveryGeometry.Create(SequenceSettings.Default, 1920, 1080, 1080, 1920, CanvasFit.Fill);
     Expect(fill.Layer.Z == 1 && fill.Layer.W > 3 && fill.Layer.Y < 0 &&
         fill.RasterWidth == 1920 && fill.RasterHeight == 3414, "Fill must crop, not stretch or include decoder padding");
-    var stretch = GpuDeliveryGeometry.Create(SequenceSettings.Default, 1920, 1080, 1080, 1920, CanvasFit.Stretch, false);
+    var stretch = GpuDeliveryGeometry.Create(SequenceSettings.Default, 1920, 1080, 1080, 1920, CanvasFit.Stretch);
     Expect(stretch.Layer == new System.Numerics.Vector4(0,0,1,1) && stretch.RasterWidth == 1920 && stretch.RasterHeight == 1080,
         "Stretch must map only visible source to canvas");
-    var letterbox = GpuDeliveryGeometry.Create(SequenceSettings.Default, 1080, 1920, 1920, 1080, CanvasFit.Fit, false);
+    var letterbox = GpuDeliveryGeometry.Create(SequenceSettings.Default, 1080, 1920, 1920, 1080, CanvasFit.Fit);
     Expect(letterbox.Canvas.Z == 1 && letterbox.Canvas.W < .32 &&
         letterbox.Canvas.Y > .34 && letterbox.Layer == new System.Numerics.Vector4(0,0,1,1),
         "Output letterbox must preserve sequence aspect");
-    var still = GpuDeliveryGeometry.Create(SequenceSettings.Default, 1920, 1080, 1080, 1920, CanvasFit.Fit, true);
-    Expect(still == fit,
-        "PNG texture must be sampled independently of fitted decoder rect");
+    var odd = GpuDeliveryGeometry.Create(SequenceSettings.Default, 1920, 1080, 1000, 1002, CanvasFit.Fit);
+    Expect(odd.RasterHeight == 1080 && odd.RasterWidth == 1078,
+        "Fit raster must follow integral FFmpeg scaling");
     Expect(!NativeGpuExportService.SupportsSettings(sequence, settings, background: true),
         "background export unexpectedly opted in");
     Expect(!NativeGpuExportService.SupportsSettings(sequence with {

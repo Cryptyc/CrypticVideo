@@ -787,7 +787,7 @@ struct Decoder {
                     continue;
                 }
                 if(strictExport && (frame->width!=sourceWidth || frame->height!=sourceHeight)) {
-                    av_frame_unref(frame);
+                    api.av_frame_unref(frame);
                     Fail("Native export source dimensions changed during delivery.");
                 }
                 if(strictExport && (!std::isfinite(pts) ||
