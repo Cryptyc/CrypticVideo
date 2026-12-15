@@ -689,7 +689,8 @@ internal static class TimelineRenderService
             output.Append(StackEffectFilterBuilder.Video(clip.SoftwareEffectStack ?? clip.Effects.EffectStack,
                 layer, clip.SoftwareEffectTimeOffset,
                 bitDepth: VideoColourManagement.Hdr(working) ? 10 : 8,
-                pixelScale: pixelScale));
+                pixelScale: pixelScale, motionFlowRate: !clip.IsStillImage && !clip.IsAdjustmentLayer &&
+                    clip.MaskSourceAspect is >= .15 and <= 6 ? sequence.FrameRate : null));
             if (effectsMasks.Length > 0)
             {
                 var hdrMask = VideoColourManagement.Hdr(working);
