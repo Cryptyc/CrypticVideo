@@ -303,14 +303,15 @@ internal sealed class NativeHdrMonitorView : Grid
         _latestRequested=time;
     }
 
-    private void RevealPresentedHdr()
+    private bool RevealPresentedHdr()
     {
-        if(_stopping)return;
-        var changed=!ShowingHdr;
+        if(_stopping)return false;
+        if(ShowingHdr && !_host.PresentationHidden)return true;
         if(!_host.SetPresentationVisible(true))
-        { _ = WithdrawAsync("HDR host changed during presentation.");return; }
+        { _ = WithdrawAsync("HDR host changed during presentation.");return false; }
         ShowingHdr=true;
-        if(changed)PresentationModeChanged?.Invoke();
+        PresentationModeChanged?.Invoke();
+        return !_stopping;
     }
 
     internal void InvalidateTransport()
@@ -567,7 +568,7 @@ internal sealed class NativeHdrMonitorView : Grid
                     if(opened.Presented && Valid())
                     {
                         _last=time;
-                        RevealPresentedHdr();
+                        if(!RevealPresentedHdr())return;
                         _forceRefresh=true; // obtain the first scope sample
                     }
                     if(!hasNativeFrame || opened.Presented && Valid())
@@ -626,7 +627,7 @@ internal sealed class NativeHdrMonitorView : Grid
             if (result.Presented)
             {
                 _last = time;
-                RevealPresentedHdr();
+                if(!RevealPresentedHdr())return;
                 _forceRefresh=false;
                 if (!IsReady)
                 {
