@@ -19,6 +19,69 @@ internal sealed class NativeHdrMonitorView : Grid
     private sealed class HdrHost : NativeControlHost
     {
         public IntPtr Handle { get; private set; }
+        // Avalonia 11.3 HideWithSize moves its holder to (-100,-100).
+        // Keep the holder at its arranged monitor coordinates and suppress
+        // visibility changes on that holder instead. Its native child and
+        // flip-model swapchain stay attached across software spans.
+        private IntPtr _holder;
+        private bool _presentationHidden;
+        internal bool PresentationHidden=>_presentationHidden;
+        private const uint SwpNoSize=0x0001,SwpNoMove=0x0002,SwpNoZOrder=0x0004,
+            SwpNoActivate=0x0010,SwpShowWindow=0x0040,SwpHideWindow=0x0080;
+        private const uint WmWindowPosChanging=0x0046,WmNcDestroy=0x0082;
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WindowPosition
+        {
+            public IntPtr Window,InsertAfter;
+            public int X,Y,Width,Height;
+            public uint Flags;
+        }
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate IntPtr HolderSubclass(IntPtr hwnd,uint message,UIntPtr wParam,
+            IntPtr lParam,UIntPtr id,UIntPtr reference);
+        private HolderSubclass? _visibilitySubclass;
+        [DllImport("comctl32.dll",ExactSpelling=true)]
+        [return:MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetWindowSubclass(IntPtr hwnd,HolderSubclass callback,UIntPtr id,UIntPtr reference);
+        [DllImport("comctl32.dll",ExactSpelling=true)]
+        [return:MarshalAs(UnmanagedType.Bool)]
+        private static extern bool RemoveWindowSubclass(IntPtr hwnd,HolderSubclass callback,UIntPtr id);
+        [DllImport("comctl32.dll",ExactSpelling=true)]
+        private static extern IntPtr DefSubclassProc(IntPtr hwnd,uint message,UIntPtr wParam,IntPtr lParam);
+        [DllImport("user32.dll",ExactSpelling=true)]
+        [return:MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int w,int h,uint flags);
+        [DllImport("user32.dll",ExactSpelling=true)]
+        private static extern IntPtr GetParent(IntPtr hwnd);
+        private static readonly UIntPtr SubclassId=new(1u);
+
+        private IntPtr OnHolderMessage(IntPtr hwnd,uint message,UIntPtr wParam,IntPtr lParam,
+            UIntPtr id,UIntPtr reference)
+        {
+            if(message==WmWindowPosChanging && _presentationHidden && lParam!=IntPtr.Zero)
+            {
+                var position=Marshal.PtrToStructure<WindowPosition>(lParam);
+                // Avalonia may run another layout during a software span.
+                // Retain its position/size updates, but never expose the
+                // previous HDR back buffer before a new frame is submitted.
+                position.Flags=(position.Flags&~SwpShowWindow)|SwpHideWindow;
+                Marshal.StructureToPtr(position,lParam,false);
+            }
+            if(message==WmNcDestroy)
+            {
+                if(_visibilitySubclass is {} callback)RemoveWindowSubclass(hwnd,callback,id);
+                if(_holder==hwnd)_holder=IntPtr.Zero;
+            }
+            return DefSubclassProc(hwnd,message,wParam,lParam);
+        }
+
+        internal bool SetPresentationVisible(bool visible)
+        {
+            if(_holder==IntPtr.Zero || Handle==IntPtr.Zero || GetParent(Handle)!=_holder)return false;
+            _presentationHidden=!visible;
+            return SetWindowPos(_holder,IntPtr.Zero,0,0,0,0,
+                SwpNoSize|SwpNoMove|SwpNoZOrder|SwpNoActivate|(visible?SwpShowWindow:SwpHideWindow));
+        }
         [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling=true, SetLastError = true)]
         private static extern IntPtr CreateWindowExW(uint exStyle, string className,
             string name, uint style, int x, int y, int w, int h, IntPtr parent,
@@ -32,10 +95,24 @@ internal sealed class NativeHdrMonitorView : Grid
                 parent.Handle, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
             if (Handle == IntPtr.Zero)
                 throw new InvalidOperationException("Could not create HDR monitor HWND.");
+            _holder=parent.Handle;
+            _visibilitySubclass=OnHolderMessage;
+            if(!SetWindowSubclass(_holder,_visibilitySubclass,SubclassId,UIntPtr.Zero))
+            {
+                DestroyWindow(Handle);
+                Handle=IntPtr.Zero;
+                _holder=IntPtr.Zero;
+                _visibilitySubclass=null;
+                throw new InvalidOperationException("Could not install HDR host visibility guard.");
+            }
             return new PlatformHandle(Handle, "HWND");
         }
         protected override void DestroyNativeControlCore(IPlatformHandle control)
         {
+            if(_holder!=IntPtr.Zero && _visibilitySubclass is {} callback)
+                RemoveWindowSubclass(_holder,callback,SubclassId);
+            _holder=IntPtr.Zero;
+            _visibilitySubclass=null;
             Handle = IntPtr.Zero;
             DestroyWindow(control.Handle);
         }
@@ -145,7 +222,7 @@ internal sealed class NativeHdrMonitorView : Grid
             { _ = WithdrawAsync(reason); return; }
             var next = _time();
             if (next is null) { _ = WithdrawAsync(null); return; }
-            if (_host.Handle == IntPtr.Zero) return;
+            if (_host.Handle == IntPtr.Zero || !_host.IsEffectivelyVisible) return;
             if (_externalClock())
             {
                 if (!_work.IsCompleted || !ShowingHdr) return;
@@ -174,6 +251,7 @@ internal sealed class NativeHdrMonitorView : Grid
                 // Still initialize the persistent cached decoder table when
                 // opening in an uncovered region, without presenting black.
                 if(_renderer is not null || !_work.IsCompleted)return;
+                if(_stopping)return;
                 var gapHwnd=_host.Handle;
                 _work=RenderAsync(time,gapHwnd,Interlocked.Read(ref _epoch),Interlocked.Read(ref _requestSerial));
                 return;
@@ -211,14 +289,15 @@ internal sealed class NativeHdrMonitorView : Grid
     internal void HideForSoftware(double time)
     {
         if(_stopping)return;
-        if(ShowingHdr || _host.IsVisible)
+        if(ShowingHdr || !_host.PresentationHidden)
         {
             Interlocked.Increment(ref _epoch);
             _forceRefresh=true;
             _last=double.NaN;
             ShowingHdr=false;
             ResetScopeTracking();
-            _host.IsVisible=false;
+            if(!_host.SetPresentationVisible(false))
+            { _ = WithdrawAsync("HDR host could not hide safely.");return; }
             PresentationModeChanged?.Invoke();
         }
         _latestRequested=time;
@@ -228,8 +307,9 @@ internal sealed class NativeHdrMonitorView : Grid
     {
         if(_stopping)return;
         var changed=!ShowingHdr;
+        if(!_host.SetPresentationVisible(true))
+        { _ = WithdrawAsync("HDR host changed during presentation.");return; }
         ShowingHdr=true;
-        _host.IsVisible=true;
         if(changed)PresentationModeChanged?.Invoke();
     }
 
