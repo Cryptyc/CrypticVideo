@@ -205,6 +205,9 @@ internal sealed class GpuCompositePlan
             { _liveLayerCount=live?.Layers.Count??0 };
     }
 
+    internal double[] HdrCacheWarmTimes() => _liveLayerCount<0?Array.Empty<double>():
+        Layers.Skip(_liveLayerCount).Select(l=>l.Clip.Start).Distinct().ToArray();
+
     internal GpuCompositePlan ResizeHdrMonitor(int width,int height)
     {
         if(NativeHdrProfile==VideoColourSpace.Rec709)throw new NotSupportedException("HDR resize requires native HDR.");
