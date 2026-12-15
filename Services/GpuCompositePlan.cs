@@ -386,10 +386,15 @@ internal sealed class GpuCompositePlan
             bool experimentalGrade = NativeAdvancedGrade.Enabled && deliveryCanvas && !nativeHdr && !preparedByFfmpeg;
             if (stack.Any(e => e.Kind == StackEffectKind.ColourLook &&
                 (e.Grade is null || !SupportedGrade(e.Grade,experimentalGrade) || !e.Grade.Enabled ||
-                    (NativeAdvancedGrade.StageCount(e.Grade)>0 && UsesEndpointAnimation(e)))))
-                throw new NotSupportedException("Native Colour Look requires supported grade stages; advanced animated endpoint blending needs software.");
+                    (NativeAdvancedGrade.StageCount(e.Grade)>0 && UsesEndpointAnimation(e) && !experimentalGrade))))
+                throw new NotSupportedException("Native Colour Look requires supported grade stages; advanced animated looks require opt-in delivery.");
+            // A complex animated look contains a group header and both
+            // complete endpoint programs; count all descriptors before packing.
             int stackedSecondaries = stack.Where(e => e.Kind == StackEffectKind.ColourLook)
-                .Sum(e => NativeAdvancedGrade.StageCount(e.Grade!));
+                .Sum(e => {
+                    int stages=NativeAdvancedGrade.StageCount(e.Grade!);
+                    return stages>0 && UsesEndpointAnimation(e) ? 2*(1+stages) : stages;
+                });
 
             var activeMasks = fx.Masks?.Where(m => m.Enabled).ToArray() ??
                 Array.Empty<ClipMask>();
@@ -1065,10 +1070,31 @@ internal sealed class GpuCompositePlan
                 descriptor.Value=effectValue;
                 if(l.OrderedEffects)
                 {
-                    param.OrderedStack[orderedIndex++]=descriptor;
-                    if (kind == 27 && !endpointAnimation && amount > 0)
-                        foreach (var stage in NativeAdvancedGrade.Stages(effect.Grade!,amount,l.GradeLuts))
-                            param.OrderedStack[orderedIndex++] = stage;
+                    if(kind==27 && endpointAnimation && NativeAdvancedGrade.StageCount(effect.Grade!)>0)
+                    {
+                        double low=descriptor.Flags.Y,high=descriptor.Flags.Z;
+                        float fraction=high>low?(float)Math.Clamp((amount-low)/(high-low),0,1):0;
+                        GpuOrderedEffect[] Endpoint(double strength)
+                        {
+                            if(strength<=0)return Array.Empty<GpuOrderedEffect>();
+                            var primary=descriptor;
+                            primary.Value=new Vector4(27,(float)strength,0,0);
+                            primary.Flags=Vector4.Zero;
+                            return new[]{primary}.Concat(NativeAdvancedGrade.Stages(effect.Grade!,strength,l.GradeLuts)).ToArray();
+                        }
+                        var lo=Endpoint(low);var hi=Endpoint(high);
+                        param.OrderedStack[orderedIndex++]=new GpuOrderedEffect {
+                            Value=new Vector4(36,fraction,lo.Length,hi.Length) };
+                        foreach(var stage in lo) param.OrderedStack[orderedIndex++]=stage;
+                        foreach(var stage in hi) param.OrderedStack[orderedIndex++]=stage;
+                    }
+                    else
+                    {
+                        param.OrderedStack[orderedIndex++]=descriptor;
+                        if (kind == 27 && !endpointAnimation && amount > 0)
+                            foreach (var stage in NativeAdvancedGrade.Stages(effect.Grade!,amount,l.GradeLuts))
+                                param.OrderedStack[orderedIndex++] = stage;
+                    }
                 }
                 switch (j)
                 {

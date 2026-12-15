@@ -224,6 +224,38 @@ internal static class GpuAdvancedContractTests
             lookSecondaryFrame.OrderedStack[4].Value.X == 32 &&
             lookSecondaryFrame.OrderedStack[5].Value.X == 10,
             "Static Colour Look secondary slots must follow its own primary pass and scale with look strength.");
+        var curveDescriptor=NativeAdvancedGrade.Curves(new RgbCurves(MasterMid:.07,RedHigh:-.03,BlueLow:.02));
+        Require(curveDescriptor.Value.X==34 && Math.Abs(curveDescriptor.Value.Z-.07f)<1e-6 &&
+            Math.Abs(curveDescriptor.First.Z+.03f)<1e-6 && Math.Abs(curveDescriptor.Flags.Y-.02f)<1e-6,
+            "Native curve descriptor preserves master and all channels.");
+        var wheelDescriptor=NativeAdvancedGrade.Wheels(new ThreeWayWheels(Gain:new ColorWheelValue(X:.5)));
+        Require(wheelDescriptor.Value.X==33 && wheelDescriptor.Flags.Y>0 && wheelDescriptor.Flags.Z<0 &&
+            wheelDescriptor.Flags.W<0, "Native gain wheel preserves all channels.");
+        var advancedGrade=qualifierGrade with { Curves=new RgbCurves(MasterMid:.06),
+            Wheels=new ThreeWayWheels(Lift:new ColorWheelValue(Level:.1)) };
+        bool advancedPreviewRefused=false;
+        try { GpuCompositePlan.Build(Sequence(qualified with { Effects=qualified.Effects with { Grade=advancedGrade } }),
+            Array.Empty<MediaAsset>()); }
+        catch(NotSupportedException){advancedPreviewRefused=true;}
+        Require(advancedPreviewRefused,"Unqualified native advanced grading must not silently enter live preview.");
+        string lutFixture=Path.Combine(Path.GetTempPath(),"cv-lut-"+Guid.NewGuid().ToString("N")+".cube");
+        try
+        {
+            File.WriteAllText(lutFixture,"LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n");
+            var lut=NativeAdvancedGrade.StageLut(lutFixture);
+            var same=NativeAdvancedGrade.StageLut(lutFixture);
+            Require(lut.Value.X==35 && lut.Value.Y==2 && lut.First==same.First && lut.Second==same.Second,
+                "Native LUT content identity is stable.");
+            var stages=NativeAdvancedGrade.Stages(advancedGrade with { CubeLutPath=lutFixture },1,
+                new Dictionary<string,GpuOrderedEffect>{{lutFixture,lut}}).ToArray();
+            Require(stages.Select(s=>s.Value.X).SequenceEqual(new float[]{33,34,32,32,35}),
+                "Native advanced stages must preserve wheels, curves, secondary and LUT order.");
+            File.AppendAllText(lutFixture,"0 0 0\n");
+            bool badLut=false;
+            try{NativeAdvancedGrade.StageLut(lutFixture);}catch(NotSupportedException){badLut=true;}
+            Require(badLut,"Malformed native LUT must fail closed.");
+        }
+        finally {File.Delete(lutFixture);}
         var effectMasked=ordered with { Effects=ordered.Effects with {
             Masks=new[]{new ClipMask("fx", Application:MaskApplication.Effects)} }};
         Require(GpuCompositePlan.Build(Sequence(effectMasked),Array.Empty<MediaAsset>()).Layers[0].OrderedEffects,

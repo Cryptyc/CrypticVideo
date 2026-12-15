@@ -103,6 +103,11 @@ internal static class SecondaryColourChecks
         Task<byte[]> Render(SecondaryColourCorrection secondary) =>
             RenderGrade(new ColorGrade(Secondary: secondary), input);
 
+        // Explicit channel curves must not suppress the master curve.
+        byte[] grey = Enumerable.Range(0,16).SelectMany(_=>new byte[]{128,128,128,123}).ToArray();
+        var master = await RenderGrade(new ColorGrade(Curves:new RgbCurves(MasterMid:.1)),grey);
+        Expect(master[0]>145 && master[1]>145 && master[2]>145 && master[3]==123,
+            "Master curve was ignored or changed alpha.");
         var rotated = await Render(new(Hue: 350, HueWidth: 20, HueFeather: 0, HueShift: 120));
         Expect(rotated[0] <= 2 && rotated[1] >= 253 && rotated[2] <= 2,
             "Circular red selection did not rotate to green");

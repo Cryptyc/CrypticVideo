@@ -1905,7 +1905,7 @@ class Compositor {
         int required=params.spatialEffects.x>0?3:2;
         for(const auto& entry:params.ordered) {
             if(entry.value.x==0)continue;
-            if(entry.flags.x==1)required=4;
+            if(entry.flags.x==1 || entry.value.x==36)required=4;
             const auto op=entry.value.x;
             if(op==8 || op==17 || op==18 || op==23 || op==25)
                 required=std::max(required,3);
@@ -2628,6 +2628,8 @@ class Compositor {
     }
 
     ID3D11ShaderResourceView* GradeLutView(const LayerConstants::OrderedEffect& entry) {
+        if(!std::isfinite(entry.value.y)||entry.value.y<2||entry.value.y>64||entry.value.y!=std::floor(entry.value.y))
+            throw std::runtime_error("Invalid native grade LUT size.");
         int size=static_cast<int>(entry.value.y);
         const float words[]={entry.first.x,entry.first.y,entry.first.z,entry.first.w,
             entry.second.x,entry.second.y,entry.second.z,entry.second.w};
@@ -2753,7 +2755,7 @@ class Compositor {
         for(const auto& entry:params.ordered) {
             const auto& effect=entry.value;
             if(effect.x==0)continue;
-            if(effect.x<1 || (effect.x>29 && (effect.x<32 || effect.x>35)) || !std::isfinite(effect.x) ||
+            if(effect.x<1 || (effect.x>29 && (effect.x<32 || effect.x>36)) || !std::isfinite(effect.x) ||
                 effect.x!=std::floor(effect.x) || !std::isfinite(effect.y) ||
                 !std::isfinite(effect.z) || !std::isfinite(effect.w) ||
                 (entry.flags.x!=0 && entry.flags.x!=1))
@@ -2767,10 +2769,22 @@ class Compositor {
                     !in(c.x,0,1) || !in(c.y,c.x,1) || !in(c.z,-180,180) || !in(c.w,0,2))
                     throw std::runtime_error("Invalid GPU secondary qualifier.");
             }
-            if(effect.x>=33 && effect.x<=35) {
+            if(effect.x>=33 && effect.x<=36) {
                 if(_hdrProfile || !delivery || entry.flags.x!=0)
                     throw std::runtime_error("Advanced native grade is SDR delivery-only.");
-                if(effect.x!=35) {
+                if(effect.x==36) {
+                    if(effect.y<0||effect.y>1||effect.z<0||effect.z>8||effect.w<0||effect.w>8||
+                        effect.z!=std::floor(effect.z)||effect.w!=std::floor(effect.w))
+                        throw std::runtime_error("Invalid animated grade endpoints.");
+                    int start=static_cast<int>(&entry-params.ordered)+1;
+                    int end=start+static_cast<int>(effect.z+effect.w);
+                    if(end>32)throw std::runtime_error("Animated grade endpoints exceed descriptor budget.");
+                    for(int i=start;i<end;i++) {
+                        const auto& child=params.ordered[i];
+                        if(child.flags.x!=0 || (child.value.x!=27 && (child.value.x<32||child.value.x>35)))
+                            throw std::runtime_error("Invalid nested grade endpoint opcode.");
+                    }
+                } else if(effect.x!=35) {
                     const float values[]={effect.y,effect.z,effect.w,entry.first.x,entry.first.y,entry.first.z,
                         entry.second.x,entry.second.y,entry.second.z,entry.flags.y,entry.flags.z,entry.flags.w};
                     for(float v:values)if(!std::isfinite(v)||std::abs(v)>1)
@@ -2879,6 +2893,39 @@ class Compositor {
         for(int slot=0;slot<32;slot++) {
             const auto& entry=params.ordered[slot];
             const auto& effect=entry.value;
+            if(effect.x==36) {
+                // Endpoint appearances must start from the identical input.
+                // Keep that input and the low result protected while rendering
+                // the high endpoint. Every child is a one-pass colour kernel.
+                auto* original=input;
+                auto endpoint=[&](int start,int count,ID3D11ShaderResourceView* protectedView) {
+                    auto* current=original;
+                    for(int k=start;k<start+count;k++) {
+                        const auto& child=params.ordered[k];
+                        const int target=freeSlot(current,original,protectedView);
+                        if(child.value.x==32)DrawSecondaryPass(current,scratch[target],&child,1);
+                        else if(child.value.x>=33 && child.value.x<=35)DrawAdvancedGradePass(current,scratch[target],child);
+                        else pass(current,nullptr,scratch[target],child.value,0,child.first,child.second);
+                        current=scratch[target].view.Get();
+                    }
+                    return current;
+                };
+                int lowCount=static_cast<int>(effect.z),highCount=static_cast<int>(effect.w);
+                if(effect.y<=0)input=endpoint(slot+1,lowCount,nullptr);
+                else if(effect.y>=1)input=endpoint(slot+1+lowCount,highCount,nullptr);
+                else {
+                    auto* low=endpoint(slot+1,lowCount,nullptr);
+                    auto* high=endpoint(slot+1+lowCount,highCount,low);
+                    if(low==high)input=low;
+                    else {
+                        int target=freeSlot(low,high);
+                        pass(high,low,scratch[target],Float4{31,effect.y,0,0},0,Float4{},Float4{});
+                        input=scratch[target].view.Get();
+                    }
+                }
+                slot+=lowCount+highCount;
+                continue;
+            }
             if(effect.x>=33 && effect.x<=35) {
                 const int next=freeSlot(input,nullptr);
                 DrawAdvancedGradePass(input,scratch[next],entry);
@@ -4409,7 +4456,8 @@ __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
     // ABI 21 adds lightweight decoder-only reservations.
     // ABI 23 requires fused 16-bit ordered secondary passes.
     // ABI 24 adds content-addressed advanced SDR grading stages.
-    return 24;
+    // ABI 25 adds complete grade endpoint groups.
+    return 25;
 }
 static int OpenComposite(const wchar_t* const* paths,int count,int width,int height,int profile,void** result,bool transparent=false,const int* rasters=nullptr,
     const int* sourceProfiles=nullptr,int nominalPeak=1000,int sdrWhite=203) noexcept {
