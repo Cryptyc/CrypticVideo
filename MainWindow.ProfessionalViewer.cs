@@ -68,7 +68,7 @@ public partial class MainWindow
                 }
                 catch (OperationCanceledException) { return; }
                 catch (Exception ex) { DiagnosticsLog.LogIgnored("HDR cache preparation", ex); }
-                finally { _embeddedHdrPreparation = null; UpdateRendererTransitionButtons(); }
+                finally { _embeddedHdrPreparation = null; if (!_closing) UpdateRendererTransitionButtons(); }
             }
             if (_closing || !ReferenceEquals(project,_project) || sequence!=project.ActiveSequenceId ||
                 revision!=_revision || proxies!=_proxies.Revision || RendererTransitionBusy ||
