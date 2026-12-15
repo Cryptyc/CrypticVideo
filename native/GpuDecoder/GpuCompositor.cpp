@@ -50,6 +50,7 @@
 using Microsoft::WRL::ComPtr;
 #include "GpuExportEncoder.h"
 #include "GpuScopes.h"
+#include "GpuOpticalFlow.h"
 
 extern "C" {
 int __cdecl cv_gpu_open_compositor(const wchar_t*, int, int, void**) noexcept;
@@ -1405,6 +1406,16 @@ struct Source {
     bool acquired{};
     // Loose-clock requests can recycle only a known converted frame.
     bool repeatableFrame{};
+    std::unique_ptr<GpuOpticalFlow> flow;
+    std::array<ComPtr<ID3D11Texture2D>,2> flowFrames;
+    std::array<ComPtr<ID3D11ShaderResourceView>,2> flowViews;
+    double flowFirst=-1,flowSecond=-1;
+    bool flowActive=false;
+    void DropFlow() noexcept {
+        flowActive=false; flowFirst=flowSecond=-1; flow.reset();
+        for(auto& v:flowViews)v.Reset();
+        for(auto& t:flowFrames)t.Reset();
+    }
     std::wstring path;
     unsigned idleFrames{};
 
@@ -1730,6 +1741,7 @@ class Compositor {
     }
 
     void CloseDecoder(Source& source) noexcept {
+        source.DropFlow();
         source.repeatableFrame=false;
         source.scrubPts=std::numeric_limits<int64_t>::min();
         source.view.Reset();
@@ -2169,6 +2181,7 @@ class Compositor {
     }
 
     static bool StageTemporal(const LayerConstants& layer) noexcept {
+        if(layer.additional.w==3)return true;
         for(const auto& effect:layer.ordered)
             if(effect.value.x==28 || effect.value.x==29)return true;
         return false;
@@ -3138,7 +3151,7 @@ class Compositor {
         header[5].w=static_cast<float>(_height);
         for(int mask=0;mask<count;++mask)
             if(static_cast<int>(params.maskBank[mask].z)==1)header[5].y=1;
-        auto* layerView=source.view.Get();
+        auto* layerView=source.flowActive?source.flow->Output():source.view.Get();
         const bool hdrAdjustment=_hdrProfile && _deliveryMode && source.adjustment;
         if(hdrAdjustment) {
             layerView=PrepareDeliveryRaster(source,params,header,count,below.view.Get());
@@ -3929,6 +3942,11 @@ public:
             int lastActive=-1;
             _framePts.fill(std::numeric_limits<int64_t>::min());
             _identityFresh.fill(false);
+            for(int i=0;i<Count();++i) {
+                auto& source=*_sources[i];
+                source.flowActive=false;
+                if(!active[i] || layers[i].additional.w!=3 || MemoryPressured())source.DropFlow();
+            }
             for(int i=0;i<Count();++i)if(active[i]) {
                 lastActive=i;
                 auto& source=*_sources[i];
@@ -4064,8 +4082,65 @@ public:
                         _historyView=_historyScratch[k%2].view.Get();
                     }
                 }
+                const bool flowMode=layers[i].additional.w==3;
+                if(flowMode) {
+                    auto& source=*_sources[i];
+                    const auto timing=layers[i].ordered[31].flags;
+                    const double n=timing.x,d=timing.y;
+                    const float phase=timing.z;
+                    if(_hdrProfile || source.exportWidth || source.still || source.adjustment ||
+                        layers[i].advancedColour.w>.5f || !std::isfinite(n) || !std::isfinite(d) ||
+                        n<1 || n>60000 || d<1 || d>1001 || n!=std::floor(n) || d!=std::floor(d) ||
+                        n/d<1 || n/d>120 || !std::isfinite(phase) || phase<0 || phase>1 ||
+                        _width<8 || _height<8 || _width>GpuOpticalFlow::MaxWidth || _height>GpuOpticalFlow::MaxHeight)
+                        throw std::runtime_error("Invalid or unsupported native optical flow descriptor.");
+                    if(phase>0) {
+                        const double first=times[i], second=first+d/n;
+                        if(!source.flow) {
+                            const auto bytes=GpuOpticalFlow::RequiredBytes(_width,_height)+8ull*_width*_height;
+                            CheckNewScratchBytes(bytes);
+                            source.flow=std::make_unique<GpuOpticalFlow>(_device.Get(),_width,_height);
+                            D3D11_TEXTURE2D_DESC desc{}; source.texture->GetDesc(&desc);
+                            desc.MiscFlags=0; desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+                            for(int k=0;k<2;k++) {
+                                Check(_device->CreateTexture2D(&desc,nullptr,&source.flowFrames[k]),"Optical flow input copy allocation failed.");
+                                Check(_device->CreateShaderResourceView(source.flowFrames[k].Get(),nullptr,&source.flowViews[k]),"Optical flow input copy view failed.");
+                            }
+                        }
+                        if(!_identityFresh[i] || source.flowFirst!=first || source.flowSecond!=second) {
+                            source.flowFirst=source.flowSecond=-1;
+                            for(int k=0;k<2;k++) {
+                                const double request=k?second:first;
+                                const int status=cv_gpu_decode_export(source.decoder,request,0,&pts,&bits);
+                                _inputWaitMs+=cv_gpu_input_wait_ms(source.decoder);
+                                if(status!=0)throw std::runtime_error("Cannot decode exact optical flow source pair.");
+                                if(source.mutex->AcquireSync(1,40)!=S_OK)
+                                    throw std::runtime_error("Cannot acquire optical flow source texture.");
+                                source.acquired=true;
+                                if(bits!=8)throw std::runtime_error("Optical flow requires 8-bit SDR source.");
+                                submitted=true; fenceAttempted=false; fenceComplete=false;
+                                _context->CopyResource(source.flowFrames[k].Get(),source.texture.Get());
+                                fenceAttempted=true; WaitFence(); fenceComplete=true;
+                                const auto released=source.mutex->ReleaseSync(0);
+                                source.acquired=false;
+                                if(released!=S_OK) { _poolHealthy=false; throw std::runtime_error("Optical flow source release failed."); }
+                                submitted=false; fenceAttempted=false; fenceComplete=false;
+                            }
+                            submitted=true;
+                            source.flow->Estimate(_context.Get(),source.flowViews[0].Get(),source.flowViews[1].Get());
+                        }
+                        submitted=true; fenceAttempted=false; fenceComplete=false;
+                        source.flow->Synthesize(_context.Get(),phase);
+                        fenceAttempted=true; WaitFence(); fenceComplete=true;
+                        submitted=false; fenceAttempted=false; fenceComplete=false;
+                        source.flowFirst=first; source.flowSecond=second;
+                        source.flowActive=true; source.repeatableFrame=false;
+                        source.scrubPts=std::numeric_limits<int64_t>::min();
+                        continue;
+                    }
+                }
                 const bool exactClock=layers[i].additional.w==1;
-                const bool strictPts=exactClock || layers[i].additional.w==2;
+                const bool strictPts=exactClock || layers[i].additional.w==2 || flowMode;
                 _sources[i]->repeatableFrame=false;
                 const bool canonical=_scrubEnabled && (!_hdrProfile || (_deliveryMode && strictPts)) && !_exportEncoder &&
                     !HasTemporal(times,layers);
@@ -4457,7 +4532,8 @@ __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
     // ABI 23 requires fused 16-bit ordered secondary passes.
     // ABI 24 adds content-addressed advanced SDR grading stages.
     // ABI 25 adds complete grade endpoint groups.
-    return 25;
+    // ABI 26 adds exact CFR optical flow mode and reserved descriptor flags.
+    return 26;
 }
 static int OpenComposite(const wchar_t* const* paths,int count,int width,int height,int profile,void** result,bool transparent=false,const int* rasters=nullptr,
     const int* sourceProfiles=nullptr,int nominalPeak=1000,int sdrWhite=203) noexcept {
