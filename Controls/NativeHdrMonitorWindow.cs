@@ -59,8 +59,7 @@ internal sealed class NativeHdrMonitorView : Grid
     private readonly TextBlock _status = new() { Text = "Waiting for HDR display…", TextWrapping = Avalonia.Media.TextWrapping.Wrap };
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(16) };
     private readonly GpuCompositePlan _plan;
-    private readonly Func<double,GpuCompositePlan>? _planAt;
-    private GpuCompositePlan? _openedPlan, _requestedPlan;
+    private long _scopeEpoch=-1;
     private bool _referencePq;
     private int _displayPeakOverride;
     internal int OutputWidth { get; }
@@ -89,11 +88,11 @@ internal sealed class NativeHdrMonitorView : Grid
 
     internal NativeHdrMonitorView(GpuCompositePlan plan, ColourManagementSettings colour,
         Func<double?> time, bool embedded = false, Func<bool>? externalClock = null,
-        IDisposable? cacheLease = null, Func<double,GpuCompositePlan>? planAt = null,
+        IDisposable? cacheLease = null,
         int width = RenderWidth, int height = RenderHeight)
     {
         _plan = plan; _colour = colour; _time = time; _cacheLease = cacheLease;
-        _planAt=planAt; OutputWidth=width; OutputHeight=height;
+        OutputWidth=width; OutputHeight=height;
         _externalClock = externalClock ?? (() => false);
         RowDefinitions = new RowDefinitions(embedded ? "*" : "*,Auto,200,Auto");
         if (!embedded) Margin = new Thickness(10);
@@ -160,7 +159,6 @@ internal sealed class NativeHdrMonitorView : Grid
             // window to an SDR monitor must not keep a stale HDR display.
             var fps=_plan.Graph.Snapshot.FrameRate.Value;
             var time=Math.Floor(Math.Max(0,next.Value)*fps+1e-6)/fps;
-            ObserveRequestedPlan(time);
             if (!_work.IsCompleted) return;
             if (_last == time && _renderer is not null && !_forceRefresh)
             {
@@ -173,7 +171,7 @@ internal sealed class NativeHdrMonitorView : Grid
         };
     }
 
-    internal bool RequestTime(double time, int generation)
+    internal async Task<bool> RequestTimeAsync(double time, int generation)
     {
         if (_stopping || !IsReady || _time() is null || _host.Handle == IntPtr.Zero)
             return false;
@@ -184,21 +182,13 @@ internal sealed class NativeHdrMonitorView : Grid
             _forceRefresh=true;
             ResetScopeTracking();
         }
-        ObserveRequestedPlan(time);
         if (!_work.IsCompleted) return false;
         if (_last == time && !_forceRefresh) return true;
-        _work=RenderAsync(time,_host.Handle,Interlocked.Read(ref _epoch));
-        return true;
-    }
-
-    private void ObserveRequestedPlan(double time)
-    {
-        var plan=_planAt?.Invoke(time) ?? _plan;
-        if(ReferenceEquals(plan,_requestedPlan))return;
-        _requestedPlan=plan;
-        Interlocked.Increment(ref _epoch);
-        _forceRefresh=true;
-        ResetScopeTracking();
+        var epoch=Interlocked.Read(ref _epoch);
+        _work=RenderAsync(time,_host.Handle,epoch,Stopwatch.GetTimestamp());
+        await _work;
+        return !_stopping && IsReady && _generation==generation &&
+            epoch==Interlocked.Read(ref _epoch) && _last==time && !_forceRefresh;
     }
 
     internal void Invalidate()
@@ -215,7 +205,7 @@ internal sealed class NativeHdrMonitorView : Grid
         IsReady=false;
         Interlocked.Increment(ref _epoch);
         _timer.Stop();
-        _host.IsVisible=false;
+        // Keep the HWND alive until the native task has relinquished it.
         Withdrawn?.Invoke(reason);
         await ShutdownAsync();
     }
@@ -228,7 +218,6 @@ internal sealed class NativeHdrMonitorView : Grid
         IsReady=false;
         Interlocked.Increment(ref _epoch);
         _timer.Stop();
-        _host.IsVisible=false;
         // Yield before observing _work: failure may have originated inside
         // that same task. The failure callback must not await its own task.
         await Task.Yield();
@@ -243,7 +232,7 @@ internal sealed class NativeHdrMonitorView : Grid
         finally
         {
             try { await ReleaseRendererAsync(); }
-            finally { _cacheLease?.Dispose(); }
+            finally { _host.IsVisible=false; _cacheLease?.Dispose(); }
         }
     }
 
@@ -253,6 +242,13 @@ internal sealed class NativeHdrMonitorView : Grid
         _lastScopeTime=double.NaN;
         _lastScopeRequestAt=0;
         _pendingScopeTime=double.NaN;
+        _scopeEpoch=-1;
+        ClearPublishedScopes();
+    }
+
+    private void ClearPublishedScopes()
+    {
+        _lastScopeTime=double.NaN;
         _scopes.Reset();
         ScopesInvalidated?.Invoke();
     }
@@ -265,7 +261,7 @@ internal sealed class NativeHdrMonitorView : Grid
             if (renderer is not null)
             {
                 var epoch=Interlocked.Read(ref _epoch);
-                var poll=_waitingScope;
+                var poll=_waitingScope && _scopeEpoch==epoch;
                 var validate=_lastDisplayCheckAt==0 ||
                     Stopwatch.GetElapsedTime(_lastDisplayCheckAt)>=TimeSpan.FromMilliseconds(250);
                 if(validate) _lastDisplayCheckAt=Stopwatch.GetTimestamp();
@@ -275,11 +271,12 @@ internal sealed class NativeHdrMonitorView : Grid
                 if (!_stopping && sample is not null)
                 {
                     _waitingScope=false;
-                    if(Math.Abs(_last-_pendingScopeTime)<=.25)
+                    if(_scopeEpoch==epoch && Math.Abs(_last-_pendingScopeTime)<=.25)
                     { PublishScopes(sample); _lastScopeTime=_pendingScopeTime; UpdateStatus(); }
+                    else ClearPublishedScopes();
                 }
                 if (_waitingScope && Stopwatch.GetElapsedTime(_lastScopeRequestAt)>TimeSpan.FromMilliseconds(500))
-                { _waitingScope=false; _scopes.Reset(); _lastScopeTime=double.NaN; UpdateStatus(); }
+                { ResetScopeTracking(); UpdateStatus(); }
                 // Re-render a paused frame only on an actual output change.
                 if(result.Changed && !_stopping) _forceRefresh=true;
             }
@@ -287,20 +284,11 @@ internal sealed class NativeHdrMonitorView : Grid
         catch (Exception ex) { await FailAsync(ex); }
     }
 
-    private async Task RenderAsync(double time, IntPtr hwnd, long epoch)
+    private async Task RenderAsync(double time, IntPtr hwnd, long epoch,long deadlineStarted=0)
     {
         try
         {
-            var plan=_planAt?.Invoke(time) ?? _plan;
-            if (!ReferenceEquals(plan,_openedPlan) && _renderer is not null)
-            {
-                // Only one swapchain may own this HWND. Drain the old
-                // renderer before opening the next; never reset audio.
-                ResetScopeTracking();
-                await ReleaseRendererAsync();
-                if (_stopping || epoch!=Interlocked.Read(ref _epoch)) return;
-                _forceRefresh=true;
-            }
+            var plan=_plan;
             var renderer = _renderer;
             if (renderer is null)
             {
@@ -317,14 +305,13 @@ internal sealed class NativeHdrMonitorView : Grid
                     catch { opened.DisposeUnpooled(); throw; }
                 });
                 _renderer = renderer;
-                _openedPlan=plan;
                 if (_stopping || epoch!=Interlocked.Read(ref _epoch)) return;
             }
             var referencePq=_referencePq;
             var displayPeakOverride=_displayPeakOverride;
             var (times, layers) = plan.Evaluate(time);
             var pendingTime=_pendingScopeTime;
-            var pollPrevious=_waitingScope;
+            var pollPrevious=_waitingScope && _scopeEpoch==epoch;
             var requestScopes=_lastScopeRequestAt==0 || _forceRefresh || !double.IsFinite(_last) || Math.Abs(time-_last)>.25 ||
                 Stopwatch.GetElapsedTime(_lastScopeRequestAt)>=TimeSpan.FromMilliseconds(100);
             if(requestScopes) _lastScopeRequestAt=Stopwatch.GetTimestamp();
@@ -335,7 +322,8 @@ internal sealed class NativeHdrMonitorView : Grid
                 renderer.RequestScopes(requestScopes);
                 if (renderer.Render(times, layers, 0, out _) == NativeGpuCompositor.FrameStatus.Busy)
                     return (Presented: false, Sample: (ColorScopeSample?)null, Prior:prior);
-                if (epoch != Interlocked.Read(ref _epoch))
+                if (epoch != Interlocked.Read(ref _epoch) ||
+                    (deadlineStarted!=0 && Stopwatch.GetElapsedTime(deadlineStarted).TotalSeconds>2/plan.Graph.Snapshot.FramesPerSecond))
                 {
                     renderer.DiscardFrame(0);
                     return (Presented:false,Sample:(ColorScopeSample?)null,Prior:prior);
@@ -361,11 +349,11 @@ internal sealed class NativeHdrMonitorView : Grid
                 if (result.Sample is { } sample) { PublishScopes(sample); _lastScopeTime=time; }
                 else
                 {
-                    if(requestScopes) { _waitingScope=true; _pendingScopeTime=time; }
+                    if(requestScopes) { _waitingScope=true; _pendingScopeTime=time; _scopeEpoch=epoch; }
                     if (result.Prior is { } prior && Math.Abs(time-pendingTime)<=.25)
                     { PublishScopes(prior); _lastScopeTime=pendingTime; }
                     else if(!double.IsFinite(_lastScopeTime) || Math.Abs(time-_lastScopeTime)>.25)
-                    { _scopes.Reset(); _lastScopeTime=double.NaN; }
+                    { ClearPublishedScopes(); }
                 }
                 UpdateStatus();
             }
@@ -381,7 +369,6 @@ internal sealed class NativeHdrMonitorView : Grid
     {
         var renderer=_renderer;
         _renderer=null;
-        _openedPlan=null;
         if(renderer is not null) await Task.Run(renderer.DisposeUnpooled);
     }
 
@@ -394,7 +381,7 @@ internal sealed class NativeHdrMonitorView : Grid
     private Task FailAsync(Exception ex)
     {
         if (_stopping) return Task.CompletedTask;
-        _scopes.Reset();
+        ResetScopeTracking();
         _status.Text = "Native HDR unavailable: " + ex.Message;
         // The current render/check task must finish before retirement.
         _ = WithdrawAsync(ex.Message);
