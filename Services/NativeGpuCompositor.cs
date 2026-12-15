@@ -28,7 +28,10 @@ internal sealed class NativeGpuCompositor : IDisposable
     }
     internal void OpenHdrWindow(IntPtr window, int peak, int cll, int fall) => _api.OpenHdrWindow(_handle,window,peak,cll,fall);
     internal bool ValidateHdrDisplay() => _api.ValidateHdrDisplay(_handle);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate int HdrMayPresent();
     internal bool PresentHdr(int slot) => _api.PresentHdr(_handle,slot);
+    internal bool PresentHdrChecked(int slot,HdrMayPresent valid) => _api.PresentHdrChecked(_handle,slot,valid);
     internal void SetHdrDisplayPolicy(bool referencePq,int peak) => _api.SetHdrDisplayPolicy(_handle,referencePq,peak);
     internal void RequestScopes(bool enabled) => _api.RequestScopes(_handle, enabled);
     internal ColorScopeSample? ReadScopes()
@@ -487,6 +490,9 @@ internal sealed class NativeGpuCompositor : IDisposable
         private readonly HdrWindowDelegate? _hdrWindow;
         private readonly HdrPresentDelegate? _hdrPresent;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int HdrPresentCheckedDelegate(IntPtr handle,int slot,HdrMayPresent valid);
+        private readonly HdrPresentCheckedDelegate? _hdrPresentChecked;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate int HdrDisplayPolicyDelegate(IntPtr handle,int referencePq,int peak);
         private readonly HdrDisplayPolicyDelegate? _hdrDisplayPolicy;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -739,6 +745,8 @@ internal sealed class NativeGpuCompositor : IDisposable
                 _hdrWindow=Marshal.GetDelegateForFunctionPointer<HdrWindowDelegate>(hdrWindow);
                 _hdrPresent=Marshal.GetDelegateForFunctionPointer<HdrPresentDelegate>(hdrPresent);
             }
+            if(NativeLibrary.TryGetExport(dll,"cv_composite_hdr_present_checked",out var checkedPresent))
+                _hdrPresentChecked=Marshal.GetDelegateForFunctionPointer<HdrPresentCheckedDelegate>(checkedPresent);
             if(NativeLibrary.TryGetExport(dll,"cv_composite_hdr_display_policy",out var hdrDisplayPolicy))
                 _hdrDisplayPolicy=Marshal.GetDelegateForFunctionPointer<HdrDisplayPolicyDelegate>(hdrDisplayPolicy);
             _frame = Get<FrameDelegate>("cv_composite_render");
@@ -921,6 +929,15 @@ internal sealed class NativeGpuCompositor : IDisposable
             var status=_hdrPresent?.Invoke(handle,slot) ?? -1;
             if(status==1) return false;
             if(status!=0) throw new InvalidOperationException("Native HDR presentation failed: "+Error(handle));
+            return true;
+        }
+        public bool PresentHdrChecked(IntPtr handle,int slot,HdrMayPresent valid)
+        {
+            if(_hdrPresentChecked is null)throw new NotSupportedException("Rebuild native HDR DLL for checked presentation.");
+            var status=_hdrPresentChecked(handle,slot,valid);
+            GC.KeepAlive(valid);
+            if(status==1)return false;
+            if(status!=0)throw new InvalidOperationException("Native HDR presentation failed: "+Error(handle));
             return true;
         }
         public int Open(IntPtr paths, int count, int width, int height, int hdrProfile,
