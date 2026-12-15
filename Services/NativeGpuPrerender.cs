@@ -57,7 +57,8 @@ internal static class NativeGpuPrerender
         // Admit only static original video; other HDR content stays live.
         if (slice.Clips.Any(c => c.IsAudio || c.IsStillImage || c.IsAdjustmentLayer ||
             c.NestedSequence is not null || c.PreviewVideoPath is not null ||
-            c.PreviewIntermediate is not null || c.TimeRemap.Enabled ||
+            c.PreviewIntermediate is not null ||
+            (c.TimeRemap.Enabled && (!GpuOpticalFlowTiming.Enabled || c.TimeRemap.FrameInterpolation!=TimeRemapInterpolation.OpticalFlow)) ||
             c.StableVideoClock || c.Keyframes.Count != 0 ||
             c.Effects.Grade is { Enabled: true, IsNeutral: false } ||
             c.Effects.EffectPreset is not (ClipEffectPreset.None or ClipEffectPreset.Grayscale) ||
@@ -214,6 +215,7 @@ internal static class NativeGpuPrerender
         foreach (var c in slice.Clips)
         {
             if (c.IsAudio || c.IsStillImage || c.NestedSequence is not null ||
+                (c.TimeRemap.Enabled && (!GpuOpticalFlowTiming.Enabled || c.TimeRemap.FrameInterpolation!=TimeRemapInterpolation.OpticalFlow)) ||
                 !string.IsNullOrEmpty(c.PreviewVideoPath) ||
                 (!c.IsAdjustmentLayer && (c.SourcePath.StartsWith(@"\\", StringComparison.Ordinal) ||
                     !NativeGpuExportService.IsFrameAligned(c.SourceIn, slice.FrameRate))) ||
