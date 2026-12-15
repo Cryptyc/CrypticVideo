@@ -230,6 +230,18 @@ public partial class MainWindow : Window
         _compositePlayer.GpuFrameDeadlineDue += (generation, time, deadline) =>
             Dispatcher.UIThread.InvokeAsync<Task<bool>>(() =>
                 PresentGpuFirstFrameAsync(generation, time, deadline)).GetTask().Unwrap();
+        _compositePlayer.RollingSoftwareFrameSkipped += (generation,time) =>
+            Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                if(_closing || !_playingRequested || generation!=_activePlaybackGeneration ||
+                    generation!=_compositePlayer.Generation || _activePlaybackRevision!=_revision ||
+                    _embeddedHdr is not {} hdr || hdr.Covers(time))return;
+                hdr.HideForSoftware(time);
+                _project.PlayheadSeconds=time;
+                ObserveVoiceoverPlaybackFrame(time);
+                Timeline.ShowPlayhead();
+                UpdateTimecode();
+            }).GetTask();
         _compositePlayer.SegmentFinished += (generation, end) =>
             Dispatcher.UIThread.Post(() => OnSegmentFinished(generation, end));
         _compositePlayer.PlaybackFailed += (generation, message) =>
