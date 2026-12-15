@@ -17,6 +17,76 @@ internal static class NativePrerenderP1Checks
             SequenceSettings.Default with { Width = 1920, Height = 1080, FrameRate = rate });
     }
 
+    private static async Task CheckReservationQuarantineAsync()
+    {
+        // Exercise isolated scheduler instances so fault injection cannot
+        // poison the real GPU smoke tests later in the process.
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var faulted = new GpuWorkloadAdmission();
+        var broken = faulted.TryBeginPreviewPreparation() ??
+            throw new InvalidOperationException("Missing reservation.");
+        bool closeFaulted = false;
+        try
+        {
+            await broken.RetireAsync(() => Task.FromException(new IOException("Injected reservation close failure")));
+        }
+        catch (IOException) { closeFaulted = true; }
+        if (!closeFaulted || !broken.IsQuarantined || faulted.NativeGpuAllowed ||
+            faulted.TryBeginPreviewPreparation() is not null)
+            throw new InvalidOperationException("Failed reservation close was not quarantined.");
+        bool rejected = false;
+        try { faulted.RequireNativeGpu(); }
+        catch (NotSupportedException) { rejected = true; }
+        if (!rejected) throw new InvalidOperationException("Quarantine accepted a native allocation.");
+        foreach (var work in new[] { GpuWorkloadAdmission.Work.ExplicitRender,
+            GpuWorkloadAdmission.Work.Proxy, GpuWorkloadAdmission.Work.Cache })
+        {
+            using var software = await faulted.AcquireAsync(work, timeout.Token);
+        }
+        using (faulted.BeginExport()) { }
+
+        var stalled = new GpuWorkloadAdmission();
+        var owner = stalled.TryBeginPreviewPreparation() ??
+            throw new InvalidOperationException("Missing stalled reservation.");
+        var closeGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var closing = owner.RetireAsync(() => closeGate.Task);
+        try
+        {
+            var explicitRender = stalled.AcquireAsync(GpuWorkloadAdmission.Work.ExplicitRender, timeout.Token);
+            if (explicitRender.IsCompleted || !stalled.NativeGpuAllowed)
+                throw new InvalidOperationException("Unretired reservation released before its recovery deadline.");
+            using var software = await explicitRender;
+            if (closing.IsCompleted || !owner.IsQuarantined || stalled.NativeGpuAllowed ||
+                stalled.TryBeginPreviewPreparation() is not null)
+                throw new InvalidOperationException("Stalled close did not allow software-only recovery.");
+        }
+        finally
+        {
+            closeGate.TrySetResult();
+            await closing;
+        }
+        if (stalled.NativeGpuAllowed || stalled.TryBeginPreviewPreparation() is not null)
+            throw new InvalidOperationException("Late close incorrectly cleared process-lifetime quarantine.");
+
+        // Successful close keeps normal GPU eligibility and releases only
+        // after acknowledgement, not after cancellation/close initiation.
+        var healthy = new GpuWorkloadAdmission();
+        var normal = healthy.TryBeginPreviewPreparation() ??
+            throw new InvalidOperationException("Missing normal reservation.");
+        var normalGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var normalClose = normal.RetireAsync(() => normalGate.Task);
+        var pending = healthy.AcquireAsync(GpuWorkloadAdmission.Work.Proxy, timeout.Token);
+        if (pending.IsCompleted || healthy.TryBeginPreviewPreparation() is not null)
+            throw new InvalidOperationException("Normal reservation released prematurely.");
+        normalGate.TrySetResult();
+        await normalClose;
+        using (var proxy = await pending) { }
+        using var next = healthy.TryBeginPreviewPreparation() ??
+            throw new InvalidOperationException("Successful close failed to restore native admission.");
+        if (!healthy.NativeGpuAllowed)
+            throw new InvalidOperationException("Successful retirement quarantined a healthy scheduler.");
+    }
+
     private sealed class LeaseProbe : IDisposable
     {
         internal bool Disposed;
@@ -64,6 +134,7 @@ internal static class NativePrerenderP1Checks
             if (admission.TryBeginPreviewPreparation() is not null)
                 throw new InvalidOperationException("Lookahead bypassed admitted explicit render.");
         }
+        CheckReservationQuarantineAsync().GetAwaiter().GetResult();
         var scene = Scene("original.mp4");
         var original = scene.Clips[0];
         var window = ClipIntermediateRender.Plan(scene, "selected", .4, 10);
