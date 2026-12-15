@@ -89,7 +89,7 @@ internal static class NativeGpuPrerender
         // room for two bounded payloads and do not let cache pruning see
         // those staging files as completed tiles.
         var bitrate = Math.Clamp((int)(segment.Width * (long)segment.Height * 30 / 1000), 8000, 120000);
-        var budget = maximum / 2;
+        var (budget,scratch)=HdrTileBudget(maximum,segment.Width,segment.Height,segment.FrameCount);
         if (budget < Math.Max(1024 * 1024, bitrate * 1000L / 8 * canonical.DurationSeconds * 2))
             throw new IOException("Insufficient staging budget for HDR intermediate.");
         var folder = Path.Combine(Path.GetDirectoryName(destination)!, ".hdr-" + Guid.NewGuid().ToString("N"));
@@ -105,7 +105,7 @@ internal static class NativeGpuPrerender
             {
                 if(candidate is null)throw new NotSupportedException("Canonical HDR graph requires software preparation.");
                 await NativeGpuExportService.RenderAsync(candidate, settings, null, token,
-                    maximumVideoBytes: budget).ConfigureAwait(false);
+                    maximumVideoBytes: budget,maximumParityScratchBytes:scratch).ConfigureAwait(false);
             }
             catch(Exception ex) when(ex is NotSupportedException or InvalidOperationException or
                 IOException or InvalidDataException or UnauthorizedAccessException or TimeoutException or ArgumentException or
@@ -114,7 +114,7 @@ internal static class NativeGpuPrerender
                 token.ThrowIfCancellationRequested();
                 DiagnosticsLog.LogIgnored("HDR tile native fallback",ex);
                 if(File.Exists(staged))File.Delete(staged);
-                await RenderSoftwareHdrTileAsync(canonical,settings with {Mode=ExportEncoderMode.SoftwareOnly},staged,budget,token).ConfigureAwait(false);
+                await RenderSoftwareHdrTileAsync(canonical,settings with {Mode=ExportEncoderMode.SoftwareOnly},staged,budget,scratch,token).ConfigureAwait(false);
                 codec="hevc-main10-software";
             }
             token.ThrowIfCancellationRequested();
@@ -136,8 +136,19 @@ internal static class NativeGpuPrerender
     // may be normalized to the native original-stack representation.
     // Software fallback stays HDR and carries a distinct manifest codec.
     // Never publish an SDR BGRA cache under an HDR identity.
+    // Both native encoder and mux files may coexist with the full-resolution
+    // validation spool. Reserve their worst-case aggregate before encoding.
+    internal static (long Payload,long Scratch) HdrTileBudget(long maximum,int width,int height,int frames)
+    {
+        var scratch=NativeGpuExportService.ParityScratchBytes(width,height,
+            Math.Min(frames,NativeGpuExportService.MaximumParitySamples),hdr:true);
+        if(maximum<scratch+2L*1024*1024)
+            throw new IOException("Insufficient HDR tile allowance for parity scratch and encoded payloads.");
+        return ((maximum-scratch)/2,scratch);
+    }
+
     private static async Task RenderSoftwareHdrTileAsync(RenderSequence sequence,ExportSettings settings,
-        string destination,long budget,CancellationToken token)
+        string destination,long budget,long scratch,CancellationToken token)
     {
         var script=destination+".filter";
         try
@@ -185,7 +196,7 @@ internal static class NativeGpuPrerender
                     .Select(i=>i*(count-1)/Math.Max(1,Math.Min(12,count)-1)).Distinct().ToArray();
             }
             await NativeGpuExportService.ValidateParityAsync(sequence,settings,destination,script,
-                samples,token).ConfigureAwait(false);
+                samples,token,scratch).ConfigureAwait(false);
         }
         finally {if(File.Exists(script))File.Delete(script);}
     }
