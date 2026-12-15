@@ -229,7 +229,7 @@ internal static class NativeGpuPrerender
                 c.VideoFadeIn != 0 || c.VideoFadeOut != 0 ||
                 c.Keyframes.Count != 0 ||
                 (c.SoftwareEffectStack ?? c.Effects.EffectStack)?.Any(e => e.Enabled &&
-                    (StackEffectRules.HasParameterKeys(e) || (StackEffectRules.IsTemporal(e.Kind) &&
+                    ((StackEffectRules.HasParameterKeys(e) && e.Kind!=StackEffectKind.OpticalFlowMotionBlur) || (StackEffectRules.IsTemporal(e.Kind) &&
                         !(flowOnlyHistory && e.Kind==StackEffectKind.OpticalFlowMotionBlur)) ||
                         e.Kind is StackEffectKind.FilmGrain or StackEffectKind.AnimatedFilmGrain)) == true ||
                 c.ColourInfo is { } colour && (colour.Profile != VideoColourSpace.Rec709 ||
