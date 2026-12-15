@@ -302,11 +302,20 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                             // The native compositor owns all GPU surfaces. A
                             // false result means the bounded GPU pool was busy;
                             // count this as a drop without delaying audio.
-                            var native = GpuFrameDue;
-                            if (native is not null &&
-                                await native(generation, frame.TimelineTime))
-                                shownFrames++;
+                            var timed=GpuFrameDeadlineDue;
+                            var native=GpuFrameDue;
+                            // Convert the remaining audio-clock allowance to
+                            // a monotonic deadline before dispatching to UI.
+                            var remaining=due+Math.Min(.095,2/rate.Value)-Elapsed();
+                            var deadline=Stopwatch.GetTimestamp()+
+                                (long)(Math.Max(0,remaining)*Stopwatch.Frequency);
+                            bool presented=timed is not null
+                                ? remaining>0 && await timed(generation,frame.TimelineTime,deadline)
+                                : native is not null && await native(generation,frame.TimelineTime);
+                            if(generation!=Generation)return;
+                            if(presented)shownFrames++;
                             else droppedFrames++;
+                            late=Math.Max(late,Elapsed()-due);
                         }
                         else
                         {
