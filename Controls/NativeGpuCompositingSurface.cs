@@ -152,7 +152,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             // active compositor transfers its matching decoder leases.
             if (BeforeLookaheadOpenForTest is { } beforeOpen)
                 await beforeOpen(attempt.Token);
-            warm = await Task.Run(() =>
+            warm = await Task.Run(async () =>
             {
                 attempt.Token.ThrowIfCancellationRequested();
                 using var leases = new IntermediateDependencies(paths, attempt.Token);
@@ -174,7 +174,7 @@ internal sealed class NativeGpuCompositingSurface : Control
                 }
                 catch
                 {
-                    session.DisposeUnpooled();
+                    await admission.RetireAsync(() => Task.Run(session.DisposeUnpooled));
                     throw;
                 }
             }, attempt.Token);
@@ -195,17 +195,21 @@ internal sealed class NativeGpuCompositingSurface : Control
                 warm = null;
             }
         }
-        catch (OperationCanceledException) when (attempt.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (attempt.IsCancellationRequested && !admission.IsQuarantined) { }
         catch (Exception ex)
         {
+            // Do not treat a failed native close as a normal open failure.
+            if (admission.IsQuarantined) throw;
             if (generation == _generation)
                 _warmRetryAt = Stopwatch.GetTimestamp() + Stopwatch.Frequency / 2;
             DiagnosticsLog.LogIgnored("Rolling decoder lookahead", ex);
         }
         finally
         {
-            if (warm is not null) await Task.Run(warm.DisposeUnpooled);
-            if (!ReferenceEquals(_preparedAdmission, admission)) admission.Dispose();
+            if (warm is not null)
+                await admission.RetireAsync(() => Task.Run(warm.DisposeUnpooled));
+            if (!ReferenceEquals(_preparedAdmission, admission) && !admission.IsQuarantined)
+                admission.Dispose();
         }
     }
 
@@ -218,13 +222,24 @@ internal sealed class NativeGpuCompositingSurface : Control
         // Keep admission until close succeeds; a failed close fails closed.
         var beforeClose = BeforeReservationCloseForTest;
         Volatile.Write(ref _transferRetirementStarted, Stopwatch.GetTimestamp());
-        var cleanup = Task.Run(async () =>
+        var cleanup = RetireReservationAsync(prepared, admission, beforeClose);
+        Volatile.Write(ref _transferRetirement, cleanup);
+    }
+
+    private static Task RetireReservationAsync(NativeGpuCompositor? prepared,
+        GpuWorkloadAdmission.PreviewPreparation? admission, Func<Task>? beforeClose = null)
+    {
+        if (admission is null)
+        {
+            if (prepared is not null)
+                throw new InvalidOperationException("Native reservation has no admission owner.");
+            return Task.CompletedTask;
+        }
+        return admission.RetireAsync(() => Task.Run(async () =>
         {
             if (beforeClose is not null) await beforeClose();
             prepared?.DisposeUnpooled();
-            admission?.Dispose();
-        });
-        Volatile.Write(ref _transferRetirement, cleanup);
+        }));
     }
 
     private void RetirePreparedLookahead()
@@ -240,13 +255,10 @@ internal sealed class NativeGpuCompositingSurface : Control
         _warmTask = RetireAsync();
         async Task RetireAsync()
         {
-            try
-            {
-                try { await previous; }
-                catch (Exception ex) { DiagnosticsLog.LogIgnored("Previous decoder preparation", ex); }
-                if (stale is not null) await Task.Run(stale.DisposeUnpooled);
-            }
-            finally { admission?.Dispose(); }
+            // Join preparation before retiring, but never discard a fault.
+            // A published reservation is normally backed by a completed task.
+            await previous;
+            await RetireReservationAsync(stale, admission, BeforeReservationCloseForTest);
         }
     }
     private Task _worker = Task.CompletedTask;
@@ -437,6 +449,11 @@ internal sealed class NativeGpuCompositingSurface : Control
         _watchdog.Tick += (_, _) =>
         {
             if (!_ready) return;
+            if (GpuWorkloadAdmission.Shared.NativeQuarantineReason is { } reason)
+            {
+                Fail("Native GPU reservation quarantined: " + reason);
+                return;
+            }
             if (_rendering && _renderStarted != 0 &&
                 Stopwatch.GetElapsedTime(_renderStarted) >= TimeSpan.FromSeconds(5))
             {
@@ -657,6 +674,12 @@ internal sealed class NativeGpuCompositingSurface : Control
             Unsupported("A previous GPU session has not retired. Software preview remains active.");
             return false;
         }
+        if (!GpuWorkloadAdmission.Shared.NativeGpuAllowed)
+        {
+            Unsupported("Native GPU work quarantined until editor restart: " +
+                GpuWorkloadAdmission.Shared.NativeQuarantineReason);
+            return false;
+        }
         if (!OperatingSystem.IsWindows() || !NativeGpuDecoder.IsInstalled)
         {
             Unsupported("Native GPU compositor requires the optional Windows " +
@@ -824,6 +847,11 @@ internal sealed class NativeGpuCompositingSurface : Control
         if (!_ready || plan is null || compositor is null ||
             !double.IsFinite(timelineTime) || timelineTime < 0)
             return false;
+        if (!GpuWorkloadAdmission.Shared.NativeGpuAllowed)
+        {
+            Fail("Native GPU work quarantined until editor restart.");
+            return false;
+        }
         var rolling = RollingPlan;
         if (rolling is not null)
         {
@@ -1374,7 +1402,8 @@ internal sealed class NativeGpuCompositingSurface : Control
         finally { cancellation?.Dispose(); }
         var reserved = _preparedLookahead;
         _preparedLookahead = null;
-        if (reserved is not null) await Task.Run(reserved.DisposeUnpooled);
+        if (reserved is not null)
+            throw new InvalidOperationException("Unretired reservation survived preparation drain.");
         try { await _worker; }
         catch (Exception ex)
         {
