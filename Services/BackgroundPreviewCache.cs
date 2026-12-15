@@ -725,7 +725,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
         TryGetCore(sequence, time, true, width, out segment, out frameOffset);
 
     private bool TryGetCore(RenderSequence sequence, double time, bool manualOnly,
-        int width, out Segment? segment, out int frameOffset)
+        int width, out Segment? segment, out int frameOffset, bool hdrInspection = false)
     {
         segment = null;
         frameOffset = 0;
@@ -748,7 +748,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
                     (width == 960 ? _known : _inspection).TryGetValue(index, out var found) &&
                     found.Manual)
                 {
-                    if (Ready(found)) { if (!found.HdrNativeInspection) published = found; }
+                    if (Ready(found)) { if (found.HdrNativeInspection == hdrInspection) published = found; }
                     else QueueMissingLocked(found);
                 }
             }
@@ -833,6 +833,48 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 generation == _manualGeneration && contentRevision == _manualContentRevision &&
                 tiles.Count != 0 && tiles.All(s => s.NativePlayback &&
                     CurrentSegmentLocked(s) && Ready(s));
+    }
+
+    internal Segment[] HdrInspectionTiles(RenderSequence sequence, out long generation, out long revision)
+    {
+        generation = ManualGeneration;
+        revision = ManualContentRevision;
+        var total = TotalFrames(sequence);
+        var ranges = ManualRanges.OrderBy(r => r.FirstFrame).ToArray();
+        if (!NativeGpuPrerender.HdrEnabled || total <= 0 ||
+            total > SegmentFrames * GpuCompositePlan.MaximumVideoSources ||
+            Math.Abs(sequence.Settings.AspectRatio - 16d / 9d) > .001 ||
+            !NativeGpuExportService.IsFrameAligned(sequence.DurationSeconds, sequence.FrameRate))
+            return Array.Empty<Segment>();
+        // Until HDR rolling handoffs are qualified, only use a complete,
+        // contiguous sequence of explicitly requested HDR tiles.
+        var cursor = 0;
+        foreach (var range in ranges)
+        {
+            if (range.FirstFrame != cursor || range.Width <= 960) return Array.Empty<Segment>();
+            cursor = range.EndFrame;
+        }
+        if (cursor != total) return Array.Empty<Segment>();
+        var result = new List<Segment>();
+        for (var frame = 0; frame < total; frame += SegmentFrames)
+        {
+            var owner = ranges.FirstOrDefault(r => r.FirstFrame <= frame && r.EndFrame > frame);
+            if (owner is null || !TryGetCore(sequence, frame / sequence.FramesPerSecond, true,
+                owner.Width, out var tile, out var offset, hdrInspection: true) ||
+                tile is null || offset != 0 || tile.StartFrame != frame ||
+                tile.FrameCount != Math.Min(SegmentFrames, total - frame))
+                return Array.Empty<Segment>();
+            result.Add(tile);
+        }
+        return HdrInspectionCurrent(generation, revision, result) ? result.ToArray() : Array.Empty<Segment>();
+    }
+
+    internal bool HdrInspectionCurrent(long generation, long revision, IReadOnlyList<Segment> tiles)
+    {
+        lock (_gate)
+            return _enabled && !_disposed && !_clearing && !_manualViewerBypass &&
+                generation == _manualGeneration && revision == _manualContentRevision &&
+                tiles.Count != 0 && tiles.All(s => s.HdrNativeInspection && CurrentSegmentLocked(s) && Ready(s));
     }
 
     public double SecondsUntilNextReady(RenderSequence sequence,
