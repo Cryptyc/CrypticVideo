@@ -14,7 +14,7 @@ public:
     static constexpr UINT Tile = 8;
     static constexpr UINT MaxWidth = 4096, MaxHeight = 2160;
     static constexpr unsigned long long RequiredBytes(UINT w, UINT h) noexcept {
-        return 16ull*w*h + 32ull*((w+Tile-1)/Tile)*((h+Tile-1)/Tile);
+        return 16ull + 16ull*w*h + 32ull*((w+Tile-1)/Tile)*((h+Tile-1)/Tile);
     }
     GpuOpticalFlow(ID3D11Device* device, UINT width, UINT height);
     GpuOpticalFlow(const GpuOpticalFlow&) = delete;
@@ -51,10 +51,10 @@ private:
     Surface Allocate(UINT,UINT);
     Ptr<ID3D11Device> device_;
     UINT width_, height_, gridWidth_, gridHeight_;
-    Ptr<ID3D11ComputeShader> estimate_, synthesize_;
+    Ptr<ID3D11ComputeShader> estimate_, classify_, synthesize_;
     Ptr<ID3D11Buffer> constants_;
     Ptr<ID3D11SamplerState> sampler_;
     Ptr<ID3D11ShaderResourceView> first_, second_;
-    Surface forward_, backward_, output_;
+    Surface forward_, backward_, cut_, output_;
     bool ready_=false, outputReady_=false;
 };
