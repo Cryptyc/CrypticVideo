@@ -37,6 +37,8 @@ public:
     void AccumulateExposure(ID3D11DeviceContext*,ID3D11ShaderResourceView*,bool crossedCut,bool forceReset);
     void FinishExposure(ID3D11DeviceContext*);
     void ResetExposureOnCut(ID3D11DeviceContext*);
+    void QueueCutReadback(ID3D11DeviceContext*);
+    bool ReadCutAfterFence(ID3D11DeviceContext*);
     static constexpr unsigned long long EndpointBytes(UINT w,UINT h) noexcept {return 32ull*w*h;}
     bool HasEndpointStorage() const noexcept {return !!saved_.texture && !!mixed_.texture;}
     void SaveEndpoint(ID3D11DeviceContext*,ID3D11ShaderResourceView*);
@@ -67,6 +69,7 @@ private:
     UINT width_, height_, gridWidth_, gridHeight_, profile_;
     Ptr<ID3D11ComputeShader> downsample_, estimate_, refine_, classify_, synthesize_, accumulate_, finish_, reset_, copy_, mix_;
     Ptr<ID3D11Buffer> constants_;
+    Ptr<ID3D11Texture2D> cutReadback_;
     Ptr<ID3D11SamplerState> sampler_;
     Ptr<ID3D11ShaderResourceView> first_, second_;
     Surface forward_, backward_, cut_, output_;
