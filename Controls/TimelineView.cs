@@ -287,9 +287,6 @@ public partial class TimelineView : Control
                         clip.IsAudio ? _green : _blue,
                     _selected.Contains(clip.Id) ? _selectedClipPen : _borderPen, rect, 5, 5);
 
-                var focus = XAt(Project.PlayheadSeconds);
-                if (focus < viewLeft || focus > viewRight) focus = (viewLeft + viewRight) / 2;
-                MediaCache?.SetRequestPriority(Math.Abs(focus - Math.Clamp(focus, x, Math.Max(x, endX))));
                 var asset = clip.MediaId is { } mediaId &&
                     mediaById.TryGetValue(mediaId, out var found) ? found : null;
                 // Filmstrips and waveforms are clipped to their owning clip.
@@ -481,6 +478,13 @@ public partial class TimelineView : Control
 
     }
 
+    private double MediaDistance(double from, double to, double left, double right)
+    {
+        var focus = XAt(Project?.PlayheadSeconds ?? 0);
+        if (focus < left || focus > right) focus = (left + right) / 2;
+        return Math.Abs(focus - Math.Clamp(focus, from, Math.Max(from, to)));
+    }
+
     private void DrawFirstThumbnail(DrawingContext context, TimelineClip clip,
         MediaAsset asset, double clipY, double viewportLeft, double viewportRight)
     {
@@ -492,6 +496,7 @@ public partial class TimelineView : Control
         // middle of a long clip is visible.
         if (clipX < viewportLeft || clipX >= viewportRight || clipWidth < 2)
             return;
+        MediaCache.SetRequestPriority(MediaDistance(clipX, clipX, viewportLeft, viewportRight));
         var thumbnail = MediaCache.GetVideoFrame(
             asset, clip.SourceIn, ProxyVideoLookup?.Invoke(asset));
         if (thumbnail is null) return;
@@ -529,6 +534,9 @@ public partial class TimelineView : Control
                  t < (visibleTo - clipX) / Pps; t += step)
             {
                 var sourceTime = clip.SourceAt(t);
+                var tileX = clipX + t * Pps;
+                MediaCache.SetRequestPriority(MediaDistance(tileX,
+                    Math.Min(visibleTo, tileX + step * Pps), viewportLeft, viewportRight));
                 var tile = MediaCache.GetVideoFrame(asset,
                     Math.Clamp(sourceTime, 0,
                         Math.Max(0, asset.DurationSeconds - .001)), proxy);
@@ -555,8 +563,13 @@ public partial class TimelineView : Control
         var proxyPath = ProxyVideoLookup?.Invoke(asset);
         for (var tile = firstTile; tile < lastTile; tile++)
         {
-            var frames = MediaCache.GetVideo(asset,
-                tile / TimelineMediaDecoder.ThumbnailsPerChunk, proxyPath);
+            var chunk = tile / TimelineMediaDecoder.ThumbnailsPerChunk;
+            var chunkFrom = Math.Max(visibleFrom, XAt(clip.Start + chunk *
+                TimelineMediaDecoder.VideoChunkSeconds - clip.SourceIn));
+            var chunkTo = Math.Min(visibleTo, XAt(clip.Start + (chunk + 1) *
+                TimelineMediaDecoder.VideoChunkSeconds - clip.SourceIn));
+            MediaCache.SetRequestPriority(MediaDistance(chunkFrom, chunkTo, viewportLeft, viewportRight));
+            var frames = MediaCache.GetVideo(asset, chunk, proxyPath);
             var index = tile % TimelineMediaDecoder.ThumbnailsPerChunk;
             if (frames is null || index >= frames.Count) continue;
 
@@ -594,7 +607,7 @@ public partial class TimelineView : Control
         // footprint preserves narrow transients when zoomed out (also for
         // monotonic reverse/ramped source mappings). One path per clip
         // replaces hundreds of independent drawing commands.
-        var chunks = new Dictionary<int, WaveformPeakPyramid?>();
+        var chunks = new Dictionary<int, (WaveformPeakPyramid? Peaks, double Priority)>();
         var geometry = new StreamGeometry();
         using (var path = geometry.Open())
         {
@@ -614,11 +627,18 @@ public partial class TimelineView : Control
                 {
                     var origin = chunk * (double)TimelineMediaDecoder.WaveformChunkSeconds;
                     if (origin >= asset.DurationSeconds) break;
-                    if (!chunks.TryGetValue(chunk, out var peaks))
+                    var distance = !clip.TimeRemap.Enabled
+                        ? MediaDistance(Math.Max(fromX, XAt(clip.Start + origin - clip.SourceIn)),
+                            Math.Min(toX, XAt(clip.Start + origin + TimelineMediaDecoder.WaveformChunkSeconds - clip.SourceIn)),
+                            viewportLeft, viewportRight)
+                        : MediaDistance(x, Math.Min(toX, x + 2), viewportLeft, viewportRight);
+                    if (!chunks.TryGetValue(chunk, out var requested) || distance < requested.Priority)
                     {
-                        peaks = MediaCache.GetAudioPyramid(asset, chunk);
-                        chunks.Add(chunk, peaks);
+                        MediaCache.SetRequestPriority(distance);
+                        requested = (MediaCache.GetAudioPyramid(asset, chunk), distance);
+                        chunks[chunk] = requested;
                     }
+                    var peaks = requested.Peaks;
                     if (peaks is null || peaks.Count == 0) continue;
                     var begin = (int)Math.Floor(Math.Max(0, low - origin) *
                         TimelineMediaDecoder.PeaksPerSecond);

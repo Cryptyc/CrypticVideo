@@ -69,7 +69,7 @@ if (args.Length > 0 && args[0] == "--timeline-vfr-smoke")
     {
         if (args.Length != 2) throw new ArgumentException("Usage: --timeline-vfr-smoke <generated sparse VFR fixture>");
         await TimelineVfrSmoke.RunAsync(args[1]);
-        Console.WriteLine("PASS real VFR floor, adjacent stepping, verified decode and generation isolation");
+        Console.WriteLine("PASS real VFR floor, adjacent stepping and verified decode reuse");
     }
     catch (Exception ex) { Console.Error.WriteLine(ex); Environment.ExitCode = 1; }
     return;

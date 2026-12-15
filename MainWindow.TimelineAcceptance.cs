@@ -90,9 +90,15 @@ public partial class MainWindow
                 EndTimelineScrub();
             }
             var profiler = RendererProfiler.Capture();
+            var laneSamples = profiler.Stages.FirstOrDefault(stage =>
+                stage.Stage == "Timeline lane render recording ms")?.TotalSamples ?? 0;
+            // A report with no lane recordings or missing preview submissions
+            // cannot be mistaken for a successful UI acceptance run.
             return JsonSerializer.Serialize(new
             {
                 ClipCount = project.Clips.Count, CompletedSeeks = completed, RequestedSeeks = seeks.Count,
+                LaneRecordingSamples = laneSamples,
+                ValidRun = laneSamples > 0 && completed == seeks.Count,
                 ScrollDispatcherMs = scroll, Seeks = seeks, Profiler = profiler,
                 Scope = "Actual UI recording and submission; polling adds latency, not monitor scanout FPS. Run separately with GPU FX enabled/disabled."
             }, new JsonSerializerOptions { WriteIndented = true });

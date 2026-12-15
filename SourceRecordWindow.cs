@@ -169,8 +169,8 @@ internal sealed class SourceRecordWindow : Window
             b.Click += (_, _) => action();
             markRow.Children.Add(b);
         }
-        Mark("Set source In", () => _sourceIn.Text = SourceMark(MarkingTime()));
-        Mark("Set source Out", () => _sourceOut.Text = SourceMark(MarkingTime()));
+        Mark("Set source In", () => { if (TryMarkingTime(out var time)) _sourceIn.Text = SourceMark(time); });
+        Mark("Set source Out", () => { if (TryMarkingTime(out var time)) _sourceOut.Text = SourceMark(time); });
         Mark("Set record In", () =>
             _recordIn.Text = Format(_project().PlayheadSeconds));
         Mark("Set record Out", () =>
@@ -441,10 +441,14 @@ internal sealed class SourceRecordWindow : Window
                         from.Value, to.Value)).ToArray()
                 };
             }
-            else settings = settings with
+            else
             {
-                Markers = settings.MarkerList.Append(new SourceMarker(id, name, MarkingTime())).ToArray()
-            };
+                if (!TryMarkingTime(out var time)) return;
+                settings = settings with
+                {
+                    Markers = settings.MarkerList.Append(new SourceMarker(id, name, time)).ToArray()
+                };
+            }
         }
         if (!SourceMediaSettings.IsValid(settings, media.DurationSeconds,
             media.HasVideo, media.HasAudio, media.AudioChannelLayout))
@@ -476,11 +480,24 @@ internal sealed class SourceRecordWindow : Window
         return FormattableString.Invariant($"{media.Id.Length}:{media.Id}:{media.FilePath.Length}:{media.FilePath}:{media.SourceGeneration}:{(file.Exists ? file.Length : -1)}:{file.LastWriteTimeUtc.Ticks}");
     }
 
-    private double MarkingTime() =>
-        _source.SelectedItem is MediaAsset media &&
-        _verifiedIdentity == SourceIdentity(media) &&
-        _verifiedSourceTime is double time && _verifiedRequest.Equals(_seek.Value)
-            ? time : _seek.Value;
+    private bool TryMarkingTime(out double time)
+    {
+        time = _seek.Value;
+        if (_source.SelectedItem is not MediaAsset media) return false;
+        // Offline/audio annotations and manually typed marks remain time-based.
+        if (!media.HasVideo || media.IsMissing) return true;
+        if (_verifiedIdentity == SourceIdentity(media) && _verifiedSourceTime is double verified &&
+            _verifiedRequest.Equals(_seek.Value))
+        {
+            time = verified;
+            return true;
+        }
+        // The previous same-source image may still be displayed during a
+        // seek. Never silently mark that image using an unrelated cursor.
+        _feedback.Text = "Wait for the verified frame, then mark again; or enter a source time directly.";
+        RequestFrame(exact: true);
+        return false;
+    }
 
     private async Task DisposeExactFramesAsync()
     {
