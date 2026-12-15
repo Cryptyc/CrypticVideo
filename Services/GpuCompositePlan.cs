@@ -449,12 +449,7 @@ internal sealed class GpuCompositePlan
                 (shutter && !clip.TimeRemap.Enabled && fx.EffectStack?.Any(e=>GpuOpticalFlowTiming.IsActiveShutter(e) &&
                     e.AmountKeys is { Count: > 0 } && StackEffectRules.Endpoints(e,0) is { Low: <= 1e-6 })==true &&
                     (!NativeGpuExportService.HasExactVideoCadence(sourceAsset,sequence.FrameRate) ||
-                    !NativeGpuExportService.IsFrameAligned(clip.SourceIn,sequence.FrameRate))) ||
-                // Software reverse cannot preserve a VFR sequence's reversed PTS gaps.
-                // Do not advertise native/FFmpeg parity for fractional or VFR reverse anchors.
-                (clip.TimeRemap.Enabled && clip.TimeRemap.Reverse && !clip.TimeRemap.Freeze &&
-                    (!NativeGpuExportService.HasExactVideoCadence(sourceAsset,sequence.FrameRate) ||
-                     !NativeGpuExportService.IsFrameAligned(clip.SourceIn,sequence.FrameRate)))))
+                    !NativeGpuExportService.IsFrameAligned(clip.SourceIn,sequence.FrameRate))))
                 throw new NotSupportedException("Native optical flow requires a known source duration and valid source range.");
             GpuDeliveryGeometry? geometry = null;
             if (deliveryCanvas && !adjustment)
