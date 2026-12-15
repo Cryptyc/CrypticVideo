@@ -92,6 +92,11 @@ internal static class GpuAdvancedContractTests
                 "ST2084 luminance round trip");
         Require(Math.Abs(HdrScopeMath.NitsToPq(100)-.5080784)<.000001 &&
             Math.Abs(HdrScopeMath.NitsToPq(1000)-.7518271)<.000001,"ST2084 known reference values");
+        Require(HdrScopeMath.HlgNeutralToNits(0,1000)==0 &&
+            Math.Abs(HdrScopeMath.HlgNeutralToNits(.5,1000)-50.697)<.01 &&
+            Math.Abs(HdrScopeMath.HlgNeutralToNits(.75,1000)-203.15)<.5 &&
+            Math.Abs(HdrScopeMath.HlgNeutralToNits(1,1000)-1000)<.01,
+            "BT.2100 HLG reference neutral patches");
         Require(HdrScopeMath.PassesTenBitParity(new byte[]{0,2,255,3},new byte[]{1,2,255,3}),
             "10-bit delivery comparison");
         Require(!HdrScopeMath.PassesTenBitParity(new byte[]{0,2},new byte[]{0,3}),
