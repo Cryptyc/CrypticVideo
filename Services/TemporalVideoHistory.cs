@@ -17,7 +17,7 @@ internal static class TemporalVideoHistory
             {
                 StackEffectKind.MotionTrails => 4,
                 StackEffectKind.TemporalShutterBlur => 2,
-                StackEffectKind.OpticalFlowMotionBlur => 1,
+                StackEffectKind.OpticalFlowMotionBlur => 2,
                 _ => 0
             });
 
@@ -85,7 +85,8 @@ internal static class TemporalVideoHistory
                 if(StackEffectRules.HasParameterKeys(effect))
                     total=checked(total+(long)w*h*bytesPerPixel*3*StackEffectRules.EndpointBranches(effect));
                 if (!StackEffectRules.IsTemporal(effect.Kind)) continue;
-                var slots = effect.Kind == StackEffectKind.MotionTrails ? 7 : 5;
+                var slots = effect.Kind == StackEffectKind.MotionTrails ? 7 :
+                    effect.Kind==StackEffectKind.OpticalFlowMotionBlur ? 24 : 5;
                 var branches = 0;
                 if (effect.AmountKeys is { Count: > 0 } keys)
                 {
