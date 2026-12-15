@@ -131,14 +131,11 @@ internal static class NativeGpuExportService
                     double local=key.Time-clip.TimeRemap.CurveOffsetSeconds;
                     if(local>=0 && local<clip.Duration)Around(clip.Start+local);
                 }
-                // Require actual synthesized phases, not merely coincident source frames.
+                // Sample consecutive output timestamps around the beginning,
+                // middle and end. Never infer source phase from the sequence lattice.
                 long start=Frame(clip.Start), length=Frame(clip.Duration);
-                foreach(long anchor in new[]{0L,length/2,Math.Max(0,length-12)})
-                    for(long j=anchor;j<Math.Min(length,anchor+12);j++)
-                    {
-                        var pair=GpuOpticalFlowTiming.Evaluate(clip,SequenceTimecode.SecondsAt(j,rate),rate);
-                        if(pair.Phase>.0001f && pair.Phase<.9999f) {Add(start+j);break;}
-                    }
+                foreach(long anchor in new[]{0L,length/2,Math.Max(0,length-3)})
+                    for(long j=anchor;j<Math.Min(length,anchor+3);j++) Add(start+j);
             }
             if (clip.VideoFadeIn > 0)
                 Around(clip.Start + clip.VideoFadeIn / 2);
