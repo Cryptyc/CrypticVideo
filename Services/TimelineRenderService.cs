@@ -647,7 +647,7 @@ internal static class TimelineRenderService
                     VideoColourManagement.Hdr(working) ? 10 : 8, pixelScale,
                     Math.Max(sequence.Settings.Width,sequence.Settings.Height),
                     new MaskRasterTiming(canvasWidth,canvasHeight,sequence.FrameRate,
-                        sequence.DurationSeconds+sequence.VideoPrerollFrames/sequence.FramesPerSecond,-clip.Start)));
+                        sequence.DurationSeconds+sequence.VideoPrerollFrames/sequence.FramesPerSecond,-clip.Start),sequence.FrameRate));
                 continue;
             }
             var frames = clip.Keyframes;
