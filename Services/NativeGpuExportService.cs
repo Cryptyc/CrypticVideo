@@ -124,6 +124,22 @@ internal static class NativeGpuExportService
         {
             Around(clip.Start); Around(clip.Start + clip.Duration);
             Add(Frame(clip.Start + clip.Duration / 2));
+            if (clip.TimeRemap.Enabled && clip.TimeRemap.FrameInterpolation==TimeRemapInterpolation.OpticalFlow)
+            {
+                foreach(var key in clip.TimeRemap.SpeedPoints)
+                {
+                    double local=key.Time-clip.TimeRemap.CurveOffsetSeconds;
+                    if(local>=0 && local<clip.Duration)Around(clip.Start+local);
+                }
+                // Require actual synthesized phases, not merely coincident source frames.
+                long start=Frame(clip.Start), length=Frame(clip.Duration);
+                foreach(long anchor in new[]{0L,length/2,Math.Max(0,length-12)})
+                    for(long j=anchor;j<Math.Min(length,anchor+12);j++)
+                    {
+                        var pair=GpuOpticalFlowTiming.Evaluate(clip,SequenceTimecode.SecondsAt(j,rate),rate);
+                        if(pair.Phase>.0001f && pair.Phase<.9999f) {Add(start+j);break;}
+                    }
+            }
             if (clip.VideoFadeIn > 0)
                 Around(clip.Start + clip.VideoFadeIn / 2);
             if (clip.VideoFadeOut > 0)
