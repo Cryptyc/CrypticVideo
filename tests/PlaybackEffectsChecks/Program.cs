@@ -1485,6 +1485,17 @@ Check("native GPU export admission preserves software, HDR, professional and fra
     Expect(Eligible(settings), "compatible SDR export rejected");
     Expect(Eligible(settings with { Codec = ExportVideoCodec.Hevc }), "HEVC rejected");
     Expect(Eligible(settings with { Codec = ExportVideoCodec.Av1 }), "AV1 rejected");
+    var availableAv1 = new[] { "h264_nvenc", "hevc_qsv", "libx264", "av1_nvenc",
+        "av1_qsv", "av1_amf", "libsvtav1", "libaom-av1" }
+        .Select(name => new ExportEncoder(name, name)).ToArray();
+    var av1Settings = settings with { Codec = ExportVideoCodec.Av1 };
+    Expect(ExportProfiles.Candidates(av1Settings, availableAv1).Select(x => x.Name)
+        .SequenceEqual(new[] { "av1_nvenc", "av1_qsv", "av1_amf", "libsvtav1", "libaom-av1" }),
+        "Automatic AV1 changed codecs or candidate order");
+    Expect(ExportProfiles.Candidates(av1Settings with { Mode = ExportEncoderMode.HardwareOnly }, availableAv1)
+        .All(x => ExportProfiles.IsGpu(x.Name)), "AV1 hardware-only selected CPU");
+    Expect(ExportProfiles.Candidates(av1Settings with { Mode = ExportEncoderMode.SoftwareOnly }, availableAv1)
+        .Select(x => x.Name).SequenceEqual(new[] { "libsvtav1", "libaom-av1" }), "AV1 software-only selected GPU");
     foreach (var (width, height) in new[] { (1080,1920), (1080,1080) })
         Expect(NativeGpuExportService.SupportsSettings(sequence with {
             Settings = sequence.Settings with { Width = width, Height = height }

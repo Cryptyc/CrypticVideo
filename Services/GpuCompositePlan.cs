@@ -302,7 +302,7 @@ internal sealed class GpuCompositePlan
             if (!adjustment)
             {
                 // New analytic effects are defined on the fitted canvas.
-                // Non-16:9 PNGs cannot use the native approximation safely.
+                // Delivery PNGs must match the canvas; preview retains its 16:9 contract.
                 if (clip.IsStillImage && (expanded || deliveryCanvas))
                 {
                     var still = media.FirstOrDefault(m => string.Equals(m.FilePath,

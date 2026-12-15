@@ -13,6 +13,47 @@ internal static class NativeExportSmoke
         public void Report(RenderProgress value) => report(value);
     }
 
+    private static async Task<float[]> ReadSurroundWindowAsync(string path)
+    {
+        var info = new ProcessStartInfo
+        {
+            FileName = FfmpegMediaService.FindTool("ffmpeg"),
+            UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardOutput = true, RedirectStandardError = true
+        };
+        foreach (var arg in new[] { "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-i", path, "-ss", "0.5", "-t", "0.5", "-map", "0:a:0",
+            "-vn", "-c:a", "pcm_f32le", "-f", "f32le", "pipe:1" })
+            info.ArgumentList.Add(arg);
+        await using var child = await ChildProcess.StartScheduledAsync(info,
+            "Native export surround PCM proof", CancellationToken.None,
+            GlobalResourceManager.Priority.Normal, executionLimit: TimeSpan.FromSeconds(45));
+        // 0.5 s of 48 kHz six-channel float PCM, no channel conversion.
+        const int sampleCount = 24000 * 6;
+        var bytes = new byte[sampleCount * sizeof(float)];
+        var pipe = child.Process.StandardOutput.BaseStream;
+        await pipe.ReadExactlyAsync(bytes, child.ExecutionToken);
+        if (await pipe.ReadAsync(new byte[1], child.ExecutionToken) != 0)
+            throw new InvalidOperationException("Unexpected extra surround samples.");
+        await child.Process.WaitForExitAsync(child.ExecutionToken);
+        child.ThrowIfStopped();
+        if (child.Process.ExitCode != 0)
+            throw new InvalidOperationException("Surround decode failed: " + await child.Errors);
+        var samples = new float[sampleCount];
+        Buffer.BlockCopy(bytes, 0, samples, 0, bytes.Length);
+        if (samples.Any(x => !float.IsFinite(x)))
+            throw new InvalidOperationException("Nonfinite decoded audio sample.");
+        return samples;
+    }
+
+    private static double[] ChannelEnergy(float[] samples)
+    {
+        var energy = new double[6];
+        for (int i = 0; i < samples.Length; ++i)
+            energy[i % 6] += (double)samples[i] * samples[i];
+        return energy.Select(x => x / (samples.Length / 6)).ToArray();
+    }
+
     internal static async Task RunAsync(string fixture, bool av1 = false, bool benchmark = false)
     {
         if (!OperatingSystem.IsWindows() || !NativeGpuDecoder.IsInstalled)
@@ -46,6 +87,8 @@ internal static class NativeExportSmoke
                 ColourInfo: media.ColourInfo);
             var sequence = new RenderSequence(new[] { clip }, duration,
                 SequenceSettings.Default with { Width = media.Width, Height = media.Height, FrameRate = rate },
+                AudioTracks: new[] { new AudioTrackSettings(Routing:
+                    new TrackAudioRouting(MasterSpeaker: MixerSpeakerPosition.SurroundLeft)) },
                 ColourSettings: new ColourManagementSettings(WorkingSpace: colour));
             var progress = new InlineProgress(value =>
                 Console.WriteLine($"{value.Fraction:P0} {value.Detail}"));
@@ -142,6 +185,27 @@ internal static class NativeExportSmoke
                     Destination = Path.Combine(directory, codec + "-" + layout + ".mp4") };
                 var result = await TimelineRenderService.RenderAsync(sequence, job, progress, CancellationToken.None);
                 RequireNative(result, job);
+                if (layout == AudioDeliveryLayout.Surround51)
+                {
+                    // The fixture's programme is intentionally routed only to
+                    // BL, not simply duplicated across six declared channels.
+                    // Independently decode a middle window of the delivery.
+                    var delivered = await ReadSurroundWindowAsync(job.Destination);
+                    var energy = ChannelEnergy(delivered);
+                    if (energy[4] < 1e-6 || energy.Where((_, channel) => channel != 4)
+                        .Any(value => value > energy[4] * .001))
+                        throw new InvalidOperationException("5.1 output failed rear-left channel identity.");
+                    var reference = job with { Destination = Path.Combine(directory, "audio-reference-" + codec + ".mp4"),
+                        Mode = ExportEncoderMode.SoftwareOnly };
+                    var referenceResult = await TimelineRenderService.RenderAsync(sequence, reference, progress, CancellationToken.None);
+                    if (referenceResult.UsedGpu || referenceResult.UsedNativeGpuCompositing)
+                        throw new InvalidOperationException("Audio reference used an unexpected GPU backend.");
+                    var expected = await ReadSurroundWindowAsync(reference.Destination);
+                    var difference = delivered.Zip(expected, (a,b) => (double)(a-b)*(a-b)).Sum();
+                    var signal = expected.Sum(x => (double)x*x);
+                    if (delivered.Length != expected.Length || signal <= 0 || difference > signal * .001)
+                        throw new InvalidOperationException("Native AAC programme differs from ordinary delivery.");
+                }
             }
 
             var software = await TimelineRenderService.RenderAsync(sequence,

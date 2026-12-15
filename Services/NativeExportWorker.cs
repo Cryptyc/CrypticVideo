@@ -10,7 +10,7 @@ namespace CrypticVideo.Services;
 internal static class NativeExportWorker
 {
     internal const string Argument = "--native-export-worker";
-    private const int Magic = 0x43564543; // CVEB: encoder identity handshake
+    private const int Magic = 0x43564543; // CVEC: codec ID and encoder identity handshake
     private const int PrerenderMagic = 0x43565052; // CVPR: lossless SDR composite
     private const int PlaybackMagic = 0x43565043; // CVPC: bounded opaque H264 cache with encoder identity
     private const int AlphaMagic = 0x43564150; // CVAP: transparent clip intermediate
