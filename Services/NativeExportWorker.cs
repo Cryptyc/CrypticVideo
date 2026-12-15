@@ -375,7 +375,6 @@ internal static class NativeExportWorker
                     throw new NotSupportedException("Native compositor adapter identity unavailable.");
                 var backend = EncoderForVendor(adapter.VendorId);
                 renderer.BeginExport(path, codec, numerator, denominator, bitrate,hdrProfile,cll,fall);
-                void Ready() { output.WriteByte(Ack); output.Flush(); }
                 output.WriteByte(backend); output.Flush();
                 var times = new double[stages];
                 var layers = new GpuLayerConstants[stages];
