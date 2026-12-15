@@ -461,6 +461,18 @@ internal static class GpuAdvancedContractTests
                     Grade:new ColorGrade(Enabled:true,Exposure:.25,Saturation:.8),
                     EffectStack:new[]{StackEffectRules.Create(StackEffectKind.Grayscale)})};
                 var gradedSequence=Sequence(hdrGraded) with {ColourSettings=sequence.ColourSettings};
+                Require(NativeGpuPrerender.CanCacheHdr(gradedSequence) &&
+                    NativeGpuPrerender.HdrCandidate(gradedSequence) is null,
+                    "Complex HDR graph is software-cache eligible independently of native admission");
+                Require(NativeGpuExportService.HasExactVideoEdits(sequence) &&
+                    !NativeGpuExportService.HasExactVideoEdits(sequence with
+                    {Clips=new[]{clip with {SourceIn=.5/sequence.FramesPerSecond}}}),
+                    "Fractional HDR native source in-point must be rejected");
+                Require(NativeGpuExportService.HasExactVideoCadence(asset,sequence.FrameRate) &&
+                    !NativeGpuExportService.HasExactVideoCadence(new MediaAsset
+                    {HasVideo=true,FramesPerSecond=asset.FramesPerSecond,
+                        NominalFramesPerSecond=asset.NominalFramesPerSecond,VariableFrameCadence=null},sequence.FrameRate),
+                    "Unknown source cadence cannot authorise exact HDR native delivery");
                 var gradedPlan=GpuCompositePlan.Build(gradedSequence,new[]{asset},nativeHdr:true,deliveryCanvas:true,
                     deliveryWidth:1920,deliveryHeight:1080);
                 bool gradeRefused=false;
