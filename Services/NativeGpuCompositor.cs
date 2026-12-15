@@ -191,16 +191,24 @@ internal sealed class NativeGpuCompositor : IDisposable
         {
             layer.DeliveryGeometry!.RasterWidth, layer.DeliveryGeometry!.RasterHeight
         }).ToArray();
+        var colour=plan.Graph.Snapshot.ColourSettings ?? new ColourManagementSettings();
         return OpenPaths(plan.SourcePaths, width, height, (int)plan.NativeHdrProfile,
-            deliveryRasters: rasters);
+            deliveryRasters: rasters, hdrSourceProfiles: plan.HdrSourceProfiles(),
+            hdrPeakNits: colour.HdrPeakNits, sdrWhiteNits: colour.SdrWhiteNits);
     }
 
     // The isolated export worker receives only source paths and evaluated
     // frame uniforms, not a live project or serialized render graph.
     internal static NativeGpuCompositor OpenPaths(IReadOnlyList<string> paths,
         int width, int height, int hdrProfile = 0, bool transparent = false,
-        int[]? deliveryRasters = null)
+        int[]? deliveryRasters = null, int[]? hdrSourceProfiles = null,
+        int hdrPeakNits = 1000, int sdrWhiteNits = 203)
     {
+        if (hdrSourceProfiles is not null &&
+            (hdrProfile is not (1 or 2) || deliveryRasters is null ||
+             hdrSourceProfiles.Length != paths.Count || hdrSourceProfiles.Any(p=>p is < 0 or > 2) ||
+             hdrPeakNits is < 400 or > 10000 || sdrWhiteNits is < 80 or > 300))
+            throw new ArgumentException("Invalid native HDR source colour contract.", nameof(hdrSourceProfiles));
         if (deliveryRasters is not null && (transparent || deliveryRasters.Length != paths.Count * 2))
             throw new ArgumentException("Invalid delivery raster table.", nameof(deliveryRasters));
         GpuWorkloadAdmission.Shared.RequireNativeGpu();
@@ -234,8 +242,10 @@ internal sealed class NativeGpuCompositor : IDisposable
             pointerArray = Marshal.AllocHGlobal(IntPtr.Size * strings.Count);
             Marshal.Copy(strings.ToArray(), 0, pointerArray, strings.Count);
             using var rasterPin = deliveryRasters is null ? null : new PinnedArray<int>(deliveryRasters);
+            using var profilePin = hdrSourceProfiles is null ? null : new PinnedArray<int>(hdrSourceProfiles);
             var result = api.Open(pointerArray, strings.Count, width, height, hdrProfile,
-                out var handle, transparent, rasterPin?.Pointer ?? IntPtr.Zero);
+                out var handle, transparent, rasterPin?.Pointer ?? IntPtr.Zero,
+                profilePin?.Pointer ?? IntPtr.Zero, hdrPeakNits, sdrWhiteNits);
             if (result != 0 || handle == IntPtr.Zero)
                 throw new NotSupportedException(
                     "Native GPU compositor could not initialise. It needs a " +
@@ -482,6 +492,10 @@ internal sealed class NativeGpuCompositor : IDisposable
         private delegate int DeliveryOpenDelegate(IntPtr paths, int count, int width, int height,
             int hdrProfile, IntPtr rasters, out IntPtr handle);
         private readonly DeliveryOpenDelegate? _deliveryOpen;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int HdrDeliveryOpenDelegate(IntPtr paths,int count,int width,int height,
+            int hdrProfile,IntPtr rasters,IntPtr profiles,int peak,int white,out IntPtr handle);
+        private readonly HdrDeliveryOpenDelegate? _hdrDeliveryOpen;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl,CharSet=CharSet.Unicode)]
         private delegate int HdrExportOpenDelegate(IntPtr handle,[MarshalAs(UnmanagedType.LPWStr)] string path,int hevc,int numerator,int denominator,int bitrate,int cll,int fall);
         private readonly HdrExportOpenDelegate? _hdrExportOpen;
@@ -727,6 +741,8 @@ internal sealed class NativeGpuCompositor : IDisposable
                 _scopeRequest = Marshal.GetDelegateForFunctionPointer<ScopeRequestDelegate>(scopeRequest);
                 _scopeRead = Marshal.GetDelegateForFunctionPointer<ScopeReadDelegate>(scopeRead);
             }
+            if (NativeLibrary.TryGetExport(dll,"cv_composite_open_hdr_delivery",out var hdrDeliveryOpen))
+                _hdrDeliveryOpen=Marshal.GetDelegateForFunctionPointer<HdrDeliveryOpenDelegate>(hdrDeliveryOpen);
             if (NativeLibrary.TryGetExport(dll,"cv_composite_export_open_hdr",out var hdrExportOpen))
                 _hdrExportOpen=Marshal.GetDelegateForFunctionPointer<HdrExportOpenDelegate>(hdrExportOpen);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_export_abi", out var exportAbi) &&
@@ -879,9 +895,17 @@ internal sealed class NativeGpuCompositor : IDisposable
             return true;
         }
         public int Open(IntPtr paths, int count, int width, int height, int hdrProfile,
-            out IntPtr handle, bool transparent = false, IntPtr deliveryRasters = default)
+            out IntPtr handle, bool transparent = false, IntPtr deliveryRasters = default,
+            IntPtr hdrSourceProfiles = default,int hdrPeakNits=1000,int sdrWhiteNits=203)
         {
             using var measurement = RendererProfiler.Measure("Native compositor open");
+            if (hdrSourceProfiles != IntPtr.Zero)
+            {
+                if (_hdrDeliveryOpen is null)
+                    throw new NotSupportedException("Rebuild the native DLL for the unified HDR colour contract.");
+                return _hdrDeliveryOpen(paths,count,width,height,hdrProfile,deliveryRasters,
+                    hdrSourceProfiles,hdrPeakNits,sdrWhiteNits,out handle);
+            }
             if (deliveryRasters != IntPtr.Zero)
             {
                 if (_deliveryOpen is null) throw new NotSupportedException("Rebuild native DLL for export ABI 8.");
