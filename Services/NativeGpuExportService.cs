@@ -302,6 +302,69 @@ internal static class NativeGpuExportService
         return samples.ToArray();
     }
 
+    // Real presentation witnesses supplement the structural parity samples.
+    // A bounded packet window may begin at a preceding keyframe; only two
+    // observed adjacent PTS can certify an interpolated output timestamp.
+    internal static async Task<long[]> AddFlowWitnessesAsync(RenderSequence sequence,
+        IReadOnlyList<MediaAsset> media,long[] structural,CancellationToken token)
+    {
+        if(!GpuOpticalFlowTiming.Enabled)return structural;
+        var samples=new SortedSet<long>(structural);
+        var rate=sequence.FrameRate;
+        foreach(var clip in sequence.Clips.Where(GpuOpticalFlowTiming.WantsFlow))
+        {
+            token.ThrowIfCancellationRequested();
+            var asset=media.FirstOrDefault(m=>string.Equals(m.FilePath,clip.SourcePath,StringComparison.OrdinalIgnoreCase));
+            if(asset is null)continue;
+            var info=Tool("ffprobe");
+            Add(info,"-v","error","-select_streams","v:0","-show_entries","stream=start_time","-of","json",asset.FilePath);
+            using var header=JsonDocument.Parse(await RunTextAsync(info,"Optical flow source origin",token,TimeSpan.FromSeconds(12)).ConfigureAwait(false));
+            var streams=header.RootElement.GetProperty("streams");
+            if(streams.GetArrayLength()!=1)throw new NotSupportedException("Cannot certify optical flow source clock.");
+            var stream=streams[0];
+            double origin=0;
+            if(stream.TryGetProperty("start_time",out var startValue) &&
+                double.TryParse(startValue.ToString(),NumberStyles.Float,CultureInfo.InvariantCulture,out var parsedOrigin))
+                origin=parsedOrigin;
+            var start=SequenceTimecode.FrameAt(clip.Start,rate);
+            var length=SequenceTimecode.FrameAt(clip.Duration,rate);
+            foreach(long anchor in new[]{0L,length/2,Math.Max(0,length-12)}.Distinct())
+            {
+                var targets=Enumerable.Range(0,(int)Math.Min(12,length-anchor)).Select(j=>
+                {
+                    long index=anchor+j;
+                    var local=SequenceTimecode.SecondsAt(index,rate);
+                    return (Index:start+index,Time:clip.TimeRemap.SourceAt(clip.SourceIn,local));
+                }).ToArray();
+                if(targets.Length==0)continue;
+                double begin=origin+Math.Max(0,targets.Min(t=>t.Time)-1);
+                var probe=Tool("ffprobe");
+                Add(probe,"-v","error","-select_streams","v:0","-read_intervals",
+                    begin.ToString("0.#########",CultureInfo.InvariantCulture)+"%+#2048",
+                    "-show_frames","-show_entries","frame=best_effort_timestamp_time","-of","json",asset.FilePath);
+                using var doc=JsonDocument.Parse(await RunTextAsync(probe,"Optical flow presentation witness",token,TimeSpan.FromSeconds(12)).ConfigureAwait(false));
+                if(!doc.RootElement.TryGetProperty("frames",out var frames))continue;
+                var times=frames.EnumerateArray().Select(x=>x.TryGetProperty("best_effort_timestamp_time",out var pts) &&
+                    double.TryParse(pts.ToString(),NumberStyles.Float,CultureInfo.InvariantCulture,out var t)?t-origin:double.NaN).ToArray();
+                if(times.Length<2 || times.Any(t=>!double.IsFinite(t)) ||
+                    times.Zip(times.Skip(1),(a,b)=>b>a).Any(ok=>!ok))continue;
+                foreach(var target in targets)
+                {
+                    int at=Array.BinarySearch(times,target.Time);
+                    if(at>=0)continue;
+                    int next=~at;
+                    if(next==0 || next>=times.Length || target.Time-times[next-1]<=1e-6 ||
+                        times[next]-target.Time<=1e-6)continue;
+                    samples.Add(target.Index);
+                    break;
+                }
+            }
+        }
+        if(samples.Count>MaximumParitySamples)
+            throw new NotSupportedException("Optical flow presentation witnesses exceed parity budget.");
+        return samples.ToArray();
+    }
+
     private static double ProjectiveResidual(double[] a,double[] b,double[] actual,double t)
     {
         double L(int k)=>a[k]+(b[k]-a[k])*t;
@@ -365,9 +428,6 @@ internal static class NativeGpuExportService
             var hdr = VideoColourManagement.Hdr(settings.OutputColour);
             var videoSequence=hdr?NativeHdrNestedPlan.Flatten(sequence):sequence;
             var samples = ParityFrames(videoSequence, settings.Width, settings.Height);
-            var scratch=ParityScratchBytes(settings.Width,settings.Height,samples.Length,hdr);
-            if(maximumParityScratchBytes is {} reserved && scratch>reserved)
-                throw new IOException("Native delivery exceeds the reserved parity scratch budget.");
             using var sourceLease = new SourceReadLease(sequence, token);
             // Probe originals rather than using UI media/proxy metadata or
             // inventing dimensions from the sequence canvas.
@@ -390,6 +450,10 @@ internal static class NativeGpuExportService
                         "unrotated original video and sequence cadence. Other sources use FFmpeg.");
                 media.Add(asset);
             }
+            samples=await AddFlowWitnessesAsync(videoSequence,media,samples,token).ConfigureAwait(false);
+            var scratch=ParityScratchBytes(settings.Width,settings.Height,samples.Length,hdr);
+            if(maximumParityScratchBytes is {} reserved && scratch>reserved)
+                throw new IOException("Native delivery exceeds the reserved parity scratch budget.");
             // WIC converts PNGs to BGRA8. Reject high-precision originals
             // even when a still's captured colour metadata was absent.
             foreach (var still in videoSequence.Clips.Where(c => !c.IsAudio &&
