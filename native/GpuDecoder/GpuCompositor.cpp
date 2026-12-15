@@ -4192,7 +4192,8 @@ public:
                                 if(!source.flowSingle) {
                                     phase=static_cast<float>(std::clamp((at-cachedFirst)/(cachedSecond-cachedFirst),0.0,1.0));
                                     submitted=true;
-                                    source.flow->Synthesize(_context.Get(),phase);
+                                    // Freeze selects the first presentation at or after its source anchor.
+                                    source.flow->Synthesize(_context.Get(),!blurMode && timing.w==1 && phase>0?1.f:phase);
                                     image=source.flow->Output();
                                     const double midpoint=(cachedFirst+cachedSecond)*.5;
                                     crossedCut=sample>0 && previousSample<midpoint && at>=midpoint;
