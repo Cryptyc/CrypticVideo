@@ -39,6 +39,20 @@ internal static class HdrScopeMath
             PassesTenBitParity(reference.Slice(y,uv),actual.Slice(y,uv)) &&
             PassesTenBitParity(reference[(y+uv)..],actual[(y+uv)..]);
     }
+    // BT.2100 reference HLG inverse OETF and zero-black OOTF.
+    // Neutral patches are a useful independent fixture for the display shader.
+    internal static double HlgNeutralToNits(double signal, double nominalPeak)
+    {
+        if (!double.IsFinite(signal) || !double.IsFinite(nominalPeak) ||
+            nominalPeak is < 400 or > 10000)
+            throw new ArgumentOutOfRangeException();
+        signal=Math.Clamp(signal,0,1);
+        const double a=.17883277,b=.28466892,c=.55991073;
+        var scene=signal<=.5 ? signal*signal/3 : (Math.Exp((signal-c)/a)+b)/12;
+        var gamma=1.2+.42*Math.Log10(nominalPeak/1000);
+        return Math.Clamp(nominalPeak*Math.Pow(scene,gamma),0,10000);
+    }
+
     internal static double PqToNits(double pq)
     {
         if (!double.IsFinite(pq)) throw new ArgumentOutOfRangeException(nameof(pq));
