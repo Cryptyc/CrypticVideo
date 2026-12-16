@@ -382,9 +382,46 @@ internal static class MotionGraphicsTemplateLibrary
         AtomicFile.WriteAllText(path, document);
     }
 
-    /// <summary>Apply as a native, editable timeline title in one edit step.
-    /// All keys are retimed to the destination duration at frame precision.
-    /// For motion-only templates, preserve the selected title artwork.</summary>
+    // Scale the effective, already bounded control positions in the same
+    // coordinate space as endpoints. Preview and apply use this exact plan.
+    internal static ClipKeyframe[] ScaleKeys(MotionGraphicsTemplate template,double duration,double strength)
+    {
+        if(!double.IsFinite(duration)||duration<=0||!double.IsFinite(strength)||strength<0||strength>2)
+            throw new InvalidOperationException("Invalid motion scaling.");
+        var result=new List<ClipKeyframe>();
+        foreach(var lane in template.Keys.GroupBy(k=>k.Property))
+        {
+            var property=lane.Key;
+            var basis=property switch
+            {
+                ClipKeyframeProperty.PositionX=>template.PositionX,
+                ClipKeyframeProperty.PositionY=>template.PositionY,
+                ClipKeyframeProperty.Zoom=>template.Zoom,
+                _=>template.Rotation
+            };
+            var (min,max)=ClipKeyframeMath.Range(property);
+            double Scale(double value)=>ClipKeyframeMath.ClampValue(property,basis+(value-basis)*strength);
+            var points=lane.OrderBy(k=>k.Time).ToArray();
+            for(var k=0;k<points.Length;k++)
+            {
+                var point=points[k];
+                var scaled=point with {Time=Math.Clamp(point.Time*duration/template.Duration,0,duration),Value=Scale(point.Value)};
+                if(k+1<points.Length && point.Easing==KeyframeEasing.Bezier)
+                {
+                    var right=points[k+1];
+                    var (b,c)=ClipKeyframeMath.BezierControls(point,right);
+                    scaled=scaled with {BezierOut=(Scale(b)-scaled.Value)/(max-min),
+                        BezierIn=(Scale(c)-Scale(right.Value))/(max-min)};
+                }
+                result.Add(scaled);
+            }
+        }
+        if(result.Count>MaxMotionKeys || result.Select(k=>(k.Property,ClipKeyframeMath.TimeSlot(k.Time))).Distinct().Count()!=result.Count)
+            throw new InvalidOperationException("Motion scaling would collide animation keys.");
+        return result.OrderBy(k=>k.Time).ToArray();
+    }
+
+    /// <summary>Apply as a native editable title, preserving subframe timing.</summary>
     public static void Apply(TimelineClip clip, MotionGraphicsTemplate template,
         TitleGraphic graphic, double duration, double motionStrength,
         double frameRate, bool replaceAppearance = true)
@@ -395,29 +432,10 @@ internal static class MotionGraphicsTemplateLibrary
             throw new InvalidOperationException("Invalid title, duration or motion strength.");
         if (replaceAppearance && !template.MotionOnly)
             GraphicOverlayService.Validate(graphic);
-        var scaled = template.Keys.Select(k =>
-        {
-            var time = Math.Clamp(Math.Round(k.Time * duration /
-                template.Duration * frameRate) / frameRate, 0, duration);
-            var basis = k.Property switch
-            {
-                ClipKeyframeProperty.PositionX => template.PositionX,
-                ClipKeyframeProperty.PositionY => template.PositionY,
-                ClipKeyframeProperty.Zoom => template.Zoom,
-                _ => template.Rotation
-            };
-            var value = ClipKeyframeMath.ClampValue(k.Property,
-                basis + (k.Value - basis) * motionStrength);
-            return k with
-            {
-                Time = time, Value = value,
-                BezierOut = Math.Clamp(k.BezierOut * motionStrength, -1, 1),
-                BezierIn = Math.Clamp(k.BezierIn * motionStrength, -1, 1)
-            };
-        }).GroupBy(k => (k.Property, Frame: (long)Math.Round(k.Time * frameRate)))
-            .Select(g => g.Last()).OrderBy(k => k.Time).ToArray();
-        if (scaled.Length > MaxMotionKeys)
-            throw new InvalidDataException("Too many motion keys.");
+        var scaled=ScaleKeys(template,duration,motionStrength);
+        if(clip.Keyframes.Count(k=>k.Property is not (ClipKeyframeProperty.PositionX or
+            ClipKeyframeProperty.PositionY or ClipKeyframeProperty.Zoom or ClipKeyframeProperty.Rotation))+scaled.Length>2048)
+            throw new InvalidOperationException("Motion template exceeds the animation key limit.");
         // Existing titles may carry masks, caption timing and filters whose
         // time coordinates must remain valid. Callers normally preserve the
         // target duration on application. Reject an unsafe duration change

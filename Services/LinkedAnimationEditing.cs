@@ -26,7 +26,7 @@ internal static class LinkedAnimationEditing
             var keys = target.Keyframes.ToList();
             double Map(double t) => t + clip.Start - target.Start;
             bool SameTime(ClipKeyframe key,double time) =>
-                key.Property == ClipKeyframeProperty.VolumeDb && Math.Abs(key.Time-time) <= 1e-6;
+                ClipKeyframeMath.SameKey(key,ClipKeyframeProperty.VolumeDb,Math.Clamp(time,0,target.Duration));
             foreach (var key in removed)
             {
                 var time = Map(key.Time);
@@ -55,28 +55,26 @@ internal static class LinkedAnimationEditing
         return true;
     }
 
-    // A volume-slider edit is an explicit value command, not a structural
-    // key delta. Update existing matching keys on every companion even if
-    // only the audio or video side was previously animated.
-    internal static bool SetVolume(EditorProject project,TimelineClip source,double time,double value)
+    // A value edit or evaluated insertion is a semantic operation, not
+    // a record delta. Build each clip's plan using its own trimmed curve.
+    internal static bool EditKey(EditorProject project,TimelineClip source,
+        ClipKeyframeProperty property,double time,double? value=null)
     {
-        var targets=Targets(project,source);
-        var anchor=source.Start+time;
+        if(!double.IsFinite(time)||time<0||time>source.Duration)return false;
+        var targets=property==ClipKeyframeProperty.VolumeDb?Targets(project,source):new[]{source};
         var plans=new List<(TimelineClip Clip,ClipKeyframe[] Keys)>();
         foreach(var clip in targets)
         {
-            var local=anchor-clip.Start;
+            var local=ReferenceEquals(clip,source)?time:source.Start+time-clip.Start;
             if(project.LockedTracks[clip.TrackIndex] || local< -1e-6 || local>clip.Duration+1e-6)return false;
-            local=Math.Clamp(local,0,clip.Duration);
-            var keys=clip.Keyframes.ToList();
-            var existing=keys.FirstOrDefault(k=>k.Property==ClipKeyframeProperty.VolumeDb &&
-                ClipKeyframeMath.TimeSlot(k.Time)==ClipKeyframeMath.TimeSlot(local));
-            if(existing is not null)keys.Remove(existing);
-            keys.Add(existing is null?new ClipKeyframe(ClipKeyframeProperty.VolumeDb,local,value):existing with {Value=value});
-            if(!ClipKeyframeMath.ValidKeys(clip,keys))return false;
-            plans.Add((clip,keys.OrderBy(k=>k.Time).ToArray()));
+            var plan=ClipKeyframeMath.PlanKeyEdit(clip,property,Math.Clamp(local,0,clip.Duration),value);
+            if(plan is null)return false;
+            plans.Add((clip,plan));
         }
-        foreach(var plan in plans){plan.Clip.Keyframes.Clear();plan.Clip.Keyframes.AddRange(plan.Keys);}
+        foreach(var plan in plans)ClipKeyframeMath.ApplyKeyPlan(plan.Clip,plan.Keys);
         return true;
     }
+
+    internal static bool SetVolume(EditorProject project,TimelineClip source,double time,double value) =>
+        EditKey(project,source,ClipKeyframeProperty.VolumeDb,time,value);
 }

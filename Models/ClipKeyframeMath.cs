@@ -24,6 +24,9 @@ internal static class ClipKeyframeMath
     // authored keys into a 1/240-second bucket. Keep a microsecond identity
     // consistently in model, clipboard and project validation.
     public static long TimeSlot(double seconds) => (long)Math.Round(seconds*1_000_000);
+    internal static bool SameKey(ClipKeyframe key,ClipKeyframeProperty property,double time) =>
+        key.Property==property && TimeSlot(key.Time)==TimeSlot(time);
+
     public static bool ValidKeys(TimelineClip clip, IReadOnlyList<ClipKeyframe> keys)
     {
         if(keys.Count>2048)return false;
@@ -266,30 +269,84 @@ internal static class ClipKeyframeMath
         return selected.Values.ToArray();
     }
 
-    // Inserting a key at its evaluated value must not alter the animation.
-    // Split the outgoing segment into two exact cubics when necessary.
-    internal static bool InsertEvaluated(TimelineClip clip,ClipKeyframeProperty property,double time)
+    // Plan before mutation so linked clips can each subdivide their own
+    // curve at a common sequence timestamp, even after independent trims.
+    internal static ClipKeyframe[]? PlanKeyEdit(TimelineClip clip,ClipKeyframeProperty property,
+        double time,double? requested=null,KeyframeEasing? easing=null)
     {
-        if(!double.IsFinite(time)||time<0||time>clip.Duration)return false;
+        if(!double.IsFinite(time)||time<0||time>clip.Duration ||
+            (requested.HasValue&&!double.IsFinite(requested.Value)))return null;
         var keys=clip.Keyframes.Where(k=>k.Property==property).OrderBy(k=>k.Time).ToArray();
-        if(keys.Any(k=>TimeSlot(k.Time)==TimeSlot(time)))return true;
-        if(clip.Keyframes.Count>=2048)return false;
-        var left=keys.LastOrDefault(k=>k.Time<time);var right=keys.FirstOrDefault(k=>k.Time>time);
-        var value=clip.EffectValue(property,time);
         var next=clip.Keyframes.ToList();
-        if(left is not null && right is not null)
+        var existing=keys.FirstOrDefault(k=>SameKey(k,property,time));
+        if(existing is not null)
         {
-            next[next.IndexOf(left)]=Subsegment(left,right,left.Time,time,left.Time);
-            next.Add(Subsegment(left,right,time,right.Time,time));
+            next[next.IndexOf(existing)]=existing with
+            {
+                Value=requested.HasValue?ClampValue(property,requested.Value):existing.Value,
+                Easing=easing??existing.Easing
+            };
         }
         else
         {
-            if(left is not null)next[next.IndexOf(left)]=left with {Easing=KeyframeEasing.Linear};
-            next.Add(new ClipKeyframe(property,time,ClampValue(property,value)));
+            if(next.Count>=2048)return null;
+            var left=keys.LastOrDefault(k=>k.Time<time);
+            var right=keys.FirstOrDefault(k=>k.Time>time);
+            var evaluated=EvaluateSorted(BaseValue(clip.GetEffects(),property),keys,time);
+            var value=ClampValue(property,requested??evaluated);
+            ClipKeyframe inserted;
+            if(left is not null && right is not null)
+            {
+                next[next.IndexOf(left)]=Subsegment(left,right,left.Time,time,left.Time);
+                inserted=Subsegment(left,right,time,right.Time,time);
+            }
+            else
+            {
+                // A constant extension must not activate a dormant outgoing
+                // cubic. Explicitly authoring a different endpoint retains
+                // the preceding authored interpolation.
+                if(left is not null && value==evaluated && !easing.HasValue)
+                    next[next.IndexOf(left)]=left with {Easing=KeyframeEasing.Linear};
+                inserted=new ClipKeyframe(property,time,value);
+            }
+            next.Add(inserted with {Value=value,Easing=easing??inserted.Easing});
         }
-        if(!ValidKeys(clip,next))return false;
-        clip.Keyframes.Clear();clip.Keyframes.AddRange(next.OrderBy(k=>k.Time));
+        return ValidKeys(clip,next)?next.OrderBy(k=>k.Time).ToArray():null;
+    }
+
+    internal static void ApplyKeyPlan(TimelineClip clip,IReadOnlyList<ClipKeyframe> keys)
+    {
+        clip.Keyframes.Clear();clip.Keyframes.AddRange(keys);
+    }
+
+    internal static bool InsertEvaluated(TimelineClip clip,ClipKeyframeProperty property,double time)
+    {
+        var plan=PlanKeyEdit(clip,property,time);
+        if(plan is null)return false;
+        ApplyKeyPlan(clip,plan);
         return true;
+    }
+
+    // Return null for an unbounded endpoint derivative. For coincident
+    // first derivatives compare the first nonzero Taylor coefficients.
+    internal static double? EndpointVelocity(ClipKeyframe left,ClipKeyframe right,bool incoming)
+    {
+        if(left.Easing!=KeyframeEasing.Bezier)
+            return SegmentVelocity(left,right,incoming?1:0);
+        var duration=right.Time-left.Time;
+        if(duration<=0)return null;
+        var (b,c)=BezierControls(left,right);
+        double[] x=incoming?new[]{0d,1-left.BezierTimeIn,1-left.BezierTimeOut,1d}:
+            new[]{0d,left.BezierTimeOut,left.BezierTimeIn,1d};
+        double[] y=incoming?new[]{right.Value,c,b,left.Value}:new[]{left.Value,b,c,right.Value};
+        double[] Coeff(double[] a)=>new[]{3*(a[1]-a[0]),3*(a[0]-2*a[1]+a[2]),a[3]-a[0]+3*(a[1]-a[2])};
+        var dx=Coeff(x);var dy=Coeff(y);
+        for(var k=0;k<3;k++)
+        {
+            if(dx[k]!=0)return (incoming?-1:1)*dy[k]/(duration*dx[k]);
+            if(dy[k]!=0)return null;
+        }
+        return 0;
     }
 
     public static double BaseValue(ClipEffects original, ClipKeyframeProperty property) =>

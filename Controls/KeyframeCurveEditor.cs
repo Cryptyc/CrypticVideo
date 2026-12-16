@@ -50,6 +50,7 @@ internal sealed class KeyframeCurveEditor : Control
     public event Action? EditStarting;
     public event Action? Edited;
     public Func<bool>? AcceptEdit { get; set; }
+    public Func<TimelineClip,ClipKeyframeProperty,double,double,bool>? InsertKey { get; set; }
     public event Action? EditCompleted;
     public event Action<double>? SeekRequested;
 
@@ -103,11 +104,24 @@ internal sealed class KeyframeCurveEditor : Control
             .OrderBy(k => k.Time).ToArray() ?? Array.Empty<ClipKeyframe>();
         if (ShowVelocity)
         {
-            _velocityLimit = 1;
-            for (var i = 1; i < points.Length; i++)
-                for (var j = 1; j < 16; j++)
-                    _velocityLimit = Math.Max(_velocityLimit,
-                        Math.Abs(ClipKeyframeMath.SegmentVelocity(points[i - 1], points[i], j / 16.0)));
+            if(_dragging is not null) _velocityLimit=_velocityDragLimit;
+            else
+            {
+                _velocityLimit=1;
+                for(var i=1;i<points.Length;i++)
+                {
+                    var left=points[i-1];var right=points[i];
+                    if(right.Time<_viewStart || left.Time>_viewStart+ViewDuration)continue;
+                    void Include(double? v)
+                    {
+                        if(v is double slope && double.IsFinite(slope))
+                            _velocityLimit=Math.Max(_velocityLimit,Math.Abs(slope));
+                    }
+                    Include(ClipKeyframeMath.EndpointVelocity(left,right,false));
+                    Include(ClipKeyframeMath.EndpointVelocity(left,right,true));
+                    for(var j=1;j<16;j++)Include(ClipKeyframeMath.SegmentVelocity(left,right,j/16d));
+                }
+            }
         }
         var (min, max) = DisplayRange;
         for (var index = 0; index <= 4; index++)
@@ -197,9 +211,9 @@ internal sealed class KeyframeCurveEditor : Control
                 // Two independent endpoint slope controls are shown slightly
                 // inside the segment to keep incoming/outgoing handles distinct.
                 yield return (left, 1, ToPoint(left.Time + duration * .08,
-                    ClipKeyframeMath.SegmentVelocity(left,right,0)), left.Value, left.Time);
+                    (ClipKeyframeMath.EndpointVelocity(left,right,false) ?? Math.CopySign(_velocityLimit,b-left.Value))), left.Value, left.Time);
                 yield return (left, 2, ToPoint(right.Time - duration * .08,
-                    ClipKeyframeMath.SegmentVelocity(left,right,1)), right.Value, right.Time);
+                    (ClipKeyframeMath.EndpointVelocity(left,right,true) ?? Math.CopySign(_velocityLimit,right.Value-c))), right.Value, right.Time);
             }
             else
             {
@@ -269,8 +283,20 @@ internal sealed class KeyframeCurveEditor : Control
         if (!ShowVelocity && e.ClickCount >= 2)
         {
             EditStarting?.Invoke();
-            EditedClip.SetKeyframe(Property, time, ValueAt(point.Y));
-            if (AcceptEdit?.Invoke()!=false) Edited?.Invoke();
+            var at=Math.Clamp(time,0,EditedClip.Duration);
+            bool accepted;
+            if(InsertKey is not null)accepted=InsertKey(EditedClip,Property,at,ValueAt(point.Y));
+            else
+            {
+                var plan=ClipKeyframeMath.PlanKeyEdit(EditedClip,Property,at,ValueAt(point.Y));
+                accepted=plan is not null;
+                if(plan is not null)
+                {
+                    ClipKeyframeMath.ApplyKeyPlan(EditedClip,plan);
+                    accepted=AcceptEdit?.Invoke()!=false;
+                }
+            }
+            if(accepted)Edited?.Invoke();
             EditCompleted?.Invoke();
             InvalidateVisual();
         }
@@ -299,15 +325,17 @@ internal sealed class KeyframeCurveEditor : Control
                 time = _handle == 1 ? original.BezierTimeOut : original.BezierTimeIn;
                 // A vertical temporal tangent has no finite slope control.
                 // Pull that endpoint slightly into the segment when edited.
-                if(_handle==1 && time<.001)time=Math.Min(.01,original.BezierTimeIn);
-                if(_handle==2 && time>.999)time=Math.Max(.99,original.BezierTimeOut);
+                if(_handle==1 && time<.001)time=Math.Min(.01,Math.Max(.001,original.BezierTimeIn));
+                if(_handle==2 && time>.999)time=Math.Max(.99,Math.Min(.999,original.BezierTimeOut));
                 var dx = _handle == 1 ? time : 1-time;
                 offset = Math.Clamp(slope * duration * Math.Max(dx, 1e-9) / (max-min) * (_handle == 1 ? 1 : -1), -1, 1);
             }
             else offset = Math.Clamp((ValueAt(position.Y) - _handleAnchor) / (max - min), -1, 1);
             moved = _handle == 1 ? original with { BezierOut = offset,
-                    BezierTimeOut = Math.Min(time,original.BezierTimeIn) }
-                : original with { BezierIn = offset, BezierTimeIn = Math.Max(time,original.BezierTimeOut) };
+                    BezierTimeOut = ShowVelocity?time:Math.Min(time,original.BezierTimeIn),
+                    BezierTimeIn = ShowVelocity?Math.Max(time,original.BezierTimeIn):original.BezierTimeIn }
+                : original with { BezierIn = offset, BezierTimeIn = ShowVelocity?time:Math.Max(time,original.BezierTimeOut),
+                    BezierTimeOut = ShowVelocity?Math.Min(time,original.BezierTimeOut):original.BezierTimeOut };
             if (moved == original) return;
             EditedClip.Keyframes[EditedClip.Keyframes.IndexOf(original)] = moved;
         }

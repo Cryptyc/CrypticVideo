@@ -382,13 +382,9 @@ public partial class MainWindow
                 return;
             var time = clock.Elapsed.TotalSeconds % template.Duration;
             var factor = strength.Value / 100;
-            double Value(ClipKeyframeProperty property, double basis)
-            {
-                var points = template.Keys.Where(k => k.Property == property)
-                    .OrderBy(k => k.Time).ToArray();
-                var played = ClipKeyframeMath.EvaluateSorted(basis, points, time);
-                return basis + (played - basis) * factor;
-            }
+            var scaled=MotionGraphicsTemplateLibrary.ScaleKeys(template,template.Duration,factor);
+            double Value(ClipKeyframeProperty property, double basis) =>
+                ClipKeyframeMath.EvaluateSorted(basis,scaled.Where(k=>k.Property==property).ToArray(),time);
             var zoom = Value(ClipKeyframeProperty.Zoom, template.Zoom);
             var rotation = Value(ClipKeyframeProperty.Rotation, template.Rotation);
             var x = Value(ClipKeyframeProperty.PositionX, template.PositionX);
@@ -433,10 +429,7 @@ public partial class MainWindow
                     Duration = values.Duration,
                     FadeIn = template.FadeIn * values.Duration / template.Duration,
                     FadeOut = template.FadeOut * values.Duration / template.Duration,
-                    Keys = template.Keys.Select(k => k with
-                    {
-                        Time = k.Time * values.Duration / template.Duration
-                    }).ToArray()
+                    Keys = MotionGraphicsTemplateLibrary.ScaleKeys(template,values.Duration,1)
                 };
                 clock.Restart();
                 Animate();

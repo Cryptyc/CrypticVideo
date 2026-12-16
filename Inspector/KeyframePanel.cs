@@ -113,6 +113,7 @@ internal sealed class KeyframePanel : UserControl
         _curve.EditStarting += BeginLinkedGesture;
         _curve.EditCompleted += EndLinkedGesture;
         _curve.AcceptEdit = LinkedGestureChanged;
+        _curve.InsertKey = (clip,property,time,value) => LinkedAnimationEditing.EditKey(_host.Project,clip,property,time,value);
         _curve.Edited += () =>
         {
             if (_gestureClip is { } clip) _host.ClipChangedLive(clip);
@@ -457,13 +458,12 @@ internal sealed class KeyframePanel : UserControl
         }
         var time = EffectSlider.ClipTime(project, clip);
         if (_host.Project.LockedTracks[clip.TrackIndex]) return;
-        BeginLinkedGesture();
-        var inserted=ClipKeyframeMath.InsertEvaluated(clip,property,time);
-        var accepted=inserted && LinkedGestureChanged();
-        EndLinkedGesture();
+        _host.BeginEdit();
+        var accepted=LinkedAnimationEditing.EditKey(project,clip,property,time);
+        _host.CommitEdit();
         if(!accepted)
         {
-            if(!inserted)_host.SetStatus("Cannot add a keyframe within the animation limit.");
+            _host.SetStatus("Cannot add keyframe: locked track, clip bounds or animation limit.");
             return;
         }
         _host.ClipChanged(clip);

@@ -244,9 +244,9 @@ internal sealed class EffectSlider : UserControl
             var time = ClipTime(host.Project, clip);
 
             var volumeTargets = title == "Volume" ? LinkedAnimationEditing.Targets(host.Project,clip) : new[] {clip};
+            if(title=="Volume")animated=volumeTargets.Any(c=>c.Keyframes.Any(k=>k.Property==ClipKeyframeProperty.VolumeDb));
             if (volumeTargets.Any(c => host.Project.LockedTracks[c.TrackIndex] ||
                 (animated && (host.Project.PlayheadSeconds < c.Start || host.Project.PlayheadSeconds > c.Start+c.Duration)))) return;
-            if(title=="Volume")animated=volumeTargets.Any(c=>c.Keyframes.Any(k=>k.Property==ClipKeyframeProperty.VolumeDb));
 
             // Always deliver explicit user commands to the clip, including
             // Reset at a value the model already holds. A second Reset must
