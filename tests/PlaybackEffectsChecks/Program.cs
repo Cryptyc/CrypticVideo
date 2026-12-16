@@ -2596,6 +2596,27 @@ Check("VST3 streaming delay compensation: serial and parallel chains", () =>
     Expect(Vst3RealtimePreview.CanStream(masterOnly), "master-only streaming should preserve ducking");
 });
 
+Check("5.1 object panning has constant bed power and explicit LFE", () =>
+{
+    foreach (var x in new[] { -1d, -.5, 0, .5, 1 })
+    foreach (var y in new[] { -1d, -.5, 0, .5, 1 })
+    foreach (var center in new[] { 0d, .5, 1 })
+    {
+        var pan = new SurroundPanSettings(x, y, center, .25);
+        var gains = AudioRoutingGraph.SurroundGains(pan);
+        Near(gains.Where((_, i) => i != 3).Sum(v => v * v), 1, "bed power");
+        Near(gains[3], .25, "LFE send");
+    }
+    var rear = AudioRoutingGraph.SurroundGains(new SurroundPanSettings(1, 1));
+    Near(rear[5], 1, "rear right corner");
+    var front = AudioRoutingGraph.SurroundGains(new SurroundPanSettings(0, -1, 1));
+    Near(front[2], 1, "front center focus");
+    Expect(!TrackAudioRouting.Valid(new TrackAudioRouting(SurroundPan: new SurroundPanSettings(X: double.NaN))),
+        "invalid surround object position accepted");
+    Expect(AudioRoutingGraph.SpeakerFilter(MixerSpeakerPosition.Pan51, new()).StartsWith("pan=5.1|"),
+        "continuous pan not mapped into reference graph");
+});
+
 Check("5.1 PCM monitoring preserves discrete samples and frame count", () =>
 {
     var format = new NAudio.Wave.WaveFormatExtensible(48000, 16, 6);

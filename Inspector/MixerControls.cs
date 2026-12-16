@@ -101,7 +101,7 @@ internal sealed class MixerControls
         var slider = new Slider
         {
             Minimum = min, Maximum = max, Value = Math.Clamp(0, min, max),
-            SmallChange = .5, LargeChange = 2,
+            SmallChange = max - min <= 2 ? .05 : .5, LargeChange = max - min <= 2 ? .2 : 2,
             VerticalAlignment = VerticalAlignment.Center
         };
         var valueText = new TextBlock
@@ -211,6 +211,20 @@ internal sealed class MixerControls
         panel.Children.Add(Choice("5.1 master speaker", Enum.GetValues<MixerSpeakerPosition>,
             s => s.ToString(), () => Route(track).MasterSpeaker,
             s => SetRoute(track, r => r with { MasterSpeaker = s })));
+        var panPanel = new StackPanel { Spacing = 4 };
+        void Pan(string label, double min, double max, Func<SurroundPanSettings, double> read,
+            Func<SurroundPanSettings, double, SurroundPanSettings> edit)
+        {
+            panPanel.Children.Add(Slider(label, min, max, "",
+                () => read(Route(track).SurroundPan ?? new()),
+                v => SetRoute(track, r => r with { MasterSpeaker = MixerSpeakerPosition.Pan51,
+                    SurroundPan = edit(r.SurroundPan ?? new(), v) })));
+        }
+        Pan("Left / right", -1, 1, p => p.X, (p, v) => p with { X = v });
+        Pan("Front / rear", -1, 1, p => p.Y, (p, v) => p with { Y = v });
+        Pan("Center focus", 0, 1, p => p.CenterFocus, (p, v) => p with { CenterFocus = v });
+        Pan("LFE send", 0, 1, p => p.LfeSend, (p, v) => p with { LfeSend = v });
+        panel.Children.Add(new Expander { Header = "5.1 object pan (mono sum)", Content = panPanel });
         panel.Children.Add(Choice("Channel mapping", Enum.GetValues<MixerChannelMapping>,
             d => d.ToString(), () => Route(track).ChannelMapping,
             d => SetRoute(track, r => r with { ChannelMapping = d })));
@@ -256,6 +270,19 @@ internal sealed class MixerControls
         panel.Children.Add(Choice("5.1 master speaker", Enum.GetValues<MixerSpeakerPosition>,
             s => s.ToString(), () => Bank.Get(destination()).MasterSpeaker,
             s => _host.ChangeMasterMix(master => Edit(master, b => b with { MasterSpeaker = s }))));
+        var panPanel = new StackPanel { Spacing = 4 };
+        void Pan(string label, double min, double max, Func<SurroundPanSettings, double> read,
+            Func<SurroundPanSettings, double, SurroundPanSettings> change)
+        {
+            panPanel.Children.Add(MasterSlider(label, min, max, "", m => read(Bus(m).SurroundPan ?? new()),
+                (m, v) => Edit(m, b => b with { MasterSpeaker = MixerSpeakerPosition.Pan51,
+                    SurroundPan = change(b.SurroundPan ?? new(), v) })));
+        }
+        Pan("Left / right", -1, 1, p => p.X, (p, v) => p with { X = v });
+        Pan("Front / rear", -1, 1, p => p.Y, (p, v) => p with { Y = v });
+        Pan("Center focus", 0, 1, p => p.CenterFocus, (p, v) => p with { CenterFocus = v });
+        Pan("LFE send", 0, 1, p => p.LfeSend, (p, v) => p with { LfeSend = v });
+        panel.Children.Add(new Expander { Header = "5.1 object pan (mono sum)", Content = panPanel });
         panel.Children.Add(MeterRow("L", out var leftMeter, out var leftValue));
         panel.Children.Add(MeterRow("R", out var rightMeter, out var rightValue));
         _busMeters.Add(peaks =>
@@ -290,7 +317,7 @@ internal sealed class MixerControls
             (m, v) => Edit(m, b => b with { Ratio = v })));
         var reset = new Button { Content = "Reset bus", FontSize = 11 };
         reset.Click += (_, _) => _host.ChangeMasterMix(m => Edit(m,
-            old => new MixerBusSettings(OutputBusId: old.OutputBusId, Vst3Effects: old.Vst3Effects, MasterSpeaker: old.MasterSpeaker)));
+            old => new MixerBusSettings(OutputBusId: old.OutputBusId, Vst3Effects: old.Vst3Effects, MasterSpeaker: old.MasterSpeaker, SurroundPan: old.SurroundPan)));
         panel.Children.Add(reset);
         return panel;
     }

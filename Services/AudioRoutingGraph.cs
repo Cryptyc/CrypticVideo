@@ -54,8 +54,14 @@ internal static class AudioRoutingGraph
 
     // 5.1 uses FFmpeg's FL FR FC LFE BL BR order. Mono destinations
     // sum at unity for identical stereo channels; no synthesized LFE.
-    internal static string SpeakerFilter(MixerSpeakerPosition speaker)
+    internal static string SpeakerFilter(MixerSpeakerPosition speaker, SurroundPanSettings? pan = null)
     {
+        if (speaker == MixerSpeakerPosition.Pan51)
+        {
+            var gains = SurroundGains(pan ?? new SurroundPanSettings());
+            string Mono(double gain) => ClipEffectFilterBuilder.Number(gain * .5) + "*c0+" + ClipEffectFilterBuilder.Number(gain * .5) + "*c1";
+            return "pan=5.1|" + string.Join("|", new[] { "FL", "FR", "FC", "LFE", "BL", "BR" }.Select((name, i) => name + "=" + Mono(gains[i])));
+        }
         var (fl, fr, fc, lfe, bl, br) = speaker switch
         {
             MixerSpeakerPosition.Center => ("0*c0","0*c0","0.5*c0+0.5*c1","0*c0","0*c0","0*c0"),
@@ -68,6 +74,21 @@ internal static class AudioRoutingGraph
             _ => ("c0","c1","0*c0","0*c0","0*c0","0*c0")
         };
         return $"pan=5.1|FL={fl}|FR={fr}|FC={fc}|LFE={lfe}|BL={bl}|BR={br}";
+    }
+
+    // Equal-power front/rear and left/right interpolation. Front centre
+    // takes a fraction of front energy; LFE remains independent.
+    internal static double[] SurroundGains(SurroundPanSettings pan)
+    {
+        if (!SurroundPanSettings.Valid(pan)) throw new ArgumentException("Invalid surround pan.");
+        var left = Math.Cos((pan.X + 1) * Math.PI / 4);
+        var right = Math.Sin((pan.X + 1) * Math.PI / 4);
+        var front = Math.Cos((pan.Y + 1) * Math.PI / 4);
+        var rear = Math.Sin((pan.Y + 1) * Math.PI / 4);
+        var center = pan.CenterFocus * (1 - Math.Abs(pan.X));
+        var frontSides = front * Math.Sqrt(1 - center);
+        return new[] { frontSides * left, frontSides * right, front * Math.Sqrt(center),
+            pan.LfeSend, rear * left, rear * right };
     }
 
     private static string Gain(double db) =>
@@ -101,11 +122,11 @@ internal static class AudioRoutingGraph
         var tapping = sequence.RoutingTap is not null || sequence.RoutingTrackTap.HasValue;
         bool wetTap = sequence.RoutingTap is { } tapId && sequence.RoutingTapPostFader &&
             sequence.PreparedBusTracks?.ContainsKey(tapId) == true;
-        void Deliver(string destination, string signal, MixerSpeakerPosition speaker, string label)
+        void Deliver(string destination, string signal, MixerSpeakerPosition speaker, string label, SurroundPanSettings? pan)
         {
             if (surround && !tapping && destination == "Master")
             {
-                output.Append(signal + SpeakerFilter(speaker) + label + ";");
+                output.Append(signal + SpeakerFilter(speaker, pan) + label + ";");
                 signal = label;
             }
             destinations[destination].Add(signal);
@@ -169,7 +190,7 @@ internal static class AudioRoutingGraph
             if (sequence.RoutingTrackTap == track ||
                 wetTap && sequence.PreparedBusTracks![sequence.RoutingTap!] == track)
                 tap.Add(signal);
-            else Deliver(route.OutputId, signal, route.MasterSpeaker, $"[routeSpeakerTrack{track}]");
+            else Deliver(route.OutputId, signal, route.MasterSpeaker, $"[routeSpeakerTrack{track}]", route.SurroundPan);
         }
 
         var master = destinations["Master"];
@@ -204,7 +225,7 @@ internal static class AudioRoutingGraph
             else
             {
                 output.Append(AudioMixerFilterBuilder.TrackFilters(strip) + label + ";");
-                Deliver(bus.OutputBusId, label, bus.MasterSpeaker, $"[routeSpeakerBus{index}]");
+                Deliver(bus.OutputBusId, label, bus.MasterSpeaker, $"[routeSpeakerBus{index}]", bus.SurroundPan);
             }
         }
         if (!tapping) return master;

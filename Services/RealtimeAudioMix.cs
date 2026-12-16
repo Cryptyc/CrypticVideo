@@ -207,8 +207,9 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
         {
             token.ThrowIfCancellationRequested();
             var count = (int)Math.Min(BlockFrames, frames);
-            var lookahead = _mix.Parameters.LimiterEnabled || _usingLookahead
-                ? RealtimeAudioDsp.LookaheadLimiter.Frames : 0;
+            // A live edit can enable the limiter before Read captures the
+            // next parameters. Reserve worst-case lookahead before reading.
+            var lookahead = RealtimeAudioDsp.LookaheadLimiter.Frames;
             var needed = Math.Max(0, Math.Min(_length, _delivered + count + lookahead) - _position);
             while (_buffers.Any(b => b.BufferedBytes < needed * 8))
                 await Task.Delay(5, token).ConfigureAwait(false);

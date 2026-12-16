@@ -194,8 +194,13 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                                     ? 30 : 8), playbackToken);
                             ready = results.All(result => result);
                             if (ready && realtimeMix is not null)
-                                await renderAudio.PrimeHistoryAsync(managedStart, origin, playbackToken)
-                                    .WaitAsync(TimeSpan.FromSeconds(30), playbackToken);
+                            {
+                                using var warmup = CancellationTokenSource.CreateLinkedTokenSource(playbackToken);
+                                warmup.CancelAfter(TimeSpan.FromSeconds(30));
+                                try { await renderAudio.PrimeHistoryAsync(managedStart, origin, warmup.Token); }
+                                catch (OperationCanceledException) when (!playbackToken.IsCancellationRequested)
+                                { throw new TimeoutException("Managed audio history preparation timed out."); }
+                            }
                         }
                         catch (TimeoutException)
                         {

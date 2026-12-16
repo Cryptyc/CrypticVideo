@@ -109,8 +109,9 @@ internal sealed class AudioGraphLease
                 await output.PrimeHistoryAsync(managedStart, start, cancel.Token).ConfigureAwait(false);
             return ready;
         }
-        return (new AudioGraphLease(output, buffers, mix, plugins, cancel, worker, true, admission),
-            PrimeAsync());
+        var prime = PrimeAsync();
+        return (new AudioGraphLease(output, buffers, mix, plugins, cancel,
+            Task.WhenAll(worker, prime), true, admission), prime);
     }
 }
 
