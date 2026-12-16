@@ -20,6 +20,18 @@ internal static class DenseSubjectChecks
         var inverted=new SoftwareMaskRasterizer(new(new[]{mask with {Inverted=true}},0,10,false,320,new(4,4,SequenceFrameRate.Fps30,1)));
         inverted.BeginFrame(0);var hdr=new byte[8];inverted.Row(0,hdr);
         if(Math.Abs((hdr[0]+256*hdr[1])-766)>2)throw new InvalidOperationException("Dense HDR invert");
+        var rgb=new byte[DenseSubjectCodec.Pixels*3];
+        var field=SubjectMatteMotion.Estimate(rgb,rgb,CancellationToken.None);
+        using(var motionWriter=new DenseSubjectCodec.Writer())
+        {
+            motionWriter.Add(0,Enumerable.Repeat((byte)64,DenseSubjectCodec.Pixels).ToArray());
+            motionWriter.Add(1,Enumerable.Repeat((byte)192,DenseSubjectCodec.Pixels).ToArray(),field);
+            var motionMatte=motionWriter.Finish();
+            if(!DenseSubjectCodec.Valid(motionMatte))throw new InvalidOperationException("Motion matte validation");
+            var sample=new DenseSubjectCodec.Sampler(motionMatte);sample.At(.5);
+            if(Math.Abs(sample.Coverage(.5,.5)-128/255f)>.01f)
+                throw new InvalidOperationException("Static flow alpha regression");
+        }
         var json=CompactProjectMaskConverter.Encode(mask);
         var restored=System.Text.Json.JsonSerializer.Deserialize<ClipMask>(json,CompactProjectMaskConverter.DocumentOptions);
         if(restored?.DenseMatte!=matte)throw new InvalidOperationException("Dense project roundtrip");

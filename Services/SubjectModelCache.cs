@@ -29,35 +29,40 @@ internal static class SubjectModelCache
         return await Task.Run(()=>WithGate(lease.Token,()=>{
             using var file=OpenModel(path);
             var identity=new SubjectModelSettings(Path.GetFullPath(path),Hash(file,lease.Token));
-            EnsureSession(file,identity,lease.Token);
+            EnsureSession(file,identity,lease.Token,false);
             return identity;
         }),lease.Token);
     }
 
     internal static T Use<T>(SubjectModelSettings identity,CancellationToken token,
-        Func<InferenceSession,T> run) => WithGate(token,()=>{
+        Func<InferenceSession,CancellationToken,T> run) => WithGate(token,()=>{
         using var file=OpenModel(identity.Path);
         if(!Hash(file,token).Equals(identity.Sha256,StringComparison.OrdinalIgnoreCase))
         {
             Evict();
             throw new InvalidOperationException("The configured ONNX model changed. Select and validate it again.");
         }
-        var session=EnsureSession(file,identity,token);
+        using var gpu=OperatingSystem.IsWindows() && !_directMLFailed &&
+            Environment.GetEnvironmentVariable("CRYPTICVIDEO_SUBJECT_CPU")!="1" && DirectMLBuild
+            ?GpuWorkloadAdmission.Shared.TryAcquireTracking():null;
+        using var linked=CancellationTokenSource.CreateLinkedTokenSource(token,gpu?.Preemption??CancellationToken.None);
+        var session=EnsureSession(file,identity,token,gpu is not null);
         try
         {
             token.ThrowIfCancellationRequested();
             T result;
-            try { result=run(session); }
-            catch(OnnxRuntimeException ex) when(_usingDirectML && !token.IsCancellationRequested)
+            try { result=run(session,linked.Token); linked.Token.ThrowIfCancellationRequested(); }
+            catch(Exception ex) when(_usingDirectML && !token.IsCancellationRequested &&
+                (ex is OnnxRuntimeException || ex is OperationCanceledException && linked.IsCancellationRequested))
             {
                 // Restart the entire pure inference batch: never mix partial GPU and CPU results.
                 DiagnosticsLog.LogIgnored("Subject DirectML runtime failure; retrying on CPU",ex);
-                _directMLFailed=true;
+                if(!linked.IsCancellationRequested)_directMLFailed=true;
                 Evict();
                 token.ThrowIfCancellationRequested();
                 file.Position=0;
-                session=EnsureSession(file,identity,token);
-                result=run(session);
+                session=EnsureSession(file,identity,token,false);
+                result=run(session,token);
             }
             token.ThrowIfCancellationRequested();
             CheckResidentBudget();
@@ -67,9 +72,22 @@ internal static class SubjectModelCache
         finally
         {
             _lastUse=Stopwatch.GetTimestamp();
-            if(UnderPressure())Evict();
+            if(_usingDirectML || UnderPressure())Evict();
         }
     });
+
+    private static bool DirectMLBuild =>
+#if SUBJECT_DIRECTML
+        true;
+#else
+        false;
+#endif
+    internal static void VerifyIdentity(SubjectModelSettings identity,CancellationToken token)
+    {
+        using var file=OpenModel(identity.Path);
+        if(!Hash(file,token).Equals(identity.Sha256,StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("The configured ONNX model changed. Select and validate it again.");
+    }
 
     private static T WithGate<T>(CancellationToken token,Func<T> work)
     {
@@ -134,14 +152,14 @@ internal static class SubjectModelCache
         }
     }
 
-    private static InferenceSession EnsureSession(FileStream file,SubjectModelSettings identity,CancellationToken token)
+    private static InferenceSession EnsureSession(FileStream file,SubjectModelSettings identity,CancellationToken token,bool allowGpu)
     {
         if(UnderPressure())
         {
             Evict();
             throw new InvalidOperationException("Subject inference is unavailable under current memory pressure.");
         }
-        if(_session is not null && _identity==identity)
+        if(_session is not null && _identity==identity && (!allowGpu || _usingDirectML))
         {
             CheckResidentBudget();_hits++;_lastUse=Stopwatch.GetTimestamp();return _session!;
         }
@@ -161,7 +179,7 @@ internal static class SubjectModelCache
         try
         {
             #if SUBJECT_DIRECTML
-            if(OperatingSystem.IsWindows() && !_directMLFailed &&
+            if(allowGpu && OperatingSystem.IsWindows() && !_directMLFailed &&
                 Environment.GetEnvironmentVariable("CRYPTICVIDEO_SUBJECT_CPU")!="1")
             {
                 try

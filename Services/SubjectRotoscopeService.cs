@@ -24,6 +24,18 @@ internal static class SubjectRotoscopeService
         indices.Add(last);
         if(indices.Count<2 && !dense)throw new InvalidOperationException("AI roto needs at least two video frames.");
         double Time(long i)=>i*rate.Denominator/(double)rate.Numerator;
+        var revision=MaskGeometry.FileRevision(path);
+        if(revision.Length<0)throw new FileNotFoundException("AI source missing.",path);
+        string? cache=null;
+        if(dense)
+        {
+            await Task.Run(()=>SubjectModelCache.VerifyIdentity(model,token),token);
+            cache=SubjectAnalysisCache.PathFor(path,revision,sourceIn,duration,rate,model);
+            var cached=await SubjectAnalysisCache.ReadAsync(cache,token);
+            if(cached is not null && MaskGeometry.FileRevision(path)==revision)
+                return new ClipMask(Guid.NewGuid().ToString("N"),ClipMaskShape.DenseSubject,"AI soft matte",
+                    Feather:0,DenseMatte:cached);
+        }
         static string F(double x)=>x.ToString("0.#########",CultureInfo.InvariantCulture);
         var seek=Math.Max(0,Math.Floor(sourceIn)-1);
         var filter=$"trim=start={F(sourceIn-seek)},settb=AVTB,setpts=PTS+round(({F(seek-sourceIn)})/TB),"+
@@ -48,23 +60,29 @@ internal static class SubjectRotoscopeService
         }
         using var lease=await GlobalResourceManager.Shared.AcquireAsync(
             GlobalResourceManager.Priority.Normal,2,1,token,"AI roto inference");
-        return await Task.Run(()=>SubjectModelCache.Use(model,lease.Token,session=>{
+        var result=await Task.Run(()=>SubjectModelCache.Use(model,lease.Token,(session,inferenceToken)=>{
             var contours=new List<SubjectIsolationService.SubjectContour>(frames.Count);
             using var writer=new DenseSubjectCodec.Writer();
             for(int i=0;i<frames.Count;i++)
             {
-                lease.Token.ThrowIfCancellationRequested();
+                inferenceToken.ThrowIfCancellationRequested();
                 progress?.Report($"AI segmentation {i+1}/{frames.Count}…");
-                var prediction=SubjectIsolationService.Predict(session,frames[i],lease.Token);
-                if(dense)writer.Add(Time(indices[i]),DenseSubjectCodec.FromPrediction(prediction));
-                else contours.Add(Refine(SubjectIsolationService.ExtractContours(prediction,lease.Token),prediction));
+                var prediction=SubjectIsolationService.Predict(session,frames[i],inferenceToken);
+                if(dense)writer.Add(Time(indices[i]),DenseSubjectCodec.FromPrediction(prediction),
+                    i==0?null:SubjectMatteMotion.Estimate(frames[i-1],frames[i],inferenceToken));
+                else contours.Add(Refine(SubjectIsolationService.ExtractContours(prediction,inferenceToken),prediction));
             }
-            if(!dense)return Build(contours,indices.Select(Time).ToArray(),duration,lease.Token);
+            if(!dense)return Build(contours,indices.Select(Time).ToArray(),duration,inferenceToken);
             var mask=new ClipMask(Guid.NewGuid().ToString("N"),ClipMaskShape.DenseSubject,"AI soft matte",
                 Feather:0,DenseMatte:writer.Finish());
             if(!ClipMask.IsValid(mask,duration))throw new InvalidOperationException("Invalid dense AI matte.");
             return mask;
         }),lease.Token);
+        lease.Token.ThrowIfCancellationRequested();
+        if(MaskGeometry.FileRevision(path)!=revision)throw new InvalidOperationException("AI source changed during analysis.");
+        if(cache is not null && result.DenseMatte is { } matte)
+            await SubjectAnalysisCache.PublishAsync(cache,matte,()=>MaskGeometry.FileRevision(path)==revision,lease.Token);
+        return result;
     }
 
     // Approximate local soft-edge width. This is not dense hair matting.

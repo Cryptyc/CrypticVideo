@@ -9,7 +9,7 @@ namespace CrypticVideo.Services;
 internal static class DenseSubjectCodec
 {
     internal const int Side=320, Pixels=Side*Side, MaxFrames=512, MaxChars=4*1024*1024;
-    private sealed record Entry(double Time,byte[] Compressed);
+    private sealed record Entry(double Time,byte[] Compressed,SubjectMatteMotion.Field? Motion);
     private sealed record Bank(Entry[] Entries);
     private static readonly ConditionalWeakTable<DenseSubjectMatte,Bank> Banks=new();
     internal sealed class Writer : IDisposable
@@ -21,18 +21,20 @@ internal static class DenseSubjectCodec
         internal Writer()
         {
             _writer=new BinaryWriter(_stream);
-            _writer.Write(0x314d5643);_writer.Write(0);
+            _writer.Write(0x324d5643);_writer.Write(0);
         }
-        internal void Add(double time,byte[] alpha)
+        internal void Add(double time,byte[] alpha,SubjectMatteMotion.Field? motion=null)
         {
             if(!double.IsFinite(time)||time<0||time<=_last||alpha.Length!=Pixels||_count>=MaxFrames)
                 throw new InvalidOperationException("Invalid dense matte sample.");
             var buffer=new byte[BrotliEncoder.GetMaxCompressedLength(Pixels)];
             if(!BrotliEncoder.TryCompress(alpha,buffer,out int bytes,quality:3,window:18))
                 throw new InvalidOperationException("Cannot compress dense matte.");
-            if((_stream.Length+12+bytes+2)/3*4>MaxChars)
+            if((_stream.Length+13+bytes+(motion is null?0:SubjectMatteMotion.Field.ByteCount)+2)/3*4>MaxChars)
                 throw new InvalidOperationException("Dense matte storage budget exceeded. Split clip or use polygon roto.");
             _writer.Write(time);_writer.Write(bytes);_writer.Write(buffer,0,bytes);
+            _writer.Write(motion is not null);
+            motion?.Write(_writer);
             _last=time;_count++;
         }
         internal DenseSubjectMatte Finish()
@@ -49,7 +51,8 @@ internal static class DenseSubjectCodec
             throw new InvalidDataException("Invalid dense matte size.");
         using var stream=new MemoryStream(Convert.FromBase64String(matte.Data),false);
         using var reader=new BinaryReader(stream);
-        if(reader.ReadInt32()!=0x314d5643)throw new InvalidDataException("Unknown dense matte format.");
+        var magic=reader.ReadInt32();
+        if(magic!=0x314d5643 && magic!=0x324d5643)throw new InvalidDataException("Unknown dense matte format.");
         var count=reader.ReadInt32();
         if(count is <1 or >MaxFrames)throw new InvalidDataException("Invalid dense matte frame count.");
         var entries=new Entry[count];var last=-1.0;var scratch=new byte[Pixels];
@@ -61,7 +64,9 @@ internal static class DenseSubjectCodec
                 throw new InvalidDataException("Invalid dense matte entry.");
             var compressed=reader.ReadBytes(bytes);
             Decode(compressed,scratch);
-            entries[i]=new(time,compressed);last=time;
+            var motion=magic==0x324d5643 && reader.ReadBoolean()?SubjectMatteMotion.Field.Read(reader):null;
+            if(i==0 && motion is not null)throw new InvalidDataException("Unexpected first-frame motion.");
+            entries[i]=new(time,compressed,motion);last=time;
         }
         if(stream.Position!=stream.Length)throw new InvalidDataException("Trailing matte bytes.");
         return new(entries);
@@ -87,11 +92,15 @@ internal static class DenseSubjectCodec
         private byte[] _a=new byte[Pixels],_b=new byte[Pixels];
         private int _i=-1,_j=-1;
         private double _phase;
+        private byte[]? _warped;
+        private double _lastTime=double.NaN;
         internal Sampler(DenseSubjectMatte matte)
         { _entries=Banks.GetValue(matte,Read).Entries;_offset=matte.Offset; }
         internal void At(double time)
         {
             time+=_offset;
+            if(time==_lastTime)return;
+            _lastTime=time;
             int lo=0,hi=_entries.Length-1;
             while(lo<hi){int mid=(lo+hi)/2;if(_entries[mid].Time<time)lo=mid+1;else hi=mid;}
             int j=lo,i=Math.Max(0,j-1);
@@ -101,6 +110,9 @@ internal static class DenseSubjectCodec
             if(_i!=i){Decode(_entries[i].Compressed,_a);_i=i;}
             if(_j!=j){Decode(_entries[j].Compressed,_b);_j=j;}
             _phase=i==j?0:Math.Clamp((time-_entries[i].Time)/(_entries[j].Time-_entries[i].Time),0,1);
+            _warped=null;
+            if(i!=j && _phase>0 && _phase<1 && _entries[j].Motion is { } motion)
+                _warped=motion.Warp(_a,_b,_phase);
         }
         internal float Coverage(double u,double v)
         {
@@ -112,7 +124,7 @@ internal static class DenseSubjectCodec
                 return (p[y0*Side+x0]*(1-tx)+p[y0*Side+x1]*tx)*(1-ty)+
                     (p[y1*Side+x0]*(1-tx)+p[y1*Side+x1]*tx)*ty;
             }
-            return (float)((Sample(_a)*(1-_phase)+Sample(_b)*_phase)/255);
+            return (float)((_warped is { } warped?Sample(warped):Sample(_a)*(1-_phase)+Sample(_b)*_phase)/255);
         }
     }
     // Do not normalize independently per frame: preserve empty foreground.

@@ -1,28 +1,28 @@
-# PR 15 — AI segmentation and masking (first implementation)
+# PR 15 — AI segmentation and masking
 
-Select an unlocked source video clip with a free mask slot and no time remap or stabilization.
-Choose a trusted, self-contained U²-Net-compatible ONNX model using the existing model picker.
-Choose **AI roto whole clip (up to 20 s)** in Masks & Motion Tracking. The analysis creates one
-undoable clip-alpha mask, revealing the subject over lower tracks. Existing single-frame isolation
-and manual mask editing remain available. Split longer clips before analysing.
+Choose a trusted local U²-Net-compatible ONNX model in Masks & Motion Tracking.
+Single-frame isolation creates editable contours. AI polygon roto generates shape keys;
+AI soft alpha matte stores compressed probability planes (including empty frames and
+changing topology), uses existing timed software mask rendering and supports invert
+and normal mask combination. Analysis is bounded to 120 seconds and 160 samples;
+dense embedded data is bounded to 4 MiB per mask. Split longer or unusually complex shots.
+Dense probability masks are not a dedicated high-resolution hair-matting network.
 
-The pass samples the sequence timestamp lattice at approximately 8 Hz (at most 160 RGB frames,
-including the last frame), decodes before acquiring the inference lease, and validates model identity
-once for the exclusive batch. Each sample uses fresh inference. Ring matching, cyclic anchor
-correspondence, subpixel stabilization and prediction-derived per-edge feather produce ordinary
-editable polygon shape keys; they reuse existing save/load, trimming and preview/export paths.
-The complete pass fails without modifying the clip when topology changes, correspondence is lost,
-coverage cannot be represented or decoding/inference is cancelled.
+Dense bank v2 stores confidence-gated bidirectional CPU block-motion fields between
+sampled source images. Software rendering warps both endpoint alpha planes once per
+output frame; unreliable regions and scene cuts use the nearest anchor. Legacy v1
+banks retain linear interpolation. Derived dense analysis results are cached using
+the shared persistent cache quota, source revision, timing and verified model hash.
 
-Optional Windows GPU build: `dotnet build -p:EnableSubjectDirectML=true`. It uses the same pinned
-ONNX Runtime version via DirectML, sequential execution, adapter 0 and no memory patterns. CPU is
-the default build; session initialization can fall back to CPU. Set `CRYPTICVIDEO_SUBJECT_CPU=1`
-before launching to bypass GPU provider selection. CPU and GPU inference still return host tensors.
-GPU memory is not independently hard capped; a runtime GPU failure aborts the pass.
+Optional Windows GPU inference: dotnet build -p:EnableSubjectDirectML=true.
+DirectML is admitted only when the shared GPU scheduler grants exclusive tracking
+ownership; CPU otherwise. GPU sessions are disposed before releasing admission;
+preemption or runtime provider failure restarts the pure batch on CPU. Model
+validation is CPU-only. CRYPTICVIDEO_SUBJECT_CPU=1 disables GPU selection.
+GPU admission is cooperative, not a hard VRAM cap or isolated process watchdog.
 
-## Qualification and remaining scope
-Run the existing PlaybackEffectsChecks console suite for synthetic translation, manual correction,
-topology and cancellation checks. Windows build, real model inference, DirectML and render parity
-are not yet qualified. True dense alpha/hair matting, optical-flow propagation between AI samples,
-topology-changing shots, long-shot continuation, subject selection/identity and dedicated GPU
-memory admission remain outstanding. Per-edge feather is an approximation, not a dense matte.
+## Qualification still required
+Run PlaybackEffectsChecks and actual Windows CPU/DirectML inference and preview/export
+parity tests. Native GPU dense-mask compositing and GPU optical-flow propagation remain
+unimplemented (software fallback). Interactive prompts/identity tracking, high-resolution
+matting, arbitrary-length analysis and confidence overlays remain future work.
