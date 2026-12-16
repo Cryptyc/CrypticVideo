@@ -74,7 +74,7 @@ internal sealed class SourceEditHistory : IProjectHistory
 internal static class SourceReplacementPolicy
 {
     public static bool HasSourceDependentVideoAnalysis(TimelineClip clip) =>
-        clip.Stabilization.Enabled || clip.Masks.Any(m => m.Track is { Count: > 0 } || m.PolygonKeys is { Count: > 0 });
+        clip.Stabilization.Enabled || clip.Masks.Any(m => m.DenseMatte is not null || m.Track is { Count: > 0 } || m.PolygonKeys is { Count: > 0 });
 
     public static bool HasSourceDependentAnalysis(TimelineClip clip) =>
         HasSourceDependentVideoAnalysis(clip) || SourceProcessingService.HasSampledAnalysis(clip.DialogueCleanup);

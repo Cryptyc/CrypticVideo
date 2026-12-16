@@ -117,10 +117,29 @@ internal static class NativeExportWorker
             throw new ArgumentException("Invalid worker stage count.");
         var timeBytes = MemoryMarshal.AsBytes(times.AsSpan());
         var layerBytes = MemoryMarshal.AsBytes(layers.AsSpan());
-        var result = new byte[timeBytes.Length + layerBytes.Length];
+        var dense=GpuDenseMaskFrame.Get(layers,times)?.Pack()??Array.Empty<ushort>();
+        var alpha=MemoryMarshal.AsBytes(dense.AsSpan());
+        var result = new byte[checked(timeBytes.Length + layerBytes.Length + sizeof(int) + alpha.Length)];
         timeBytes.CopyTo(result.AsSpan());
         layerBytes.CopyTo(result.AsSpan(timeBytes.Length));
+        int offset=timeBytes.Length+layerBytes.Length;
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(result.AsSpan(offset),dense.Length);
+        alpha.CopyTo(result.AsSpan(offset+sizeof(int)));
         return result;
+    }
+
+    internal static void ReadFrame(Stream input,double[] times,GpuLayerConstants[] layers)
+    {
+        input.ReadExactly(MemoryMarshal.AsBytes(times.AsSpan()));
+        input.ReadExactly(MemoryMarshal.AsBytes(layers.AsSpan()));
+        Span<byte> header=stackalloc byte[sizeof(int)];input.ReadExactly(header);
+        int count=System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(header);
+        if(count<0 || count%DenseSubjectCodec.Pixels!=0 || count/DenseSubjectCodec.Pixels>GpuDenseMaskFrame.MaximumPlanes)
+            throw new InvalidDataException("Invalid native worker alpha count.");
+        var alpha=new ushort[count];
+        input.ReadExactly(MemoryMarshal.AsBytes(alpha.AsSpan()));
+        GpuDenseMaskFrame.AttachPacked(layers,alpha);
+        _=GpuDenseMaskFrame.Get(layers,times);
     }
 
     internal static async Task<string> EncodeAsync(GpuCompositePlan plan, RenderSequence sequence,
@@ -386,8 +405,7 @@ internal static class NativeExportWorker
                 var layers = new GpuLayerConstants[stages];
                 for (long index = 0; index < count; index++)
                 {
-                    input.ReadExactly(MemoryMarshal.AsBytes(times.AsSpan()));
-                    input.ReadExactly(MemoryMarshal.AsBytes(layers.AsSpan()));
+                    ReadFrame(input,times,layers);
                     var wait = Stopwatch.StartNew();
                     while (renderer.Render(times, layers, 0, out _) ==
                         NativeGpuCompositor.FrameStatus.Busy)
@@ -456,8 +474,7 @@ internal static class NativeExportWorker
             Ready();
             for(long frame=0;frame<count;frame++)
             {
-                input.ReadExactly(MemoryMarshal.AsBytes(times.AsSpan()));
-                input.ReadExactly(MemoryMarshal.AsBytes(layers.AsSpan()));
+                ReadFrame(input,times,layers);
                 var wait=Stopwatch.StartNew();
                 while(renderer.Render(times,layers,0,out _)==NativeGpuCompositor.FrameStatus.Busy)
                 {
@@ -531,8 +548,7 @@ internal static class NativeExportWorker
                 var pixels = encoder.StandardInput.BaseStream;
                 for (long frame = 0; frame < count; frame++)
                 {
-                    input.ReadExactly(MemoryMarshal.AsBytes(times.AsSpan()));
-                    input.ReadExactly(MemoryMarshal.AsBytes(layers.AsSpan()));
+                    ReadFrame(input,times,layers);
                     var wait = Stopwatch.StartNew();
                     while (renderer.Render(times, layers, 0, out _) ==
                         NativeGpuCompositor.FrameStatus.Busy)

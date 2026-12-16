@@ -37,9 +37,9 @@ internal static class SubjectIsolationService
     }
 
     private static SubjectContour Infer(byte[] rgb,SubjectModelSettings model,CancellationToken token) =>
-        SubjectModelCache.Use(model,token,session=>Run(session,rgb,token));
+        SubjectInferenceWorker.ConsumeBatch(model,new[]{rgb},token,next=>ExtractContours(next(0),token));
 
-    private static SubjectContour Run(InferenceSession session,byte[] rgb,CancellationToken token)
+    internal static float[] Predict(InferenceSession session,byte[] rgb,CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         var input=session.InputMetadata.First();
@@ -62,7 +62,7 @@ internal static class SubjectIsolationService
             var prediction=results.First().AsTensor<float>();
             if(!prediction.Dimensions.ToArray().SequenceEqual(new[]{1,1,Side,Side}))
                 throw new InvalidOperationException("Unexpected model output dimensions.");
-            return ExtractContours(prediction.ToArray(),token);
+            return prediction.ToArray();
         }
         catch(OnnxRuntimeException) when(token.IsCancellationRequested)
         {

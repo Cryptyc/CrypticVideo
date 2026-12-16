@@ -182,6 +182,7 @@ internal static class ProfessionalTrimEditing
             {
                 // Preserve editorial transforms, grading, effects, fades and
                 // static/hand-authored mask shapes; invalidate source tracking.
+                replacement.Masks.RemoveAll(m=>m.DenseMatte is not null);
                 replacement.Stabilization = replacement.Stabilization with { Enabled = false };
                 replacement.DialogueCleanup = replacement.DialogueCleanup with
                 { NoiseBands = null, LoudnessMatchGainDb = 0 };

@@ -8,6 +8,11 @@ internal static class Program
     [STAThread]
     public static void Main(string[] args)
     {
+        if (SubjectInferenceWorker.IsMode(args))
+        {
+            Environment.ExitCode=SubjectInferenceWorker.Run();
+            return;
+        }
         if (NativeOpticalFlowTracker.IsMode(args))
         {
             Environment.ExitCode=NativeOpticalFlowTracker.Run();

@@ -175,6 +175,7 @@ internal static class NativeGpuExportService
         if (count <= 0 || !rate.IsValid) throw new ArgumentOutOfRangeException(nameof(sequence));
         var samples = new SortedSet<long>();
         var optionalMaskSamples = new List<(long Frame, long Span)>();
+        var matteWitnesses=new List<(long Frame,double Score)>();
         void Add(long frame)
         {
             if (frame >= 0 && frame < count)
@@ -290,6 +291,27 @@ internal static class NativeGpuExportService
             foreach (var mask in clip.Effects.Masks??Array.Empty<ClipMask>())
             {
                 if (!mask.Enabled) continue;
+                if(mask.DenseMatte is { } matte)
+                {
+                    var witnesses=DenseSubjectCodec.ParityWitnesses(matte).Where(w=>
+                        w.Time>=clip.MaskLocalStart && w.Time<clip.MaskLocalStart+clip.Duration).ToArray();
+                    foreach(var w in witnesses)
+                    {
+                        double time=clip.Start+w.Time-clip.MaskLocalStart;
+                        if(w.Cut)Around(time);
+                        else matteWitnesses.Add((Frame(time),w.Score));
+                    }
+                    if(witnesses.Length>0)
+                    {
+                        Add(Frame(clip.Start+witnesses[0].Time-clip.MaskLocalStart));
+                        Add(Frame(clip.Start+witnesses[^1].Time-clip.MaskLocalStart));
+                        foreach(double fraction in new[]{.25,.5,.75})
+                            Add(Frame(clip.Start+witnesses[(int)Math.Round((witnesses.Length-1)*fraction)].Time-clip.MaskLocalStart));
+                    }
+                    if(samples.Count>MaximumParitySamples)
+                        throw new NotSupportedException("Dense matte scene cuts exceed native parity witness budget.");
+                    continue;
+                }
                 double shutter = mask.HasMotionBlur ? mask.MotionBlurSeconds / 2 : 0;
                 double first = clip.MaskLocalStart - shutter;
                 double last = clip.MaskLocalStart + clip.Duration + shutter;
@@ -405,6 +427,11 @@ internal static class NativeGpuExportService
         }
         if (samples.Count > MaximumParitySamples)
             throw new NotSupportedException("Native export cannot cover all edit boundaries within its bounded parity budget.");
+        foreach(var candidate in matteWitnesses.OrderByDescending(w=>w.Score).ThenBy(w=>w.Frame))
+        {
+            if(samples.Count>=MaximumParitySamples)break;
+            Add(candidate.Frame);
+        }
         foreach(var candidate in optionalMaskSamples.OrderByDescending(s=>s.Span).ThenBy(s=>s.Frame))
         {
             if(samples.Count>=MaximumParitySamples)break;

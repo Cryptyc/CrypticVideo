@@ -4,7 +4,7 @@ using Microsoft.ML.OnnxRuntime;
 
 namespace CrypticVideo.Services;
 
-/// <summary>One exclusively leased CPU session. Native inference allocations
+/// <summary>One exclusively leased inference session. Native inference allocations
 /// are estimated rather than hard-capped by the CLR.</summary>
 internal static class SubjectModelCache
 {
@@ -14,6 +14,8 @@ internal static class SubjectModelCache
     private static readonly object Gate=new();
     private static InferenceSession? _session;
     private static SubjectModelSettings? _identity;
+    private static bool _usingDirectML;
+    private static bool _directMLFailed;
     private static long _lastUse,_baseline,_hits,_loads,_evictions;
     private static readonly Timer IdleTimer=new(_=>TrimIdle(),null,
         TimeSpan.FromSeconds(15),TimeSpan.FromSeconds(15));
@@ -27,24 +29,48 @@ internal static class SubjectModelCache
         return await Task.Run(()=>WithGate(lease.Token,()=>{
             using var file=OpenModel(path);
             var identity=new SubjectModelSettings(Path.GetFullPath(path),Hash(file,lease.Token));
-            EnsureSession(file,identity,lease.Token);
+            EnsureSession(file,identity,lease.Token,false);
             return identity;
         }),lease.Token);
     }
 
     internal static T Use<T>(SubjectModelSettings identity,CancellationToken token,
-        Func<InferenceSession,T> run) => WithGate(token,()=>{
+        Func<InferenceSession,CancellationToken,T> run,bool allowGpu=false) => WithGate(token,()=>{
         using var file=OpenModel(identity.Path);
         if(!Hash(file,token).Equals(identity.Sha256,StringComparison.OrdinalIgnoreCase))
         {
             Evict();
             throw new InvalidOperationException("The configured ONNX model changed. Select and validate it again.");
         }
-        var session=EnsureSession(file,identity,token);
+        using var gpu=allowGpu && OperatingSystem.IsWindows() && !_directMLFailed &&
+            Environment.GetEnvironmentVariable("CRYPTICVIDEO_SUBJECT_CPU")!="1" && DirectMLBuild
+            ?GpuWorkloadAdmission.Shared.TryAcquireTracking():null;
+        using var linked=CancellationTokenSource.CreateLinkedTokenSource(token,gpu?.Preemption??CancellationToken.None);
+        var session=EnsureSession(file,identity,token,gpu is not null && !linked.IsCancellationRequested);
+        if(!_usingDirectML)gpu?.Dispose();
         try
         {
             token.ThrowIfCancellationRequested();
-            var result=run(session);
+            T result;
+            try
+            {
+                var runToken=_usingDirectML?linked.Token:token;
+                result=run(session,runToken);
+                runToken.ThrowIfCancellationRequested();
+            }
+            catch(Exception ex) when(!allowGpu && _usingDirectML && !token.IsCancellationRequested &&
+                (ex is OnnxRuntimeException || ex is OperationCanceledException && linked.IsCancellationRequested))
+            {
+                // Restart the entire pure inference batch: never mix partial GPU and CPU results.
+                DiagnosticsLog.LogIgnored("Subject DirectML runtime failure; retrying on CPU",ex);
+                if(!linked.IsCancellationRequested)_directMLFailed=true;
+                Evict();
+                gpu?.Dispose();
+                token.ThrowIfCancellationRequested();
+                file.Position=0;
+                session=EnsureSession(file,identity,token,false);
+                result=run(session,token);
+            }
             token.ThrowIfCancellationRequested();
             CheckResidentBudget();
             return result;
@@ -53,9 +79,22 @@ internal static class SubjectModelCache
         finally
         {
             _lastUse=Stopwatch.GetTimestamp();
-            if(UnderPressure())Evict();
+            if(_usingDirectML || UnderPressure())Evict();
         }
     });
+
+    internal static bool DirectMLBuild =>
+#if SUBJECT_DIRECTML
+        true;
+#else
+        false;
+#endif
+    internal static void VerifyIdentity(SubjectModelSettings identity,CancellationToken token)
+    {
+        using var file=OpenModel(identity.Path);
+        if(!Hash(file,token).Equals(identity.Sha256,StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("The configured ONNX model changed. Select and validate it again.");
+    }
 
     private static T WithGate<T>(CancellationToken token,Func<T> work)
     {
@@ -120,14 +159,14 @@ internal static class SubjectModelCache
         }
     }
 
-    private static InferenceSession EnsureSession(FileStream file,SubjectModelSettings identity,CancellationToken token)
+    private static InferenceSession EnsureSession(FileStream file,SubjectModelSettings identity,CancellationToken token,bool allowGpu)
     {
         if(UnderPressure())
         {
             Evict();
             throw new InvalidOperationException("Subject inference is unavailable under current memory pressure.");
         }
-        if(_session is not null && _identity==identity)
+        if(_session is not null && _identity==identity && (!allowGpu || _usingDirectML))
         {
             CheckResidentBudget();_hits++;_lastUse=Stopwatch.GetTimestamp();return _session!;
         }
@@ -143,14 +182,35 @@ internal static class SubjectModelCache
             EnableCpuMemArena=false,EnableMemoryPattern=false,
             GraphOptimizationLevel=GraphOptimizationLevel.ORT_ENABLE_BASIC };
         InferenceSession? candidate=null;
+        bool directML=false;
         try
         {
-            candidate=new InferenceSession(bytes,options);
+            #if SUBJECT_DIRECTML
+            if(allowGpu && OperatingSystem.IsWindows() && !_directMLFailed &&
+                Environment.GetEnvironmentVariable("CRYPTICVIDEO_SUBJECT_CPU")!="1")
+            {
+                try
+                {
+                    using var gpu=new SessionOptions {
+                        IntraOpNumThreads=2,InterOpNumThreads=1,
+                        EnableCpuMemArena=false,EnableMemoryPattern=false,
+                        ExecutionMode=ExecutionMode.ORT_SEQUENTIAL,
+                        GraphOptimizationLevel=GraphOptimizationLevel.ORT_ENABLE_BASIC };
+                    gpu.AppendExecutionProvider_DML(0);
+                    candidate=new InferenceSession(bytes,gpu);
+                    directML=true;
+                }
+                catch(Exception ex) when(ex is OnnxRuntimeException or DllNotFoundException or EntryPointNotFoundException or NotSupportedException)
+                { _directMLFailed=true; DiagnosticsLog.LogIgnored("Subject DirectML initialization; using CPU",ex); }
+            }
+#endif
+            token.ThrowIfCancellationRequested();
+            candidate ??= new InferenceSession(bytes,options);
             ValidateMetadata(candidate);
             token.ThrowIfCancellationRequested();
             if(PrivateBytes()-_baseline>MaxSessionEstimate || UnderPressure())
                 throw new InvalidOperationException("Subject model exceeds the memory budget.");
-            _session=candidate;candidate=null;_identity=identity;
+            _session=candidate;candidate=null;_identity=identity;_usingDirectML=directML;
             _loads++;_lastUse=Stopwatch.GetTimestamp();
             return _session;
         }
@@ -174,7 +234,7 @@ internal static class SubjectModelCache
 
     private static void Evict()
     {
-        var old=_session;_session=null;_identity=null;
+        var old=_session;_session=null;_identity=null;_usingDirectML=false;
         if(old is not null){old.Dispose();_evictions++;}
     }
 

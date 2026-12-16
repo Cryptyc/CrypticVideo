@@ -35,6 +35,7 @@ internal sealed record ClipAttributeSnapshot(string SourceName, TimelineClip Val
     {
         var copy = Values.Copy(Values.Start, Values.Duration, Values.SourceIn);
         copy.DialogueCleanup = SourceProcessingService.ClearSampledAnalysis(copy.DialogueCleanup);
+        copy.Masks.RemoveAll(m=>m.DenseMatte is not null);
         for (var i = 0; i < copy.Masks.Count; i++)
         {
             var mask=copy.Masks[i];
@@ -157,6 +158,11 @@ internal static class ClipAttributeEditing
         ClipMask[]? masks = null;
         if (groups.HasFlag(ClipAttributeKinds.Masks))
         {
+            if(source.Masks.Any(m=>m.DenseMatte is not null) &&
+                (source.MediaId!=target.MediaId || source.SourceIn!=target.SourceIn ||
+                 source.Duration!=target.Duration || target.IsAdjustmentLayer || target.TimeRemap.Enabled ||
+                 target.Stabilization.Enabled))
+                throw new InvalidOperationException("Dense AI matte can only be pasted onto the identical source range.");
             masks = source.Masks.Select(mask => mask.DeepCopy() with
             {
                 Id = Guid.NewGuid().ToString("N"),

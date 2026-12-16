@@ -4,6 +4,11 @@ using System.Text.Json;
 using CrypticVideo.Models;
 using CrypticVideo.Services;
 
+if (SubjectInferenceWorker.IsMode(args))
+{
+    Environment.ExitCode=SubjectInferenceWorker.Run();
+    return;
+}
 if (NativeOpticalFlowTracker.IsMode(args))
 {
     Environment.ExitCode=NativeOpticalFlowTracker.Run();
@@ -28,6 +33,8 @@ if (args.Length > 0 && args[0] == "--motion-graphics-smoke")
     catch (Exception ex) { Console.Error.WriteLine(ex); Environment.ExitCode = 1; }
     return;
 }
+CrypticVideo.Tests.SubjectRotoscopeChecks.Contracts();
+CrypticVideo.Tests.DenseSubjectChecks.Contracts();
 CrypticVideo.Tests.AdvancedKeyframeChecks.Contracts();
 if (args.Length > 0 && args[0] == "--advanced-keyframe-smoke")
 {
@@ -1786,6 +1793,45 @@ Check("tracking admission is retained until isolated worker retires", () =>
     Expect(admission.NativeGpuAllowed,"confirmed tracking retirement did not release barrier");
 });
 
+Check("owned GPU helper retirement transfers admission after failed stop", () =>
+{
+    var admission=new GpuWorkloadAdmission();
+    var lease=admission.TryAcquireTracking()??throw new InvalidOperationException("tracking lease refused");
+    var exit=new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    Task? deferred=null;
+    bool disposed=false;
+    async Task Reap()
+    {
+        await exit.Task.ConfigureAwait(false);
+        disposed=true;
+        lease.Dispose();
+    }
+    try
+    {
+        try
+        {
+            ChildProcess.RetireOwnedAsync(()=>Task.FromException(new TimeoutException("simulated stop failure")),
+                ()=>{disposed=true;return Task.CompletedTask;},lease,Reap,drain=>deferred=drain)
+                .GetAwaiter().GetResult();
+            throw new InvalidOperationException("failed stop was swallowed");
+        }
+        catch(TimeoutException) { }
+        Expect(deferred is not null && !deferred.IsCompleted && !disposed &&
+            !admission.NativeGpuAllowed && admission.TryAcquireTracking() is null,
+            "failed stop released GPU ownership before worker exit");
+    }
+    finally {exit.TrySetResult(true);deferred?.GetAwaiter().GetResult();lease.Dispose();}
+    Expect(disposed && admission.NativeGpuAllowed,"reaped worker leaked GPU admission");
+
+    var healthy=admission.TryAcquireTracking()??throw new InvalidOperationException("tracking lease refused after reap");
+    bool healthyDisposed=false;
+    ChildProcess.RetireOwnedAsync(()=>Task.CompletedTask,
+        ()=>{healthyDisposed=true;return Task.CompletedTask;},healthy,
+        ()=>throw new InvalidOperationException("healthy worker was reaped"),
+        _=>throw new InvalidOperationException("healthy worker was deferred")).GetAwaiter().GetResult();
+    Expect(healthyDisposed && admission.NativeGpuAllowed,"healthy worker did not release admission");
+});
+
 Check("native GPU export admission preserves software, HDR, professional and fractional-frame delivery", () =>
 {
     var rate = SequenceFrameRate.Fps59_94;
@@ -2066,11 +2112,11 @@ Check("isolated native worker protocol is bounded, preserves uniforms and reject
         new GpuLayerConstants { Operation = new System.Numerics.Vector4(5, 6, 7, 8) }
     };
     var packet = NativeExportWorker.Frame(times, uniforms);
-    Expect(packet.Length == 2 * (sizeof(double) + GpuLayerConstants.AbiBytes), "worker frame protocol size changed");
+    Expect(packet.Length == 2 * (sizeof(double) + GpuLayerConstants.AbiBytes)+sizeof(int), "worker frame protocol size changed");
     var decodedTimes = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, double>(
         packet.AsSpan(0, 2 * sizeof(double)));
     var decodedLayers = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, GpuLayerConstants>(
-        packet.AsSpan(2 * sizeof(double)));
+        packet.AsSpan(2 * sizeof(double),2*GpuLayerConstants.AbiBytes));
     Expect(decodedTimes[0] == -1 && decodedTimes[1] == 1.25 &&
         decodedLayers[0].Transform.W == 4 && decodedLayers[1].Operation.X == 5,
         "worker frame serialization changed");

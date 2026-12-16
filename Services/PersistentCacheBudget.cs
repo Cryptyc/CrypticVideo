@@ -31,7 +31,7 @@ internal sealed class PersistentCacheBudget
 
     private static readonly string[] Suffixes =
         { ".scene.jsonl", ".visual.jsonl", ".audio.jsonl", ".dialogue.jsonl",
-          ".wave.v1.bin", ".thumb.v1.bin" };
+          ".wave.v1.bin", ".thumb.v1.bin", ".subject.v2.bin" };
     private readonly string _root;
     private readonly string[] _directories;
     private readonly long _bytes;

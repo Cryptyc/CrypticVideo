@@ -139,6 +139,17 @@ internal static class TimelineEditValidation
                 !double.IsFinite(clip.Start + clip.Duration) || !double.IsFinite(clip.SourceIn))
                 throw new InvalidOperationException("Invalid clip timing or track.");
             old.TryGetValue(clip.Id, out var prior);
+            if(live.TryGetValue(clip.Id,out var denseClip) && denseClip.Masks.Any(m=>m.DenseMatte is not null))
+            {
+                bool still=project.Media.Any(a=>a.Id==denseClip.MediaId && a.IsStillImage);
+                if(denseClip.Masks.Any(m=>m.DenseMatte is { } matte &&
+                    !DenseSubjectCodec.SourceCompatible(matte,denseClip.MediaId,denseClip.SourceIn,denseClip.Duration,
+                        still,denseClip.TimeRemap.Enabled,denseClip.Stabilization.Enabled) &&
+                    !(DenseSubjectCodec.IsLegacy(matte) && prior is not null && prior.MediaId==clip.MediaId &&
+                        prior.SourceIn==clip.SourceIn && prior.Duration==clip.Duration && prior.TimeRemapJson==clip.TimeRemapJson &&
+                        prior.Stabilization==clip.Stabilization && prior.MasksJson==clip.MasksJson)))
+                    throw new InvalidOperationException("This edit exceeds the AI matte source range or changes its source mapping. Remove or reanalyse the AI matte first.");
+            }
             if ((prior is null || prior.KeyframesJson!=clip.KeyframesJson || prior.Duration!=clip.Duration) &&
                 live.TryGetValue(clip.Id,out var model) && !ClipKeyframeMath.ValidKeys(model,model.Keyframes))
                 throw new InvalidOperationException("Invalid clip animation keys or keyframe limit exceeded.");

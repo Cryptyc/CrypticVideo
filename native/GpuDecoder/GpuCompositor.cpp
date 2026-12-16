@@ -126,6 +126,7 @@ Texture2D LayerImage : register(t1);
 Texture2D<float2> MaskImage : register(t2);
 Texture2D OriginalImage : register(t4);
 Texture3D<float4> GradeLut : register(t5);
+Texture2DArray<float> DenseAlpha : register(t6);
 Buffer<float4> MaskBank : register(t3);
 SamplerState LinearSampler : register(s0);
 cbuffer Params : register(b0) {
@@ -219,7 +220,12 @@ float BankMaskCoverage(float2 uv,int index,int offset) {
     int kind=(int)header.x;
     int first=offset+8+index*128;
     float alpha=0;
-    if(kind==3) {
+    if(kind==4) {
+        // Analytic coverage uses the legacy integer-pixel origin.
+        // Dense planes instead use the software rasterizer's pixel centres.
+        float2 centre=uv+.5/max(MaskControl.zw,float2(1,1));
+        alpha=DenseAlpha.SampleLevel(LinearSampler,float3(centre,MaskBank[first].x),0);
+    } else if(kind==3) {
         float4 bounds=MaskBank[offset+4+index];
         if(any(uv<bounds.xy)||any(uv>bounds.zw)) return header.w<0?1:0;
         int count=clamp((int)abs(header.w),3,128);
@@ -1597,6 +1603,11 @@ class Compositor {
     bool _hdrReferencePq=false;
     ComPtr<ID3D11Buffer> _maskGeometry;
     ComPtr<ID3D11ShaderResourceView> _maskGeometryView;
+    ComPtr<ID3D11Texture2D> _denseTexture;
+    ComPtr<ID3D11ShaderResourceView> _denseView;
+    int _denseCapacity{},_denseCount{};
+    uint64_t _denseRevision{};
+    static constexpr int kDenseSide=320,kDensePixels=kDenseSide*kDenseSide,kDenseMax=kMaxStages*4;
     std::array<MaskCacheEntry,4> _maskCache;
     uint64_t _maskClock{};
     MaskCacheStats _maskStats{};
@@ -2628,15 +2639,17 @@ class Compositor {
         const uint64_t bytes=static_cast<uint64_t>(_width)*_height*4;
         // A single cheap primitive is usually faster in the composite
         // itself. Rasterize polygon masks and expensive combinations.
-        bool complex=count>1;
-        for(int mask=0;mask<count;++mask)
+        bool complex=count>1,dense=false;
+        for(int mask=0;mask<count;++mask) {
+            dense=dense || params.maskBank[mask].x==4;
             complex=complex || params.maskBank[mask].x==3 || params.maskBank[520+mask].x>0;
+        }
         auto direct=[&]()->ID3D11ShaderResourceView* {
             ++_maskStats.directDraws;
             UploadMaskGeometry(params,count);
             return nullptr;
         };
-        if(!complex || !_maskPs || _maskRasterUnavailable || MemoryPressured() || bytes>kMaskCacheBytes)
+        if(dense || !complex || !_maskPs || _maskRasterUnavailable || MemoryPressured() || bytes>kMaskCacheBytes)
             return direct();
         const size_t capacity=static_cast<size_t>(std::min<uint64_t>(
             _maskCache.size(),kMaskCacheBytes/bytes));
@@ -3196,10 +3209,12 @@ class Compositor {
         auto* maskBase=source.flowBaseActive && !overrideOriginal?source.flow->BaseView():original;
         ID3D11ShaderResourceView* inputs[]={nullptr,filtered,nullptr,_maskGeometryView.Get(),maskBase};
         _context->PSSetShaderResources(0,5,inputs);
+        _context->PSSetShaderResources(6,1,_denseView.GetAddressOf());
         _context->OMSetRenderTargets(1,workspace->mask.target.GetAddressOf(),nullptr);
         _context->Draw(3,0);
         ID3D11ShaderResourceView* empty[]={nullptr,nullptr,nullptr,nullptr,nullptr};
         _context->PSSetShaderResources(0,5,empty);
+        _context->PSSetShaderResources(6,1,empty);
         ID3D11RenderTargetView* target=nullptr;
         _context->OMSetRenderTargets(1,&target,nullptr);
         return workspace->mask.view.Get();
@@ -3305,9 +3320,11 @@ class Compositor {
             count && !coverage && !delivery?_maskGeometryView.Get():nullptr,
             params.advancedColour.w>.5f && !source.adjustment && !delivery?(source.flowBaseActive?source.flow->BaseView():(source.flowActive?source.FlowView():source.view.Get())):nullptr};
         _context->PSSetShaderResources(0,5,resources);
+        _context->PSSetShaderResources(6,1,_denseView.GetAddressOf());
         _context->Draw(3,0);
         ID3D11ShaderResourceView* nulls[]={nullptr,nullptr,nullptr,nullptr,nullptr};
         _context->PSSetShaderResources(0,5,nulls);
+        _context->PSSetShaderResources(6,1,nulls);
         ID3D11RenderTargetView* nullTarget=nullptr;
         _context->OMSetRenderTargets(1,&nullTarget,nullptr);
         return effectWritten;
@@ -3953,6 +3970,7 @@ public:
         _scopeSnapshot=RenderTexture{}; _scopeSnapshotReady=false;
         for(auto& entry:_maskCache) DropMask(entry);
         _maskRasterUnavailable=false;
+        _denseView.Reset();_denseTexture.Reset();_denseCapacity=0;
         for(size_t i=0;i<_pingpong.size();++i) DropScratch(i);
         DropEffectScratch();
         DropHistoryScratch();
@@ -4152,6 +4170,64 @@ public:
         }
     }
 
+    // Stamp the native copy so prefix/scrub equality cannot reuse old alpha.
+    int RenderDense(const double* times,const LayerConstants* layers,int stages,
+        const uint16_t* alpha,int slices,int samples,int slot,int* convertedCount) {
+        if(!times || !layers || !alpha || stages!=Count() || stages<1 || stages>kMaxStages ||
+            slices<1 || slices>kDenseMax || samples!=slices*kDensePixels || slot<0 || slot>=kPoolSize)
+            throw std::runtime_error("Invalid dense alpha frame payload.");
+        if(_hdrProfile && !_deliveryMode)
+            throw std::runtime_error("Dense alpha requires the unified HDR delivery compositor.");
+        std::array<bool,kDenseMax> seen{};
+        int used=0;
+        std::vector<LayerConstants> stamped(layers,layers+stages);
+        const uint64_t revision=++_denseRevision;
+        for(int stage=0;stage<stages;++stage) {
+            if(times[stage]<0)continue;
+            auto& layer=stamped[stage];
+            if(!std::isfinite(layer.operation.z) || layer.operation.z<0 || layer.operation.z>4 ||
+                layer.operation.z!=static_cast<int>(layer.operation.z))
+                throw std::runtime_error("Invalid dense alpha stage mask count.");
+            for(int mask=0;mask<static_cast<int>(layer.operation.z);++mask) {
+                if(layer.maskBank[mask].x!=4)continue;
+                const int first=8+mask*128;
+                const float slice=layer.maskBank[first].x;
+                if(!std::isfinite(slice) || slice<0 || slice>=slices ||
+                    slice!=static_cast<int>(slice) || seen[static_cast<int>(slice)])
+                    throw std::runtime_error("Invalid dense alpha texture slice.");
+                for(int sample=1;sample<7;++sample)
+                    if(layer.maskBank[sample*520+mask].x>0)
+                        throw std::runtime_error("Dense mask shutter sampling is unsupported.");
+                seen[static_cast<int>(slice)]=true;++used;
+                layer.maskBank[first+1]=Float4{float(revision&65535),float((revision>>16)&65535),
+                    float((revision>>32)&65535),float(revision>>48)};
+            }
+        }
+        if(used!=slices)throw std::runtime_error("Unused dense alpha texture slice.");
+        if(_denseCapacity<slices) {
+            _denseView.Reset();_denseTexture.Reset();_denseCapacity=0;
+            CheckNewScratchBytes(uint64_t(slices)*kDensePixels*2);
+            D3D11_TEXTURE2D_DESC desc{};
+            desc.Width=kDenseSide;desc.Height=kDenseSide;desc.MipLevels=1;desc.ArraySize=slices;
+            desc.Format=DXGI_FORMAT_R16_UNORM;desc.SampleDesc.Count=1;
+            desc.Usage=D3D11_USAGE_DEFAULT;desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+            Check(_device->CreateTexture2D(&desc,nullptr,&_denseTexture),"Create dense alpha texture array");
+            D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+            view.Format=desc.Format;view.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+            view.Texture2DArray.MipLevels=1;view.Texture2DArray.ArraySize=slices;
+            Check(_device->CreateShaderResourceView(_denseTexture.Get(),&view,&_denseView),"Create dense alpha texture view");
+            _denseCapacity=slices;
+        }
+        for(int i=0;i<slices;++i)
+            _context->UpdateSubresource(_denseTexture.Get(),D3D11CalcSubresource(0,i,1),nullptr,
+                alpha+size_t(i)*kDensePixels,kDenseSide*2,0);
+        _denseCount=slices;
+        try {
+            int result=Render(times,stamped.data(),slot,convertedCount);
+            _denseCount=0;return result;
+        } catch(...) {_denseCount=0;throw;}
+    }
+
     int Render(const double* times,const LayerConstants* layers,
         int slot,int* convertedCount,bool retryAllowed=true) {
         const bool scopeRequested=_scopeRequested;
@@ -4165,6 +4241,10 @@ public:
         SampleMemory();
         if(!times ||!layers ||slot<0 ||slot>=kPoolSize)
             throw std::runtime_error("Invalid native compositing frame request");
+        for(int stage=0;stage<Count();++stage)if(times[stage]>=0)
+            for(int mask=0;mask<4 && mask<layers[stage].operation.z;++mask)
+                if(layers[stage].maskBank[mask].x==4 && _denseCount==0)
+                    throw std::runtime_error("Dense alpha stage requires frame-local texture upload.");
         Check(_device->GetDeviceRemovedReason(),
             "D3D11 compositing GPU device was removed");
         auto& dest=_outputs[slot];
@@ -5067,6 +5147,16 @@ __declspec(dllexport) int __cdecl cv_composite_render(
         compositor->SetError(ex);
         return -1;
     } catch(...) {compositor->InvalidatePool();return -1;}
+}
+// Additive ABI 31 extension: older clients still render analytic masks.
+__declspec(dllexport) int __cdecl cv_composite_render_dense(
+    void* handle,const double* times,const LayerConstants* params,int stages,
+    const uint16_t* alpha,int slices,int samples,int slot,int* activeLayers) noexcept {
+    if(!handle)return -1;
+    auto* compositor=reinterpret_cast<Compositor*>(handle);
+    try {return compositor->RenderDense(times,params,stages,alpha,slices,samples,slot,activeLayers);}
+    catch(const std::exception& ex) {compositor->InvalidatePool();compositor->SetError(ex);return -1;}
+    catch(...) {compositor->InvalidatePool();return -1;}
 }
 __declspec(dllexport) int __cdecl cv_composite_rebind_sources(
     void* handle,const wchar_t* const* paths,int count) noexcept {

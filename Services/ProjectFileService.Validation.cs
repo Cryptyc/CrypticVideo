@@ -407,7 +407,10 @@ internal static partial class ProjectFileService
         if (clip.Masks.Count > ClipMask.MaxPerClip) return $"it has more than {ClipMask.MaxPerClip} masks";
         if (clip.IsAudio && clip.Masks.Count > 0) return "it is an audio clip with masks";
         foreach (var mask in clip.Masks)
-            if (!ClipMask.IsValid(mask, clip.Duration)) return $"the mask “{mask?.Name}” is invalid";
+            if (!ClipMask.IsValid(mask, clip.Duration) || (mask.DenseMatte is { } matte &&
+                !DenseSubjectCodec.SourceCompatible(matte,clip.MediaId,clip.SourceIn,clip.Duration,
+                    !string.IsNullOrEmpty(clip.MediaId) && context.Media.TryGetValue(clip.MediaId,out var maskAsset) && GraphicOverlayService.IsImageFile(maskAsset.Path),
+                    clip.TimeRemap.Enabled,clip.Stabilization.Enabled))) return $"the mask “{mask?.Name}” is invalid";
         if (clip.Masks.Count(mask=>mask.Application==MaskApplication.CornerPin)>1 ||
             (clip.IsAdjustmentLayer && clip.Masks.Any(mask=>mask.Application==MaskApplication.CornerPin)))
             return "it has an incompatible or duplicate corner pin";
