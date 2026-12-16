@@ -35,11 +35,22 @@ internal static class TitleStyleLibrary
         catch (InvalidDataException) { return false; }
     }
 
+    internal static TitleGraphic Apply(TitleGraphic style, TitleGraphic target) =>
+        style with { Text = target.Text, Composition = target.Composition,
+            TextUnit = target.TextUnit, TextUnitIndex = target.TextUnitIndex,
+            SuppressText = target.SuppressText, SuppressPanel = target.SuppressPanel,
+            RasterMask = target.RasterMask, ShapedTypography = target.ShapedTypography,
+            Shapes = target.Composition is not null || target.SuppressText || target.SuppressPanel
+                ? target.Shapes : style.Shapes,
+            Layout = target.Composition is not null || target.SuppressText || target.SuppressPanel
+                ? target.Layout : style.Layout };
+
     internal static void Save(string name, TitleGraphic graphic)
     {
         // Styles are appearance only; motion recipes live in the motion library.
         graphic = graphic with { Composition = null, TextUnit = MotionTextUnit.Whole,
-            TextUnitIndex = -1, SuppressPanel = false, SuppressText = false };
+            TextUnitIndex = -1, SuppressPanel = false, SuppressText = false,
+            RasterMask = null, ShapedTypography = false };
         name = name.Trim();
         if (name.Length is < 1 or > 48 || !Valid(graphic))
             throw new ArgumentException("Enter a valid style name (1-48 characters).");

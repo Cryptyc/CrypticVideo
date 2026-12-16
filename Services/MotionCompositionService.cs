@@ -65,7 +65,8 @@ public sealed record MotionLayerMask(MotionLayerMaskKind Kind = MotionLayerMaskK
 public sealed record MotionLayerOverride(int Index, double X = 0, double Y = 0,
     double Zoom = 1, double Rotation = 0, double Opacity = 1, bool Visible = true,
     ClipBlendMode Blend = ClipBlendMode.Normal, MotionLayerMask? Mask = null,
-    IReadOnlyList<ClipKeyframe>? Keys = null);
+    IReadOnlyList<ClipKeyframe>? Keys = null, string? LayerId = null,
+    IReadOnlyList<ClipKeyframeProperty>? ReplacedLanes = null);
 
 // The source clock survives trim/split via TimelineClip.SourceIn.
 // No renderer-specific assets are persisted.
@@ -77,7 +78,7 @@ internal sealed record MotionCompositionLayer(string Name, TitleGraphic Graphic,
     MotionEntrancePreset Preset = MotionEntrancePreset.Slide,
     MotionExitPreset Exit = MotionExitPreset.Fade,
     KeyframeEasing Easing = KeyframeEasing.EaseOut,
-    MotionLayerOverride? Override = null)
+    MotionLayerOverride? Override = null, string LayerId = "")
 {
     public MotionLayerOverride Placement => Override ?? new(0);
     internal ClipMask? DynamicMask(string id) => Placement.Mask is { UsesClipMask: true } mask
@@ -137,8 +138,71 @@ internal static class MotionCompositionService
         return PlanValidated(graphic, settings, duration, fps, fadeOut);
     }
 
-    internal static MotionCompositionLayer[] PlanValidated(TitleGraphic graphic,
-        LayeredMotionSettings settings, double duration, double fps, double fadeOut)
+    private static readonly ClipKeyframeProperty[] TransformLanes =
+        { ClipKeyframeProperty.PositionX, ClipKeyframeProperty.PositionY,
+          ClipKeyframeProperty.Zoom, ClipKeyframeProperty.Rotation };
+
+    private static bool ValidLanes(IReadOnlyList<ClipKeyframeProperty>? lanes) =>
+        lanes is null || lanes.Count <= TransformLanes.Length &&
+        lanes.Distinct().Count() == lanes.Count && lanes.All(TransformLanes.Contains);
+
+    // Text identities are logical, not visual. Repeated identical units
+    // are occurrence-qualified; ambiguous text edits retire text overrides.
+    private static string[] LayerIds(TitleGraphic graphic, MotionTextUnit unit)
+    {
+        var ids = new List<string>();
+        var shapes = graphic.Shapes ?? Array.Empty<MotionShape>();
+        for (var i = 0; i < shapes.Count; i++)
+            ids.Add("shape:" + (shapes[i].LayerId ?? "legacy-" + i));
+        if (graphic.Layout == TitleLayout.LowerThird) ids.Add("panel");
+        for (var i = 0; i < UnitCount(graphic.Text, unit); i++)
+            ids.Add("text:" + unit + ":" + i);
+        return ids.ToArray();
+    }
+
+    // Called at the authoring transaction boundary. Keep existing shape
+    // identities on property edits/reorder, allocate IDs for newly authored
+    // shapes, and never attach deleted text-unit edits to a different unit.
+    internal static TitleGraphic MigrateArtwork(TitleGraphic before, TitleGraphic after)
+    {
+        if (after.Composition is not { } target) return after;
+        var oldShapes = before.Shapes ?? Array.Empty<MotionShape>();
+        var newShapes = (after.Shapes ?? Array.Empty<MotionShape>()).ToArray();
+        var used = new HashSet<int>();
+        var oldIds = oldShapes.Select((s,i) => s.LayerId ?? "legacy-" + i).ToArray();
+        for (var i = 0; i < newShapes.Length; i++)
+        {
+            var shape = newShapes[i];
+            var match = Enumerable.Range(0, oldShapes.Count).FirstOrDefault(j =>
+                !used.Contains(j) && (shape.LayerId is not null ? shape.LayerId == oldIds[j] :
+                    ReferenceEquals(shape, oldShapes[j]) || shape == oldShapes[j]), -1);
+            if (match < 0 && newShapes.Length == oldShapes.Count && !used.Contains(i) &&
+                shape.LayerId is null && !newShapes.Where((_,j) => j != i).Any(s =>
+                    ReferenceEquals(s,oldShapes[i]) || s == oldShapes[i])) match = i;
+            if (match >= 0) used.Add(match);
+            newShapes[i] = shape with { LayerId = match >= 0 ? oldIds[match] :
+                shape.LayerId ?? Guid.NewGuid().ToString("N") };
+        }
+        after = after with { Shapes = after.Shapes is null ? null : newShapes };
+        var ids = LayerIds(after, target.Settings.Unit);
+        var source = before.Composition;
+        var old = source is null ? ids : LayerIds(before, source.Settings.Unit);
+        bool changedText = source is not null && (before.Text != after.Text ||
+            source.Settings.Unit != target.Settings.Unit);
+        var migrated = new List<MotionLayerOverride>();
+        foreach (var o in target.Settings.Overrides ?? Array.Empty<MotionLayerOverride>())
+        {
+            var id = o.LayerId ?? (o.Index >= 0 && o.Index < old.Length ? old[o.Index] : null);
+            if (id is null || changedText && id.StartsWith("text:", StringComparison.Ordinal)) continue;
+            var index = Array.IndexOf(ids, id);
+            if (index >= 0) migrated.Add(o with { Index = index, LayerId = id });
+        }
+        return after with { Composition = target with { Settings = target.Settings with
+            { Overrides = target.Settings.Overrides is null ? null : migrated.OrderBy(o=>o.Index).ToArray() } } };
+    }
+
+    internal static void ValidateRecipe(TitleGraphic graphic, LayeredMotionSettings settings,
+        double duration, double fadeOut)
     {
         if (settings is null || !Enum.IsDefined(settings.Unit) ||
             !Enum.IsDefined(settings.Preset) || !Enum.IsDefined(settings.Exit) ||
@@ -151,17 +215,31 @@ internal static class MotionCompositionService
                     !double.IsFinite(o.Zoom) || o.Zoom is < .25 or > 4 ||
                     !double.IsFinite(o.Rotation) || Math.Abs(o.Rotation) > 180 ||
                     !double.IsFinite(o.Opacity) || o.Opacity is < 0 or > 1 ||
-                    !Enum.IsDefined(o.Blend) || !MotionLayerMask.Valid(o.Mask) || !ValidCustomKeys(o.Keys)) ||
+                    !Enum.IsDefined(o.Blend) || !MotionLayerMask.Valid(o.Mask) || !ValidCustomKeys(o.Keys) ||
+                    !ValidLanes(o.ReplacedLanes) || o.LayerId is { Length: > 128 }) ||
                 overrides.Select(o => o.Index).Distinct().Count() != overrides.Count)) ||
             !double.IsFinite(settings.Stagger) || settings.Stagger is < 0 or > 2 ||
             !double.IsFinite(settings.Entrance) || settings.Entrance is < .05 or > 3 ||
             !double.IsFinite(settings.Travel) || Math.Abs(settings.Travel) > 540 ||
             !double.IsFinite(duration) || duration is < .5 or > 120 ||
-            !double.IsFinite(fps) || fps is < 1 or > 240 ||
-            !double.IsFinite(fadeOut) || fadeOut < 0 ||
+             !double.IsFinite(fadeOut) || fadeOut < 0 ||
             graphic.Layout == TitleLayout.Caption || graphic.TextUnit != MotionTextUnit.Whole ||
             graphic.SuppressText || graphic.SuppressPanel || graphic.HighlightWordIndex != -1)
             throw new InvalidDataException("Invalid layered composition. Use an ordinary non-caption title.");
+        var ids = LayerIds(graphic, settings.Unit);
+        if (ids.Length is < 1 or > MaxLayers || ids.Distinct().Count() != ids.Length ||
+            settings.Overrides?.Any(o => o.Index >= ids.Length ||
+                o.LayerId is not null && o.LayerId != ids[o.Index]) == true)
+            throw new InvalidDataException("Invalid or orphaned motion layer identity.");
+    }
+
+    internal static MotionCompositionLayer[] PlanValidated(TitleGraphic graphic,
+        LayeredMotionSettings settings, double duration, double fps, double fadeOut)
+    {
+        ValidateRecipe(graphic, settings, duration, fadeOut);
+        if (!double.IsFinite(fps) || fps is < 1 or > 240)
+            throw new InvalidDataException("Invalid composition frame rate.");
+        var ids = LayerIds(graphic, settings.Unit);
         var art = new List<(string Name, TitleGraphic Graphic)>();
         var empty = graphic with { Shapes = null, SuppressPanel = true, Composition = null,
             ShapedTypography = true };
@@ -194,7 +272,7 @@ internal static class MotionCompositionService
             var layer = new MotionCompositionLayer(art[i].Name,
                 art[i].Graphic with { RasterMask = placement?.Mask is { UsesClipMask: false } legacy ? legacy : null }, first / fps, (total - first) / fps,
                 entry / fps, settings.Travel, exit / fps, settings.Preset, settings.Exit,
-                settings.Easing, placement);
+                settings.Easing, placement, ids[i]);
             if (!ClipKeyframeMath.ValidKeys(new TimelineClip { Duration = layer.Duration }, Keys(layer)))
                 throw new InvalidDataException("Layer keys are too close together for this duration.");
             if (layer.DynamicMask("motion-mask") is { } mask && !ClipMask.IsValid(mask, layer.Duration))
@@ -248,7 +326,8 @@ internal static class MotionCompositionService
         {
             Settings = c.Settings with { Overrides = c.Settings.Overrides is { } values
                 ? Array.AsReadOnly(values.Select(o => o with { Keys = o.Keys is { } keys
-                    ? Array.AsReadOnly(keys.ToArray()) : null, Mask = o.Mask?.Detach() }).ToArray()) : null }
+                    ? Array.AsReadOnly(keys.ToArray()) : null, Mask = o.Mask?.Detach(),
+                    ReplacedLanes = o.ReplacedLanes is { } lanes ? Array.AsReadOnly(lanes.ToArray()) : null }).ToArray()) : null }
         } : null
     };
 
@@ -264,8 +343,9 @@ internal static class MotionCompositionService
             SameOverrides(ac.Settings.Overrides, bc.Settings.Overrides);
         static bool SameOverrides(IReadOnlyList<MotionLayerOverride>? a, IReadOnlyList<MotionLayerOverride>? b) =>
             a is null ? b is null : b is not null && a.Count == b.Count &&
-                a.Zip(b).All(pair => (pair.First with { Keys = null, Mask = null }) == (pair.Second with { Keys = null, Mask = null }) &&
-                    Same(pair.First.Keys, pair.Second.Keys) && MotionLayerMask.Same(pair.First.Mask, pair.Second.Mask));
+                a.Zip(b).All(pair => (pair.First with { Keys = null, Mask = null, ReplacedLanes = null }) ==
+                    (pair.Second with { Keys = null, Mask = null, ReplacedLanes = null }) &&
+                    Same(pair.First.ReplacedLanes, pair.Second.ReplacedLanes) && Same(pair.First.Keys, pair.Second.Keys) && MotionLayerMask.Same(pair.First.Mask, pair.Second.Mask));
         static bool Same<T>(IEnumerable<T>? a, IEnumerable<T>? b) =>
             a is null ? b is null : b is not null && a.SequenceEqual(b);
     }
@@ -305,12 +385,11 @@ internal static class MotionCompositionService
             layer.Exit == MotionExitPreset.Shrink ? place.Zoom * .65 : null);
         Lane(ClipKeyframeProperty.Rotation, place.Rotation,
             layer.Preset == MotionEntrancePreset.Spin ? place.Rotation - 45 : null, null);
-        if (place.Keys is { Count: > 0 } custom)
-        {
-            var properties = custom.Select(k => k.Property).ToHashSet();
-            values.RemoveAll(k => properties.Contains(k.Property));
-            values.AddRange(custom.Select(k => k with { Time = k.Time * layer.Duration }));
-        }
+        var custom = place.Keys ?? Array.Empty<ClipKeyframe>();
+        var properties = custom.Select(k => k.Property)
+            .Concat(place.ReplacedLanes ?? Array.Empty<ClipKeyframeProperty>()).ToHashSet();
+        values.RemoveAll(k => properties.Contains(k.Property));
+        values.AddRange(custom.Select(k => k with { Time = k.Time * layer.Duration }));
         return values.OrderBy(k => k.Time).ToArray();
     }
 

@@ -245,7 +245,7 @@ public sealed record MotionShape(
     string Stroke = "#FFFFFFFF",
     double StrokeWidth = 0,
     double CornerRadius = 20,
-    double Rotation = 0);
+    double Rotation = 0, string? LayerId = null);
 
 /// <summary>
 /// Font size and anchors are expressed in a 1920x1080 title canvas. Clip

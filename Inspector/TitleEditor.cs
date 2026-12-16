@@ -157,6 +157,7 @@ internal sealed class TitleEditor : UserControl
         if (updated == current) return;
         try
         {
+            updated = MotionCompositionService.MigrateArtwork(current, updated);
             GraphicOverlayService.Validate(updated);
             if (updated.Composition is { } composition)
                 MotionCompositionService.Plan(updated with { Composition = null }, composition.Settings,

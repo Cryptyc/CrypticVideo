@@ -300,8 +300,8 @@ internal static class GraphicOverlayService
         {
             if (title.SuppressText || title.SuppressPanel || title.TextUnit != MotionTextUnit.Whole)
                 throw new InvalidDataException("A composition must own its full artwork.");
-            MotionCompositionService.PlanValidated(title with { Composition = null },
-                composition.Settings, composition.SourceDuration, 30, composition.ExitDuration);
+            MotionCompositionService.ValidateRecipe(title with { Composition = null },
+                composition.Settings, composition.SourceDuration, composition.ExitDuration);
         }
 
         if (title.Shapes is { } shapes)

@@ -559,6 +559,10 @@ internal static class TimelineRenderService
             includeAudio, padAudio, hardwareVideo, cudaCompositing);
     }
 
+    internal static bool ConsumesVideo(RenderSequence sequence, RenderClip clip) =>
+        !clip.IsAudio && (sequence.Tracks is null || clip.TrackIndex < 0 ||
+            clip.TrackIndex >= sequence.Tracks.Count || sequence.Tracks[clip.TrackIndex].Visible);
+
     internal static string BuildPlainFilterGraph(RenderSequence sequence, ExportSettings settings,
         bool includeVideo = true, bool includeAudio = true,
         bool padAudio = false, bool hardwareVideo = false,
@@ -638,10 +642,7 @@ internal static class TimelineRenderService
         // the already composited layers *at their point in this ordering*.
         var sorted = sequence.Clips.Select((clip, index) =>
             (clip, index: sourceIndices[index], originalIndex: index))
-            .Where(item => !item.clip.IsAudio &&
-                (sequence.Tracks is null ||
-                 item.clip.TrackIndex >= sequence.Tracks.Count ||
-                 sequence.Tracks[item.clip.TrackIndex].Visible))
+            .Where(item => ConsumesVideo(sequence, item.clip))
             .OrderByDescending(item => item.clip.TrackIndex)
             .ThenBy(item => item.clip.IsAdjustmentLayer ? 1 : 0)
             .ThenBy(item => item.clip.Start)

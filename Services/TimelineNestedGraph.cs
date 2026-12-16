@@ -93,7 +93,7 @@ internal static class TimelineNestedGraph
             var clip = node.Clips[i];
             if (clip.Child is null) continue;
 
-            var needsVideo = includeVideo && !clip.Clip.IsAudio;
+            var needsVideo = includeVideo && TimelineRenderService.ConsumesVideo(sequence, clip.Clip);
             var needsAudio = includeAudio && usesAudio[i];
             if (!needsVideo && !needsAudio) continue;
 

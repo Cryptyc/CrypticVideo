@@ -105,9 +105,7 @@ internal sealed class TitleMotionPanel : UserControl
             if (_savedStyles.SelectedItem is not SavedTitleStyle style) return;
             if (_host.SelectedClip?.Title is not { } current) return;
             // Preserve the title's actual wording; templates store its look.
-            Edit(_ => style.Graphic with { Text = current.Text, Composition = current.Composition,
-                TextUnit = current.TextUnit, TextUnitIndex = current.TextUnitIndex,
-                SuppressText = current.SuppressText, SuppressPanel = current.SuppressPanel });
+            Edit(_ => TitleStyleLibrary.Apply(style.Graphic, current));
             _host.RefreshInspector();
         };
         var delete = new Button { Content = "Delete style" };
@@ -175,6 +173,11 @@ internal sealed class TitleMotionPanel : UserControl
     {
         if (ReferenceEquals(title, _compositionTitle)) return;
         _compositionTitle = title;
+        var boundClip = _host.SelectedClip;
+        bool Current() => boundClip is not null && ReferenceEquals(_host.SelectedClip, boundClip) &&
+            ReferenceEquals(boundClip.Title, title) && ReferenceEquals(_compositionTitle, title);
+        void BoundEdit(Func<TitleGraphic, TitleGraphic> update)
+        { if (Current()) Edit(update); }
         _compositionEditors.Children.Clear();
         if (title?.Composition is not { } composition)
         {
@@ -198,7 +201,7 @@ internal sealed class TitleMotionPanel : UserControl
         var canvasEditor = new Button { Content = "Open visual composition editor…" };
         canvasEditor.Click += async (_, _) =>
         {
-            if (_host.SelectedClip is not { } selected || _host.Project.LockedTracks[selected.TrackIndex] ||
+            if (!Current() || _host.SelectedClip is not { } selected || _host.Project.LockedTracks[selected.TrackIndex] ||
                 TopLevel.GetTopLevel(this) is not Window owner) return;
             try
             {
@@ -243,7 +246,7 @@ internal sealed class TitleMotionPanel : UserControl
         _compositionEditors.Children.Add(position);
         Draw();
         void Update(Func<LayeredMotionSettings, LayeredMotionSettings> edit) =>
-            Edit(t => t.Composition is { } c ? t with { Composition = c with { Settings = edit(c.Settings) } } : t);
+            BoundEdit(t => t.Composition is { } c ? t with { Composition = c with { Settings = edit(c.Settings) } } : t);
         void Number(string label, double value, double min, double max, Action<double> change)
         {
             var field = new TextBox { Text = value.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) };
@@ -251,6 +254,7 @@ internal sealed class TitleMotionPanel : UserControl
             _compositionEditors.Children.Add(field);
             field.LostFocus += (_, _) =>
             {
+                if (!Current()) return;
                 if (!double.TryParse(field.Text, System.Globalization.NumberStyles.Float,
                     System.Globalization.CultureInfo.InvariantCulture, out var v) || !double.IsFinite(v) || v < min || v > max)
                 { _host.SetStatus("Invalid " + label); return; }
@@ -278,7 +282,7 @@ internal sealed class TitleMotionPanel : UserControl
         Number("Entrance (s)", settings.Entrance, .05, 3, v => Update(s => s with { Entrance = v }));
         Number("Entrance travel (px)", settings.Travel, -540, 540, v => Update(s => s with { Travel = v }));
         Number("Exit duration (s)", composition.ExitDuration, 0, 3,
-            v => Edit(t => t.Composition is { } c ? t with { Composition = c with { ExitDuration = v } } : t));
+            v => BoundEdit(t => t.Composition is { } c ? t with { Composition = c with { ExitDuration = v } } : t));
         foreach (var (layer, index) in layers.Select((l, i) => (l, i)))
         {
             var placement = layer.Placement;
@@ -344,7 +348,7 @@ internal sealed class TitleMotionPanel : UserControl
                 _compositionEditors.Children.Add(invert);
             }
             var keyButton = new Button { Content = "Edit layer curves…" };
-            keyButton.Click += (_, _) => OpenLayerCurves(title, layer, index);
+            keyButton.Click += (_, _) => { if (Current()) OpenLayerCurves(title, layer, index); };
             _compositionEditors.Children.Add(keyButton);
         }
     }
@@ -408,7 +412,7 @@ internal sealed class TitleMotionPanel : UserControl
                 var values = c.Settings.Overrides ?? Array.Empty<MotionLayerOverride>();
                 var existing = values.FirstOrDefault(o => o.Index == index) ?? new MotionLayerOverride(index);
                 return t with { Composition = c with { Settings = c.Settings with
-                    { Overrides = values.Where(o => o.Index != index).Append(existing with { Keys = keys }).ToArray() } } };
+                    { Overrides = values.Where(o => o.Index != index).Append(existing with { Keys = keys, ReplacedLanes = keys is null ? null : properties }).ToArray() } } };
             });
             _host.CommitEdit();
             _host.RefreshInspector();
