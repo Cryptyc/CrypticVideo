@@ -24,7 +24,7 @@ internal sealed class MaskPanel : UserControl
     // Set while the controls are being filled: picker changes then are not user choices.
     private bool _syncing;
     private readonly TextBlock _modelStatus;
-    private readonly Button _configureModel,_forgetModel,_isolateSubject;
+    private readonly Button _configureModel,_forgetModel,_isolateSubject,_rotoscopeSubject;
 
     private MaskSelection Selection => _host.MaskSelection;
 
@@ -85,6 +85,9 @@ internal sealed class MaskPanel : UserControl
         _isolateSubject=new Button {Content="AI isolate subject (local ONNX)"};
         _isolateSubject.Click+=async (_,_)=>await _host.IsolateSubjectAsync();
         root.Children.Add(_isolateSubject);
+        _rotoscopeSubject=new Button {Content="AI roto whole clip (up to 20 s)"};
+        _rotoscopeSubject.Click+=async (_,_)=>await _host.RotoscopeSubjectAsync();
+        root.Children.Add(_rotoscopeSubject);
         _picker = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
         _picker.SelectionChanged += (_, _) =>
         {
@@ -196,6 +199,8 @@ internal sealed class MaskPanel : UserControl
                 !clip.IsAdjustmentLayer && clip.Title is null && string.IsNullOrEmpty(clip.SourceSequenceId) &&
                 !clip.TimeRemap.Enabled && !clip.Stabilization.Enabled && clip.Masks.Count<ClipMask.MaxPerClip &&
                 project.Media.Any(a=>a.Id==clip.MediaId && a.HasVideo);
+            _rotoscopeSubject.IsEnabled=_isolateSubject.IsEnabled && clip.Duration<=SubjectRotoscopeService.MaxSeconds &&
+                project.Media.Any(a=>a.Id==clip.MediaId && a.HasVideo && !a.IsStillImage);
             var editable = !project.LockedTracks[clip.TrackIndex] && !_host.IsTrackingMask;
             _picker.ItemsSource = clip.Masks.Select(mask =>
                 $"{mask.Name} · {mask.Shape}" + (mask.Enabled ? "" : " · Off")).ToArray();

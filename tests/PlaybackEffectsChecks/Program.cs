@@ -28,6 +28,7 @@ if (args.Length > 0 && args[0] == "--motion-graphics-smoke")
     catch (Exception ex) { Console.Error.WriteLine(ex); Environment.ExitCode = 1; }
     return;
 }
+CrypticVideo.Tests.SubjectRotoscopeChecks.Contracts();
 CrypticVideo.Tests.AdvancedKeyframeChecks.Contracts();
 if (args.Length > 0 && args[0] == "--advanced-keyframe-smoke")
 {

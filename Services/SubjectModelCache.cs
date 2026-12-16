@@ -4,7 +4,7 @@ using Microsoft.ML.OnnxRuntime;
 
 namespace CrypticVideo.Services;
 
-/// <summary>One exclusively leased CPU session. Native inference allocations
+/// <summary>One exclusively leased inference session. Native inference allocations
 /// are estimated rather than hard-capped by the CLR.</summary>
 internal static class SubjectModelCache
 {
@@ -145,7 +145,26 @@ internal static class SubjectModelCache
         InferenceSession? candidate=null;
         try
         {
-            candidate=new InferenceSession(bytes,options);
+            #if SUBJECT_DIRECTML
+            if(OperatingSystem.IsWindows() &&
+                Environment.GetEnvironmentVariable("CRYPTICVIDEO_SUBJECT_CPU")!="1")
+            {
+                try
+                {
+                    using var gpu=new SessionOptions {
+                        IntraOpNumThreads=2,InterOpNumThreads=1,
+                        EnableCpuMemArena=false,EnableMemoryPattern=false,
+                        ExecutionMode=ExecutionMode.ORT_SEQUENTIAL,
+                        GraphOptimizationLevel=GraphOptimizationLevel.ORT_ENABLE_BASIC };
+                    gpu.AppendExecutionProvider_DML(0);
+                    candidate=new InferenceSession(bytes,gpu);
+                }
+                catch(Exception ex) when(ex is OnnxRuntimeException or DllNotFoundException or EntryPointNotFoundException or NotSupportedException)
+                { DiagnosticsLog.LogIgnored("Subject DirectML initialization; using CPU",ex); }
+            }
+#endif
+            token.ThrowIfCancellationRequested();
+            candidate ??= new InferenceSession(bytes,options);
             ValidateMetadata(candidate);
             token.ThrowIfCancellationRequested();
             if(PrivateBytes()-_baseline>MaxSessionEstimate || UnderPressure())

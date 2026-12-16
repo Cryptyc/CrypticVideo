@@ -8,6 +8,8 @@
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <EnableSubjectDirectML Condition="'$(EnableSubjectDirectML)' == ''">false</EnableSubjectDirectML>
+    <DefineConstants Condition="'$(EnableSubjectDirectML)' == 'true'">$(DefineConstants);SUBJECT_DIRECTML</DefineConstants>
     <AvaloniaUseCompiledBindingsByDefault>false</AvaloniaUseCompiledBindingsByDefault>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <!-- Embed the neon artwork into the Windows .exe and its taskbar identity. -->
@@ -27,7 +29,8 @@
     <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.22" />
     <PackageReference Include="Avalonia.Fonts.Inter" Version="11.3.22" />
     <PackageReference Include="NAudio" Version="2.2.1" />
-    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.20.1" />
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.20.1" Condition="'$(EnableSubjectDirectML)' != 'true'" />
+    <PackageReference Include="Microsoft.ML.OnnxRuntime.DirectML" Version="1.20.1" Condition="'$(EnableSubjectDirectML)' == 'true'" />
     <!-- Uses the same SkiaSharp version as Avalonia.Skia 11.3.22. -->
     <PackageReference Include="SkiaSharp" Version="2.88.9" />
     <PackageReference Include="SkiaSharp.HarfBuzz" Version="2.88.9" />

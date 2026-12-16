@@ -94,6 +94,7 @@ internal interface IClipEditHost
     /// </summary>
     Task TrackMaskAsync(bool backwards);
     Task IsolateSubjectAsync();
+    Task RotoscopeSubjectAsync() => Task.CompletedTask;
     Task ConfigureSubjectModelAsync() => Task.CompletedTask;
 
     void CancelMaskTracking();
