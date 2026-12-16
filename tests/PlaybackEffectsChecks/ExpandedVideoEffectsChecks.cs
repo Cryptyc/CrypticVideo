@@ -430,6 +430,7 @@ internal static class ExpandedVideoEffectsChecks
         {
             if(Path.IsPathFullyQualified(ffmpeg))
                 Environment.SetEnvironmentVariable("CRYPTICVIDEO_FFMPEG_DIR",Path.GetDirectoryName(ffmpeg));
+            long initialReservation=OpticalReversePreparation.ReservedSpoolBytes;
             foreach(var depth in new[]{8,10})
             {
                 string format=depth==8?"yuv420p":"yuv420p10le";
@@ -475,8 +476,26 @@ internal static class ExpandedVideoEffectsChecks
                 var media=await FfmpegMediaService.ProbeAsync(result.SourcePath);
                 if(media.PixelFormat!=format || media.ColourInfo.BitDepth!=depth)
                     throw new InvalidOperationException("Optical preparation changed source bit depth.");
+                long firstReservation=OpticalReversePreparation.ReservedSpoolBytes;
+                if(firstReservation<=initialReservation)
+                    throw new InvalidOperationException("Completed optical output lost its disk reservation.");
+                if(depth==8)
+                {
+                    // A consumer must not hold the staging writer permit.
+                    using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(60));
+                    await using(var other=await OpticalReversePreparation.PrepareAsync(sequence,timeout.Token))
+                    {
+                        if(OpticalReversePreparation.ReservedSpoolBytes<=firstReservation ||
+                            !File.Exists(result.SourcePath) || !File.Exists(other.Sequence.Clips.Single().SourcePath))
+                            throw new InvalidOperationException("Overlapping optical leases lost their retained output.");
+                    }
+                    if(OpticalReversePreparation.ReservedSpoolBytes!=firstReservation)
+                        throw new InvalidOperationException("Retiring second optical lease did not release its reservation.");
+                }
                 Console.WriteLine("PASS prepared optical flow "+depth+"-bit exact frame count and format");
             }
+            if(OpticalReversePreparation.ReservedSpoolBytes!=initialReservation)
+                throw new InvalidOperationException("Optical staging leaked a retained disk reservation.");
         }
         finally
         {
