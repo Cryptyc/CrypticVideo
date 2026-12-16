@@ -170,8 +170,12 @@ internal sealed class Vst3AdaptiveDelay
         var count = (int)Math.Min(Remaining - gap, frames - skip);
         if (count + gap == 0) return Array.Empty<byte>();
         var output = new byte[checked((int)(count + gap) * bytes)];
-        float Read(int frame, int channel) =>
-            System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian(block.AsSpan(frame * bytes + channel * 4, 4));
+        float Read(int frame, int channel)
+        {
+            var sample = System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian(
+                block.AsSpan(frame * bytes + channel * 4, 4));
+            return float.IsFinite(sample) ? sample : 0;
+        }
         void Write(int frame, float left, float right)
         {
             _left = float.IsFinite(left) ? left : 0;
@@ -185,8 +189,8 @@ internal sealed class Vst3AdaptiveDelay
         for (var i = 0; i < gap; i++)
         {
             var fraction = (i + 1f) / (gap + 1);
-            Write(i, oldLeft + (nextLeft - oldLeft) * fraction,
-                oldRight + (nextRight - oldRight) * fraction);
+            Write(i, (float)((1d - fraction) * oldLeft + fraction * nextLeft),
+                (float)((1d - fraction) * oldRight + fraction * nextRight));
         }
         if (gap > 0) _fade = 0;
         for (var i = 0; i < count; i++)
@@ -195,8 +199,8 @@ internal sealed class Vst3AdaptiveDelay
             if (_fade > 0)
             {
                 var gain = (MaximumConcealment - _fade + 1f) / MaximumConcealment;
-                left = _fromLeft + (left - _fromLeft) * gain;
-                right = _fromRight + (right - _fromRight) * gain;
+                left = (float)((1d - gain) * _fromLeft + gain * left);
+                right = (float)((1d - gain) * _fromRight + gain * right);
                 _fade--;
             }
             Write((int)gap + i, left, right);

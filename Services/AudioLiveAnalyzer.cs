@@ -10,7 +10,8 @@ namespace CrypticVideo.Services;
 internal sealed record AudioMonitorSnapshot(
     double LeftPeak, double RightPeak,
     double MomentaryLufs, double ShortTermLufs,
-    double IntegratedLufs, double[] Spectrum);
+    double IntegratedLufs, double[] Spectrum,
+    double? LoudnessRangeLu = null, double SessionPeak = 0);
 
 internal sealed class AudioLiveAnalyzer
 {
@@ -41,9 +42,16 @@ internal sealed class AudioLiveAnalyzer
 
     private readonly Biquad _leftShelf = Shelf(), _leftHighPass = HighPass();
     private readonly Biquad _rightShelf = Shelf(), _rightHighPass = HighPass();
-    private readonly Queue<double> _shortBlocks = new();
+    private readonly double[] _shortBlocks = new double[30];
+    private int _shortHead, _shortCount, _lraHop;
+    private readonly double[] _lraEnergy = new double[900];
+    private readonly long[] _lraCounts = new long[900];
+    private readonly double[] _fftReal = new double[1024], _fftImag = new double[1024];
+    private static readonly double[] Hann = Enumerable.Range(0, 1024)
+        .Select(i => .5 - .5 * Math.Cos(2 * Math.PI * i / 1023)).ToArray();
+    private double _sessionPeak;
     private readonly double[] _energyBins = new double[900];
-    private readonly int[] _countBins = new int[900];
+    private readonly long[] _countBins = new long[900];
     private readonly double[] _sampleHistory = new double[1024];
     private double _shortSum, _blockEnergy;
     private int _blockSamples;
@@ -61,6 +69,7 @@ internal sealed class AudioLiveAnalyzer
             var right = (short)(buffer[i + 2] | buffer[i + 3] << 8) / 32768.0;
             _peakLeft = Math.Max(_peakLeft, Math.Abs(left));
             _peakRight = Math.Max(_peakRight, Math.Abs(right));
+            _sessionPeak = Math.Max(_sessionPeak, Math.Max(Math.Abs(left), Math.Abs(right)));
             var l = _leftHighPass.Process(_leftShelf.Process(left));
             var r = _rightHighPass.Process(_rightShelf.Process(right));
             _blockEnergy += l * l + r * r;
@@ -68,31 +77,38 @@ internal sealed class AudioLiveAnalyzer
             _blockSamples++;
             if (_blockSamples < 4800) continue; // 100 ms of 48 kHz PCM
             var energy = _blockEnergy / _blockSamples;
-            _shortBlocks.Enqueue(energy);
+            if (_shortCount == _shortBlocks.Length)
+                _shortSum -= _shortBlocks[_shortHead];
+            else _shortCount++;
+            _shortBlocks[_shortHead] = energy;
+            _shortHead = (_shortHead + 1) % _shortBlocks.Length;
             _shortSum += energy;
-            if (_shortBlocks.Count > 30)
-                _shortSum -= _shortBlocks.Dequeue();
 
-            // R128 overlapping 400 ms blocks with 100 ms hop.
-            if (_shortBlocks.Count >= 4)
+            double momentaryEnergy = 0;
+            if (_shortCount >= 4)
             {
-                var momentaryEnergy = _shortBlocks.Reverse().Take(4).Average();
-                var lufs = Lufs(momentaryEnergy);
-                if (lufs > -70)
+                for (var n = 1; n <= 4; n++)
+                    momentaryEnergy += _shortBlocks[(_shortHead + 30 - n) % 30];
+                momentaryEnergy /= 4;
+                if (momentaryEnergy > AbsoluteGate)
                 {
-                    var bucket = Math.Clamp((int)((lufs + 70) * 10), 0, 899);
+                    var bucket = Bucket(momentaryEnergy);
                     _energyBins[bucket] += momentaryEnergy;
                     _countBins[bucket]++;
                 }
             }
-            var m = _shortBlocks.Count >= 4 ?
-                Lufs(_shortBlocks.Reverse().Take(4).Average()) : -70;
-            var st = _shortBlocks.Count >= 30 ?
-                Lufs(_shortSum / _shortBlocks.Count) : -70;
-
-            var integrated = Integrated();
+            var shortEnergy = _shortCount == 30 ? Math.Max(0, _shortSum / 30) : 0;
+            // LRA uses complete three-second windows at a one-second hop.
+            if (_shortCount == 30 && _lraHop++ % 10 == 0 && shortEnergy > AbsoluteGate)
+            {
+                var bucket = Bucket(shortEnergy);
+                _lraEnergy[bucket] += shortEnergy;
+                _lraCounts[bucket]++;
+            }
+            var m = Lufs(momentaryEnergy);
+            var st = Lufs(shortEnergy);
             result = new AudioMonitorSnapshot(_peakLeft, _peakRight,
-                m, st, integrated, Spectrum());
+                m, st, Integrated(), Spectrum(), LoudnessRange(), _sessionPeak);
             _peakLeft = _peakRight = _blockEnergy = 0;
             _blockSamples = 0;
         }
@@ -103,10 +119,46 @@ internal sealed class AudioLiveAnalyzer
         energy <= 1e-12 ? -70 :
             Math.Max(-70, -.691 + 10 * Math.Log10(energy));
 
+    private static readonly double AbsoluteGate = Math.Pow(10, (-70 + .691) / 10);
+    private static int Bucket(double energy) => Math.Clamp((int)Math.Floor((Lufs(energy) + 70) * 10), 0, 899);
+
+    // Histogram estimate of EBU Tech 3342 loudness range, with a relative
+    // -20 LU gate and the 10th/95th percentiles of gated short-term levels.
+    private double? LoudnessRange()
+    {
+        long total = 0;
+        double energy = 0;
+        for (var i = 0; i < _lraCounts.Length; i++)
+        {
+            total += _lraCounts[i];
+            energy += _lraEnergy[i];
+        }
+        if (total < 2) return null;
+        var first = Math.Clamp((int)Math.Ceiling((Lufs(energy / total) - 20 + 70) * 10), 0, 899);
+        long gated = 0;
+        for (var i = first; i < _lraCounts.Length; i++) gated += _lraCounts[i];
+        if (gated < 2) return null;
+        var low = Percentile(.10);
+        var high = Percentile(.95);
+        return (high - low) / 10d;
+
+        int Percentile(double fraction)
+        {
+            var rank = (long)Math.Ceiling(fraction * gated);
+            long count = 0;
+            for (var i = first; i < _lraCounts.Length; i++)
+            {
+                count += _lraCounts[i];
+                if (count >= rank) return i;
+            }
+            return _lraCounts.Length - 1;
+        }
+    }
+
     private double Integrated()
     {
         double absoluteSum = 0;
-        var absoluteCount = 0;
+        long absoluteCount = 0;
         for (var i = 0; i < _energyBins.Length; i++)
         {
             absoluteSum += _energyBins[i];
@@ -114,9 +166,9 @@ internal sealed class AudioLiveAnalyzer
         }
         if (absoluteCount == 0) return -70;
         var threshold = Lufs(absoluteSum / absoluteCount) - 10;
-        var bin = Math.Clamp((int)((threshold + 70) * 10), 0, 899);
+        var bin = Math.Clamp((int)Math.Ceiling((threshold + 70) * 10), 0, 899);
         double gated = 0;
-        var count = 0;
+        long count = 0;
         for (var i = bin; i < _energyBins.Length; i++)
         {
             gated += _energyBins[i];
@@ -129,13 +181,14 @@ internal sealed class AudioLiveAnalyzer
     {
         const int size = 1024;
         const int bands = 24;
-        var real = new double[size];
-        var imag = new double[size];
+        var real = _fftReal;
+        var imag = _fftImag;
+        Array.Clear(imag);
         var cursor = (int)(_sampleHead & (size - 1));
         for (var i = 0; i < size; i++)
         {
             var sample = _sampleHistory[(cursor + i) % size];
-            real[i] = sample * (.5 - .5 * Math.Cos(2 * Math.PI * i / (size - 1)));
+            real[i] = sample * Hann[i];
         }
 
         // Iterative radix-2 FFT. 10 transforms/s, off the UI thread,

@@ -11,7 +11,8 @@ namespace CrypticVideo.Services;
 internal sealed class RealtimeAudioMix
 {
     public const int Rate = 48000;
-    private const int MaxStems = 8;
+    // Bound decoder fanout and PCM memory; graph admission still controls concurrent graphs.
+    internal const int MaxStems = 16;
     internal sealed record MixParameters(AudioTrackSettings[] Strips, double MasterGain,
         bool AnySolo, RealtimeAudioDsp.Strip[] Dsp, bool LimiterEnabled, double LimiterCeiling,
         int DuckTarget, int DuckDetector, RealtimeBusPlan? Routing = null);
@@ -256,18 +257,20 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
                 var gainAutomated = active && strip.GainAutomation is { Count: > 0 };
                 var staticLeft = Math.Cos(Math.Max(0, staticPan) * Math.PI / 2);
                 var staticRight = Math.Cos(Math.Max(0, -staticPan) * Math.PI / 2);
+                var gainCursor = new AudioAutomationCursor(strip.GainAutomation, strip.GainDb);
+                var panCursor = new AudioAutomationCursor(strip.PanAutomation, staticPan);
                 for (var i = 0; i < n; i++)
                 {
-                    var time = _origin + (_position + done + i) / (double)RealtimeAudioMix.Rate;
+                    var time = gainAutomated || panAutomated
+                        ? _origin + (_position + done + i) / (double)RealtimeAudioMix.Rate : 0;
                     var gain = gainAutomated
-                        ? Math.Pow(10, RealtimeAudioMix.ValueAt(
-                            strip.GainAutomation, time, strip.GainDb) / 20)
+                        ? Math.Pow(10, gainCursor.At(time) / 20)
                         : staticGain;
                     var left = gain * staticLeft;
                     var right = gain * staticRight;
                     if (panAutomated)
                     {
-                        var pan = Math.Clamp(RealtimeAudioMix.ValueAt(strip.PanAutomation, time, staticPan), -1, 1);
+                        var pan = Math.Clamp(panCursor.At(time), -1, 1);
                         left = gain * Math.Cos(Math.Max(0, pan) * Math.PI / 2);
                         right = gain * Math.Cos(Math.Max(0, -pan) * Math.PI / 2);
                     }

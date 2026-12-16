@@ -2596,6 +2596,57 @@ Check("VST3 streaming delay compensation: serial and parallel chains", () =>
     Expect(Vst3RealtimePreview.CanStream(masterOnly), "master-only streaming should preserve ducking");
 });
 
+Check("advanced audio automation cursor preserves sample-clock interpolation", () =>
+{
+    var points = Enumerable.Range(0, 256).Select(i =>
+        new AudioAutomationPoint(i * .0005, Math.Sin(i * .25) * 12)).ToArray();
+    var cursor = new AudioAutomationCursor(points, 0);
+    foreach (var offset in new[] { 0d, .08, .01, .13, -.001 })
+        for (var i = 0; i < 8000; i++)
+        {
+            var time = offset + i / 48000d;
+            Near(cursor.At(time), RealtimeAudioMix.ValueAt(points, time, 0), "automation cursor diverged");
+        }
+    var empty = new AudioAutomationCursor(null, -3);
+    Near(empty.At(100), -3, "empty automation lost fallback");
+});
+
+Check("advanced audio monitor measures bounded loudness range and peak hold", () =>
+{
+    var analyzer = new AudioLiveAnalyzer();
+    AudioMonitorSnapshot? snapshot = null;
+    var pcm = new byte[4800 * 4];
+    for (var block = 0; block < 160; block++)
+    {
+        var amplitude = block < 80 ? .1 : .5;
+        for (var frame = 0; frame < 4800; frame++)
+        {
+            var sample = (short)Math.Round(Math.Sin(frame * Math.PI / 24) * amplitude * 32768);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(pcm.AsSpan(frame * 4, 2), sample);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(pcm.AsSpan(frame * 4 + 2, 2), sample);
+        }
+        snapshot = analyzer.AddPcm(pcm, 0, pcm.Length);
+    }
+    Expect(snapshot?.LoudnessRangeLu is double range && range > 10 && range < 16,
+        "two-level programme did not produce expected loudness range");
+    Near(snapshot!.SessionPeak, .5, "session peak hold");
+    var reset = new AudioLiveAnalyzer().AddPcm(new byte[4800 * 4], 0, 4800 * 4);
+    Expect(reset?.LoudnessRangeLu is null && reset?.SessionPeak == 0, "new monitor inherited old state");
+});
+
+Check("advanced audio graph admits sixteen bounded managed stems", () =>
+{
+    var clip = new RenderClip("audio", "fixture.wav", 0, 0, 1, 0,
+        new ClipEffects(), true, true, "", Array.Empty<ClipKeyframe>(),
+        VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0);
+    var strips = Enumerable.Range(0, 17).Select(_ => new AudioTrackSettings()).ToArray();
+    var clips = Enumerable.Range(0, 17).Select(i => clip with { ClipId = "audio" + i, TrackIndex = i }).ToArray();
+    var seq = new RenderSequence(clips.Take(16).ToArray(), 1, SequenceSettings.Default,
+        strips, new MasterAudioSettings(LimiterEnabled: false));
+    Expect(RealtimeAudioMix.TryCreate(seq)?.Stems.Length == 16, "sixteen stems rejected");
+    Expect(RealtimeAudioMix.TryCreate(seq with { Clips = clips }) is null, "unbounded managed fanout");
+});
+
 Check("persistent realtime audio: stem eligibility, controls and bounded windows", () =>
 {
     var clip = new RenderClip("audio", "fixture.wav", 3, 0, 300, 0,

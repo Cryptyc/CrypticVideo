@@ -1,0 +1,14 @@
+# PR 16 — Advanced audio engine (incremental implementation)
+
+## Implemented
+- Managed preview and eligible staged reference/VST3 graphs support up to 16 audio-bearing tracks, with the existing bounded process, graph admission and cancellation policies. Larger graphs retain compatibility rendering. A 4-second stereo float buffer per managed stem is approximately 1.54 MB; 16 stems are approximately 24.6 MB of PCM before decoder/graph overhead.
+- Sample-clock gain and pan automation uses a sequential cursor within each processing block. The cursor initializes via binary search, walks segment boundaries, and handles backward time. It retains the existing interpolation formula and parameter handoff ramps. Static tracks avoid computing a timeline timestamp on every sample.
+- Live K-weighted monitoring uses fixed rings, reusable FFT workspace and a precomputed Hann window. The console reports estimated loudness range (3 s windows, 1 s hop, absolute and relative gating, 0.1 LU bins) and session sample-peak hold. Integrated loudness remains a histogram estimate. Peak hold is sample peak, not true peak. Analyse exported files for compliance.
+- VST3 adaptive delay interpolation sanitizes non-finite wet inputs before interpolation and uses double precision convex blends to avoid overflow on extreme finite samples. Existing gap bounds and fail/re-prime policy are retained.
+
+## Validation
+Run on Windows: `dotnet run --project tests/PlaybackEffectsChecks -p:BundleFFmpeg=false`.
+New regression cases cover dense automation, reverse access, loudness range and reset, and the 16-stem admission boundary. Also run the existing audio-stream integration, VST3 streaming smoke, and audio-device smoke modes. Compare 8/12/16-track CPU cost, startup, A/V sync, and underruns on real hardware. No Windows build, native plugin execution, or hardware benchmark has been performed in this implementation environment.
+
+## Remaining roadmap
+Native multichannel monitoring and surround panning, multichannel VST3 hosting, full-history stateful seeking, larger latency-change recovery, calibrated true-peak measurement, advanced restoration and complete processing/export parity are not implemented here. The existing stereo monitor, isolated worker, offline 5.1 routing and reference restoration paths remain unchanged. Do not treat this change as final roadmap acceptance.

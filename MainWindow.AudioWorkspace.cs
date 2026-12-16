@@ -19,7 +19,7 @@ public partial class MainWindow
     private AudioSpectrumView? _audioSpectrum;
     private ComboBox? _audioAutomationModePicker;
     private TextBlock? _audioAutomationTitle, _audioMeterLeft, _audioMeterRight,
-        _audioMomentary, _audioShort, _audioIntegrated;
+        _audioMomentary, _audioShort, _audioIntegrated, _audioRange, _audioPeakHold;
     private ProgressBar? _audioWorkspacePeakLeft, _audioWorkspacePeakRight;
     private Button? _audioKeyAdd, _audioKeyDelete, _audioKeyPrev,
         _audioKeyNext;
@@ -297,6 +297,10 @@ public partial class MainWindow
         body.Children.Add(_audioMomentary);
         body.Children.Add(_audioShort);
         body.Children.Add(_audioIntegrated);
+        _audioRange = new TextBlock { Text = "Loudness range  —", Foreground = Brush.Parse("#E3EEFC") };
+        _audioPeakHold = new TextBlock { Text = "Sample peak hold  —", Foreground = Brush.Parse("#E3EEFC") };
+        body.Children.Add(_audioRange);
+        body.Children.Add(_audioPeakHold);
         body.Children.Add(new TextBlock
         {
             Text = "K-weighted, gated LUFS from actual output PCM. " +
@@ -551,6 +555,12 @@ public partial class MainWindow
             _audioShort.Text = $"Short-term (3 s)  {snapshot.ShortTermLufs:0.0} LUFS";
         if (_audioIntegrated is not null)
             _audioIntegrated.Text = $"Integrated (this play)  {snapshot.IntegratedLufs:0.0} LUFS";
+        if (_audioRange is not null)
+            _audioRange.Text = snapshot.LoudnessRangeLu is double range
+                ? $"Loudness range  {range:0.0} LU" : "Loudness range  —";
+        if (_audioPeakHold is not null)
+            _audioPeakHold.Text = snapshot.SessionPeak > 0
+                ? $"Sample peak hold  {20 * Math.Log10(snapshot.SessionPeak):0.0} dBFS" : "Sample peak hold  −∞ dBFS";
         var l = snapshot.LeftPeak <= 0 ? -60 : 20 * Math.Log10(snapshot.LeftPeak);
         var r = snapshot.RightPeak <= 0 ? -60 : 20 * Math.Log10(snapshot.RightPeak);
         if (_audioWorkspacePeakLeft is not null)
@@ -572,6 +582,8 @@ public partial class MainWindow
             _audioShort.Text = "Short-term (3 s)  —";
         if (_audioIntegrated is not null)
             _audioIntegrated.Text = "Integrated (this play)  —";
+        if (_audioRange is not null) _audioRange.Text = "Loudness range  —";
+        if (_audioPeakHold is not null) _audioPeakHold.Text = "Sample peak hold  —";
         if (_audioWorkspacePeakLeft is not null) _audioWorkspacePeakLeft.Value = 0;
         if (_audioWorkspacePeakRight is not null) _audioWorkspacePeakRight.Value = 0;
         if (_audioMeterLeft is not null) _audioMeterLeft.Text = "−∞ dBFS";
