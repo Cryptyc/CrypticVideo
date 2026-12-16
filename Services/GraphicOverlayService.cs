@@ -31,25 +31,44 @@ internal static class GraphicOverlayService
     public static bool IsImageFile(string path) =>
         ImageExtensions.Contains(Path.GetExtension(path));
 
-    /// <summary>Title raster size for a sequence canvas (short side 1080 px).</summary>
-    public static (int Width, int Height) TitleCanvas(SequenceSettings? settings)
+    internal const long MaximumCompositionRasterBytes = 128L * 1024 * 1024;
+    internal const int MaximumArtworkDimension = 8192;
+    private static readonly object RasterGate = new();
+    // Layout remains in authored coordinates. Scaling only the physical
+    // raster preserves anchor offsets, text wrapping and mask coordinates.
+    internal static (int Width,int Height) TitleLayoutCanvas(SequenceSettings? settings)
     {
-        if (settings is null) return (CanvasWidth, CanvasHeight);
-        var aspect = settings.AspectRatio;
-        return aspect >= 1
-            ? ((int)Math.Round(CanvasHeight * aspect / 2) * 2, CanvasHeight)
-            : (CanvasHeight, (int)Math.Round(CanvasHeight / aspect / 2) * 2);
+        if(settings is null)return (CanvasWidth,CanvasHeight);
+        if(!SequenceSettings.IsValid(settings))throw new InvalidDataException("Invalid title canvas.");
+        var aspect=settings.AspectRatio;
+        return aspect>=1
+            ? ((int)Math.Round(CanvasHeight*aspect/2)*2,CanvasHeight)
+            : (CanvasHeight,(int)Math.Round(CanvasHeight/aspect/2)*2);
+    }
+
+    public static (int Width,int Height) TitleCanvas(SequenceSettings? settings)
+    {
+        var (w,h)=TitleLayoutCanvas(settings);
+        var pixels=MaximumCompositionRasterBytes/(4*MotionCompositionService.MaxLayers);
+        var scale=Math.Min(1,Math.Min(MaximumArtworkDimension/(double)Math.Max(w,h),
+            Math.Sqrt(pixels/((double)w*h))));
+        int width=Math.Max(2,(int)Math.Floor(w*scale/2)*2);
+        int height=Math.Max(2,(int)Math.Floor(h*scale/2)*2);
+        if((long)width*height>pixels)throw new InvalidDataException("Title raster exceeds composition memory budget.");
+        return (width,height);
     }
 
     public static string GetOrCreateTitle(TitleGraphic title, SequenceSettings? settings = null)
     {
         Validate(title);
         var (width, height) = TitleCanvas(settings);
+        var (layoutWidth,layoutHeight)=TitleLayoutCanvas(settings);
         if (title.Composition is not null)
             throw new InvalidOperationException("Animated compositions must use their render sequence, not a still.");
         // Keep historic cache keys for the original 16:9 raster.
         var recipe = (width == CanvasWidth && height == CanvasHeight
-            ? "titles-1920x1080-v9|" : $"titles-{width}x{height}-v9|") +
+            ? $"titles-1920x1080-v10-{layoutWidth}x{layoutHeight}|" :
+                $"titles-{width}x{height}-v10-{layoutWidth}x{layoutHeight}|") +
             JsonSerializer.Serialize(title with { Composition = null });
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(recipe)))
             .ToLowerInvariant();
@@ -59,6 +78,9 @@ internal static class GraphicOverlayService
         if (Interlocked.Exchange(ref _cacheChecked, 1) == 0)
             PruneOldCache();
         var temporary = Path.Combine(CacheDirectory, "." + Guid.NewGuid().ToString("N") + ".png");
+        lock(RasterGate)
+        {
+        if(File.Exists(path))return path;
         try
         {
             using (var surface = SKSurface.Create(new SKImageInfo(
@@ -68,7 +90,8 @@ internal static class GraphicOverlayService
                     throw new InvalidOperationException("Could not allocate transparent title artwork.");
                 var vectors = title.ShapedTypography && title.RasterMask is null
                     ? new MotionVectorRecipe(width, height) : null;
-                PaintTitle(surface.Canvas, title, width, height, vectors: vectors);
+                surface.Canvas.Scale(width/(float)layoutWidth,height/(float)layoutHeight);
+                PaintTitle(surface.Canvas, title, layoutWidth, layoutHeight, vectors: vectors);
                 using var image = surface.Snapshot();
                 using var data = image.Encode(SKEncodedImageFormat.Png, 100) ??
                     throw new InvalidOperationException("Could not encode title artwork.");
@@ -86,6 +109,7 @@ internal static class GraphicOverlayService
         {
             try { if (File.Exists(temporary)) File.Delete(temporary); }
             catch (IOException) { }
+        }
         }
     }
 
@@ -144,7 +168,7 @@ internal static class GraphicOverlayService
         IReadOnlyList<MotionCompositionLayer> layers, double time, SequenceSettings settings,
         CompositionPreviewCache? cache = null)
     {
-        var (cw, ch) = TitleCanvas(settings);
+        var (cw, ch) = TitleLayoutCanvas(settings);
         var scale = Math.Min(400f / cw, 225f / ch);
         var width = Math.Max(1, (int)Math.Round(cw * scale));
         var height = Math.Max(1, (int)Math.Round(ch * scale));

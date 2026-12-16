@@ -102,6 +102,33 @@ internal static class NativeMotionResidentPlan
         return result;
     }
 
+    // Sample authored children before shifting their clock; intersect
+    // witnesses with the parent's half-open source interval. The root
+    // still supplies parent effects, cuts and transition witnesses.
+    internal static long[] ParityFrames(RenderSequence scene, int width, int height)
+    {
+        var root = Root(scene, width, height);
+        var result = new SortedSet<long>(NativeGpuExportService.ParityFrames(root,width,height));
+        var rate = scene.FrameRate;
+        foreach(var parent in scene.Clips.Where(c => c.NestedSequence?.TransparentComposition == true &&
+            TimelineRenderService.ConsumesVideo(scene,c)))
+        {
+            var child = parent.NestedSequence!;
+            var begin = SequenceTimecode.FrameAt(parent.SourceIn,rate);
+            var end = begin + SequenceTimecode.FrameAt(parent.Duration,rate);
+            var start = SequenceTimecode.FrameAt(parent.Start,rate);
+            foreach(var frame in NativeGpuExportService.ParityFrames(child,width,height))
+                if(frame>=begin && frame<end) result.Add(start+frame-begin);
+            // Include the clipped fade/curve/mask intervals, not just whole
+            // child witnesses that happen to survive the trim.
+            var visible = Admission(scene with { Clips = new[]{parent} },width,height);
+            foreach(var frame in NativeGpuExportService.ParityFrames(visible,width,height))result.Add(frame);
+        }
+        if(result.Count>NativeGpuExportService.MaximumParitySamples)
+            throw new NotSupportedException("Resident motion witnesses exceed bounded parity budget.");
+        return result.ToArray();
+    }
+
     // Independent parity sampling/probe list. The actual root and child
     // stages are constructed separately by GpuCompositePlan.
     internal static RenderSequence Admission(RenderSequence scene, int width, int height)
@@ -119,7 +146,8 @@ internal static class NativeMotionResidentPlan
                     Keyframes = c.Keyframes.Select(k => k with { Time = k.Time - skipped }).ToArray(),
                     MaskLocalStart = c.MaskLocalStart + skipped,
                     MaskTimelineDuration = c.FullMaskDuration,
-                    VideoFadeOutAt = (c.VideoFadeOutAt ?? c.Duration - c.VideoFadeOut) - skipped };
+                    VideoFadeLead = c.VideoFadeLead + skipped,
+                    VideoFadeOutAt = c.VideoFadeOutAt ?? c.Duration - c.VideoFadeOut };
             }).Where(c => c.Duration > 1e-8));
         // Probe even fully trimmed-out child sources because the native
         // topology deliberately remains fixed over a live edit. Zero-length

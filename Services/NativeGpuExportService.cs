@@ -209,11 +209,24 @@ internal static class NativeGpuExportService
                 foreach(long anchor in new[]{0L,length/2,Math.Max(0,length-3)})
                     for(long j=anchor;j<Math.Min(length,anchor+3);j++) Add(start+j);
             }
-            if (clip.VideoFadeIn > 0)
-                Around(clip.Start + clip.VideoFadeIn / 2);
-            if (clip.VideoFadeOut > 0)
-                Around(clip.Start + (clip.VideoFadeOutAt ??
-                    (clip.Duration - clip.VideoFadeOut)) + clip.VideoFadeOut / 2);
+            // FadeLead is the number of authored seconds preceding the
+            // retained window. Sample the actual visible fade intersection.
+            void FadeWitness(double localStart, double length)
+            {
+                if(length <= 0) return;
+                var a = Math.Max(0, localStart);
+                var b = Math.Min(clip.Duration, localStart + length);
+                if(b <= a) return;
+                Around(clip.Start + a);
+                Around(clip.Start + b);
+                Around(clip.Start + (a+b)/2);
+            }
+            if (clip.VideoTransition != VideoTransitionKind.None)
+            {
+                FadeWitness(-clip.VideoFadeLead, clip.VideoFadeIn);
+                FadeWitness((clip.VideoFadeOutAt ?? (clip.Duration - clip.VideoFadeOut)) -
+                    clip.VideoFadeLead, clip.VideoFadeOut);
+            }
             foreach (var lane in clip.Keyframes.Where(k=>k.Property!=ClipKeyframeProperty.VolumeDb).GroupBy(k=>k.Property))
             {
                 var keys=lane.OrderBy(k=>k.Time).ToArray();
@@ -532,7 +545,8 @@ internal static class NativeGpuExportService
             var videoSequence = resident ? sequence : NativeMotionCompositionPlan.Flatten(sequence, allowHdrSingleLayer: hdr);
             if (hdr && !resident) videoSequence=NativeHdrNestedPlan.Flatten(videoSequence);
             var admission = resident ? NativeMotionResidentPlan.Admission(sequence, settings.Width, settings.Height) : videoSequence;
-            var samples = ParityFrames(admission, settings.Width, settings.Height);
+            var samples = resident ? NativeMotionResidentPlan.ParityFrames(sequence,settings.Width,settings.Height) :
+                ParityFrames(admission, settings.Width, settings.Height);
             using var sourceLease = new SourceReadLease(sequence, token);
             // Probe originals rather than using UI media/proxy metadata or
             // inventing dimensions from the sequence canvas.

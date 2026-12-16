@@ -91,7 +91,28 @@ internal sealed class NativeMotionCompositionPreparation : IAsyncDisposable
                 await lease.DisposeAsync().ConfigureAwait(false);
                 return lease; // keep original software group until cleanup succeeds
             }
-            lease.Sequence = await lease.Visit(sequence, delivery, progress, token, 0).ConfigureAwait(false);
+            using var originalSources = new NativeGpuExportService.SourceReadLease(sequence,token);
+            var candidate = await lease.Visit(sequence, delivery, progress, token, 0).ConfigureAwait(false);
+            if(lease.PreparedGroups>0)
+            {
+                try
+                {
+                    using var candidateSources = new NativeGpuExportService.SourceReadLease(candidate,token);
+                    progress?.Report(new RenderProgress(0,"Checking final parent composition parity…"));
+                    await MotionParentParity.ValidateAsync(sequence,candidate,delivery,lease._directory!,token).ConfigureAwait(false);
+                    lease.Sequence=candidate;
+                }
+                catch(OperationCanceledException) { throw; }
+                catch(Exception ex) when(ex is NotSupportedException or InvalidOperationException or
+                    IOException or InvalidDataException or UnauthorizedAccessException or TimeoutException or
+                    ArgumentException or System.ComponentModel.Win32Exception)
+                {
+                    token.ThrowIfCancellationRequested();
+                    DiagnosticsLog.LogIgnored("Native motion final parent parity fallback",ex);
+                    lease.PreparedGroups=0;
+                    await lease.DisposeAsync().ConfigureAwait(false);
+                }
+            }
             return lease;
         }
         catch { await lease.DisposeAsync().ConfigureAwait(false); throw; }
@@ -107,7 +128,7 @@ internal sealed class NativeMotionCompositionPreparation : IAsyncDisposable
         {
             token.ThrowIfCancellationRequested();
             var next = clip;
-            if (clip.NestedSequence is { } child)
+            if (clip.NestedSequence is { } child && TimelineRenderService.ConsumesVideo(scene,clip))
             {
                 if (child.TransparentComposition)
                 {
