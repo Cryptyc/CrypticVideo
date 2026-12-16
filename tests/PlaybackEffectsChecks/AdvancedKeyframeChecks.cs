@@ -295,6 +295,16 @@ internal static class AdvancedKeyframeChecks
             "endpoint velocity excluded from graph range");
         Require(ClipKeyframeMath.EndpointVelocity(steep with {BezierTimeOut=0},new ClipKeyframe(property,1,1),false) is null,
             "singular velocity treated as finite");
+        var boundaries=Enumerable.Range(0,2048).Select(k=>k.ToString(System.Globalization.CultureInfo.InvariantCulture)).ToArray();
+        var leaves=Enumerable.Repeat("0",2049).ToArray();
+        var tree=ClipEffectFilterBuilder.SegmentTree("T",boundaries,leaves);
+        int depth=0,maxDepth=0;
+        foreach(var ch in tree)
+        {
+            if(ch=='(')maxDepth=Math.Max(maxDepth,++depth);
+            else if(ch==')')depth--;
+        }
+        Require(depth==0&&maxDepth<30,"dense curve expression exceeds bounded parser depth");
         Console.WriteLine("PASS advanced keyframe animation contracts");
     }
 }

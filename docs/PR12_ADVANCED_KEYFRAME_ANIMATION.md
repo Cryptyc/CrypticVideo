@@ -45,3 +45,5 @@ Independent FFmpeg 7.1.5 synthetic 640×360, 5-frame blend with a temporal root:
 ## Second P1 review follow-up
 
 Key removal uses the same microsecond identity as insertion and validation. Evaluated insertion and ordinary value edits share a plan-first operation; linked clips independently subdivide their own curves at the same sequence timestamp. The velocity graph includes finite endpoint limits and freezes its vertical range during a gesture. Motion template preview, application and custom-template saving scale effective bounded control points and preserve proportional subframe times; collisions are rejected, not discarded. The managed contracts now include adjacent identity slots, independently trimmed linked insertion, transform-control curve preservation, template strength/dense timing and endpoint velocity. Windows qualification remains outstanding.
+
+Dense curves use a balanced FFmpeg segment decision tree instead of linear nesting; standalone animated audio decode uses a temporary filter option file to avoid Windows command-line limits. A regression checks bounded expression nesting at the maximum 2,048 keys.

@@ -92,6 +92,21 @@ internal static class ClipEffectFilterBuilder
     internal static string CachePerFrame(string expression,string clock) =>
         $"if(eq(ld(9)\\,1)*eq(ld(7)\\,{clock})\\,ld(8)\\,st(8\\,({expression}));st(7\\,{clock});st(9\\,1);ld(8))";
 
+    // AVExpr has a bounded parser recursion depth. A balanced decision
+    // tree visits O(log n) segment tests rather than nesting one if per key.
+    // leaves: constant before first, each segment, constant after last.
+    internal static string SegmentTree(string clock,IReadOnlyList<string> boundaries,IReadOnlyList<string> leaves)
+    {
+        if(leaves.Count!=boundaries.Count+1)throw new ArgumentException("Invalid curve segment tree.");
+        string Build(int first,int last)
+        {
+            if(first==last)return leaves[first];
+            int mid=first+(last-first)/2;
+            return $"if(lt({clock}\\,{boundaries[mid]})\\,{Build(first,mid)}\\,{Build(mid+1,last)})";
+        }
+        return Build(0,leaves.Count-1);
+    }
+
     public static string Curve(ClipEffects values, IEnumerable<ClipKeyframe> keyframes,
         ClipKeyframeProperty property, string clock = "t")
     {
@@ -101,8 +116,10 @@ internal static class ClipEffectFilterBuilder
         // Subframe trims/pastes may put a visible frame between keys less
         // than one microsecond apart. Do not round the segment boundaries.
         string N(double v) => v.ToString("G17", CultureInfo.InvariantCulture);
-        var result = N(points[^1].Value);
-        for (var i = points.Length - 2; i >= 0; i--)
+        var leaves=new string[points.Length+1];
+        leaves[0]=N(points[0].Value);
+        leaves[^1]=N(points[^1].Value);
+        for (var i = 0; i+1 < points.Length; i++)
         {
             var left = points[i];
             var right = points[i + 1];
@@ -133,9 +150,9 @@ internal static class ClipEffectFilterBuilder
                 var u = CubicParameter(fraction, left.BezierTimeOut, left.BezierTimeIn);
                 interpolated = $"(({a})+{u}*(({N(p)})+{u}*(({N(q)})+{u}*({N(r)}))))";
             }
-            result = $"if(lt({clock}\\,{end})\\,{interpolated}\\,{result})";
+            leaves[i+1]=interpolated;
         }
-        return $"if(lt({clock}\\,{N(points[0].Time)})\\,{N(points[0].Value)}\\,{result})";
+        return SegmentTree(clock,points.Select(k=>N(k.Time)).ToArray(),leaves);
     }
 
     public static bool Animated(IEnumerable<ClipKeyframe> frames, ClipKeyframeProperty property) =>

@@ -622,7 +622,9 @@ internal static class FfmpegMediaService
                 if (outgoing > 0)
                     filter += $",afade=t=out:st={Signed(animation.Duration - outgoing)}:d={Signed(outgoing)}";
             }
-            info.ArgumentList.Add("-af");
+            // Dense curves can exceed the Windows command-line limit.
+            // Reuse the preview filter-file lifetime for audio as well.
+            info.ArgumentList.Add("-/af");
             info.ArgumentList.Add(filter);
         }
         else if (Math.Abs(volumeDb) > 0.0001)
@@ -633,7 +635,25 @@ internal static class FfmpegMediaService
         foreach (var arg in new[] { "-ar", "48000", "-ac", "2",
             "-acodec", "pcm_s16le", "-t", Format(durationSeconds), "-f", "s16le", "pipe:1" })
             info.ArgumentList.Add(arg);
-        return ChildProcess.StartTracked(info, "FFmpeg audio decoder");
+        var filterIndex=info.ArgumentList.IndexOf("-/af");
+        if(filterIndex<0)return ChildProcess.StartTracked(info,"FFmpeg audio decoder");
+        var filterPath=Path.Combine(Path.GetTempPath(),"CrypticVideo-audio-"+Guid.NewGuid().ToString("N")+".ffgraph");
+        Process? decoder=null;
+        try
+        {
+            File.WriteAllText(filterPath,info.ArgumentList[filterIndex+1],new System.Text.UTF8Encoding(false));
+            info.ArgumentList[filterIndex+1]=filterPath;
+            decoder=ChildProcess.StartTracked(info,"FFmpeg audio decoder");
+            PreviewFilterFiles.Add(decoder,filterPath);
+            decoder.Exited+=(sender,_)=>{if(sender is Process exited)CleanupPreviewFilter(exited);};
+            decoder.EnableRaisingEvents=true;
+            if(decoder.HasExited)CleanupPreviewFilter(decoder);
+            return decoder;
+        }
+        catch
+        {
+            ChildProcess.Kill(decoder);decoder?.Dispose();DeletePreviewFilter(filterPath);throw;
+        }
     }
 
     public static async Task<byte[]?> DecodeStillAsync(string path, double seconds,

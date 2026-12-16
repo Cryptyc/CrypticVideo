@@ -102,8 +102,10 @@ internal static class StackEffectAutomation
         var points = effect.AmountKeys;
         if (points is not { Count: > 0 }) return N(effect.Amount);
         string F(double v)=>v.ToString("G17",System.Globalization.CultureInfo.InvariantCulture);
-        var expression = F(points[^1].Amount);
-        for (var i = points.Count - 2; i >= 0; i--)
+        var leaves=new string[points.Count+1];
+        leaves[0]=F(points[0].Amount);
+        leaves[^1]=F(points[^1].Amount);
+        for (var i=0;i+1<points.Count;i++)
         {
             var a = points[i];
             var b = points[i + 1];
@@ -121,9 +123,9 @@ internal static class StackEffectAutomation
                 _ => fraction
             };
             var next = $"({F(a.Amount)}+({F(b.Amount - a.Amount)})*({eased}))";
-            expression = $"if(lt({clock}\\,{F(b.Time)})\\,{next}\\,{expression})";
+            leaves[i+1]=next;
         }
-        return $"if(lt({clock}\\,{F(points[0].Time)})\\,{F(points[0].Amount)}\\,{expression})";
+        return ClipEffectFilterBuilder.SegmentTree(clock,points.Select(k=>F(k.Time)).ToArray(),leaves);
     }
 
     public static StackEffect Rebase(StackEffect effect,double from,double duration,double fps=30)
