@@ -261,9 +261,11 @@ public partial class MainWindow
             _project.PlayheadSeconds - clip.Start), 0, clip.Duration);
         TimelineKeyboardEdit(() =>
         {
-            clip.SetKeyframe(ClipKeyframeProperty.VolumeDb, time,
-                clip.EffectValue(ClipKeyframeProperty.VolumeDb, time));
-            return true;
+            var before=clip.Keyframes.ToArray();
+            if(!ClipKeyframeMath.InsertEvaluated(clip,ClipKeyframeProperty.VolumeDb,time))return false;
+            if(LinkedAnimationEditing.TryMirror(_project,clip,before))return true;
+            clip.Keyframes.Clear();clip.Keyframes.AddRange(before);
+            return false;
         }, "Added audio volume keyframe.", "Unable to add volume keyframe.");
     }
 

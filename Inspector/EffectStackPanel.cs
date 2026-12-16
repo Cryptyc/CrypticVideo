@@ -584,20 +584,7 @@ internal sealed class EffectStackPanel : UserControl
         {
             if (_host.SelectedClip is null) return item;
             var at = PlayheadInSelection();
-            var frameRate = _host.Project.FrameRate;
-            var existing = item.AmountKeys ?? Array.Empty<StackAmountKeyframe>();
-            // A baseline makes the first late keyframe a deliberate
-            // transition instead of retroactively changing all frames.
-            var seed = existing.Count == 0 && at > 1d / frameRate
-                ? new[] { new StackAmountKeyframe(0, item.Amount) }
-                : existing.ToArray();
-            return item with
-            {
-                AmountEndpoints = null,
-                AmountKeys = StackEffectAutomation.Set(
-                    item with { AmountKeys = seed }, at,
-                    StackEffectAutomation.Evaluate(item, at), frameRate)
-            };
+            return StackEffectAutomation.InsertEvaluated(item,0,at,_host.Project.FrameRate);
         });
         removeKey.Click += (_, _) => Change(id, item =>
         {
@@ -696,12 +683,7 @@ internal sealed class EffectStackPanel : UserControl
             add.Click+=(_,_)=>Change(effect.Id,item=> {
                 if(_host.SelectedClip is null)return item;
                 var at=PlayheadInSelection(); var fps=_host.Project.FrameRate;
-                var existing=StackEffectAutomation.Keys(item,slot) ?? Array.Empty<StackAmountKeyframe>();
-                if(existing.Count==0 && at>1d/fps)
-                    existing=new[]{new StackAmountKeyframe(0,StackEffectAutomation.BaseValue(item,slot))};
-                var seeded=StackEffectAutomation.WithKeys(item,slot,existing);
-                return StackEffectAutomation.WithKeys(item,slot,StackEffectAutomation.Set(seeded,at,
-                    StackEffectAutomation.Evaluate(item,at,slot),fps,slot));
+                return StackEffectAutomation.InsertEvaluated(item,slot,at,fps);
             });
             remove.Click+=(_,_)=>Change(effect.Id,item=> {
                 if(_host.SelectedClip is null)return item;

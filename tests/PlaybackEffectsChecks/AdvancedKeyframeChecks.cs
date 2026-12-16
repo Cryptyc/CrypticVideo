@@ -32,7 +32,7 @@ internal static class AdvancedKeyframeChecks
             foreach(var arg in new[]{"-v","error","-f","lavfi","-i",
                 "nullsrc=s=4x4:r=10:d=4.1,geq=lum=0:cb=128:cr=128","-f","lavfi","-i",
                 "nullsrc=s=4x4:r=10:d=4.1,geq=lum=255:cb=128:cr=128","-filter_complex",
-                $"[0:v][1:v]blend=all_expr='A*(1-({expression}))+B*({expression})'",
+                $"[0:v][1:v]blend=all_expr='A+(B-A)*({expression})'",
                 "-pix_fmt","yuv420p","-f","rawvideo","-threads","1","-"})
                 info.ArgumentList.Add(arg);
             using var process=Process.Start(info) ?? throw new InvalidOperationException("Cannot start FFmpeg.");
@@ -58,7 +58,10 @@ internal static class AdvancedKeyframeChecks
         await Check(ClipEffectFilterBuilder.Curve(clip.GetEffects(),keys,p,"T"),
             t=>ClipKeyframeMath.EvaluateSorted(0,keys,t));
         await Check(StackEffectAutomation.Curve(effect),t=>StackEffectAutomation.Evaluate(effect,t));
-        Console.WriteLine("PASS advanced animation FFmpeg blend pixels (82 frames)");
+        await Check(ClipEffectFilterBuilder.CachePerFrame(
+            ClipEffectFilterBuilder.Curve(clip.GetEffects(),keys,p,"T"),"T"),
+            t=>ClipKeyframeMath.EvaluateSorted(0,keys,t));
+        Console.WriteLine("PASS advanced animation FFmpeg blend pixels (123 frames)");
     }
 
     internal static void Contracts()
@@ -181,6 +184,36 @@ internal static class AdvancedKeyframeChecks
         var tail=ClipKeyframeMath.CropAndRebase(clip.GetEffects(),new[]{a,dormant},property,2,6,60);
         Require(Math.Abs(ClipKeyframeMath.EvaluateSorted(0,tail,3)-d.Value)<1e-9,
             "crop animated beyond final key");
+        // Insertion and crop are exact even for legacy easing modes.
+        foreach(var mode in new[]{KeyframeEasing.Bezier,KeyframeEasing.EaseIn,
+            KeyframeEasing.EaseOut,KeyframeEasing.EaseInOut,KeyframeEasing.Hold})
+        {
+            var left=temporal with {Easing=mode};
+            var fixture=new TimelineClip{Duration=4};
+            fixture.Keyframes.AddRange(new[]{left,d});
+            Require(ClipKeyframeMath.InsertEvaluated(fixture,property,1.2345),"insert failed");
+            for(var i=0;i<=400;i++)
+            {
+                var t=i/100d;
+                Require(Math.Abs(fixture.EffectValue(property,t)-ClipKeyframeMath.EvaluateSorted(0,new[]{left,d},t))<1e-7,
+                    "evaluated insertion altered authored curve");
+            }
+        }
+        var near=ClipKeyframeMath.CropAndRebase(clip.GetEffects(),new[]{temporal,d},property,3.998,4,60);
+        Require(near.Count==2&&Math.Abs(near[0].Time)<1e-9&&Math.Abs(near[1].Time-.002)<1e-8,
+            "subframe trim collapsed its boundary");
+        var insertedFx=StackEffectAutomation.InsertEvaluated(effect,0,1.2345,60);
+        for(var i=0;i<=400;i++)
+            Require(Math.Abs(StackEffectAutomation.Evaluate(effect,i/100d)-StackEffectAutomation.Evaluate(insertedFx,i/100d))<1e-8,
+                "effect insertion altered curve");
+        var pasteTarget=new TimelineClip{Duration=6};
+        Require(copied.Paste(pasteTarget,property,.001,60)&&Math.Abs(pasteTarget.Keyframes[0].Time-.001)<1e-9,
+            "absolute paste anchor rounded independently");
+        Require(LinkedAnimationEditing.SetVolume(links,v,2,-12) &&
+            au.Keyframes.Single().Value==-12,"explicit linked slider update rejected matching companion key");
+        var adjustmentExpression=ClipEffectFilterBuilder.CachePerFrame(
+            ClipEffectFilterBuilder.Curve(clip.GetEffects(),original,property,"T"),"T");
+        Require(adjustmentExpression.Contains("ld(9)")&&adjustmentExpression.Contains("root("),"per-frame cache absent");
         Console.WriteLine("PASS advanced keyframe animation contracts");
     }
 }

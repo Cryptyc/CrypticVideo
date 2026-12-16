@@ -69,6 +69,7 @@ public partial class MainWindow
             }
             UpdateViewerTransformOverlay();
             UpdateViewerToolButtons();
+            if(_viewerMotionPathEnabled)SeekTo(_project.PlayheadSeconds);
             SetStatus(_viewerMotionPathEnabled ? "Motion path enabled." : "Motion path hidden.");
         });
         Tool("+ Transform keys",

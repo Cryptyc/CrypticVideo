@@ -116,7 +116,7 @@ internal sealed class KeyframeMotionPath : Control
     protected override void OnPointerMoved(PointerEventArgs e)
     {
         base.OnPointerMoved(e);
-        if (_dragTime is not double t || _dragClip is not { } clip) return;
+        if (!IsEnabled || !IsHitTestVisible || _dragTime is not double t || _dragClip is not { } clip || !ReferenceEquals(clip,_clip)) return;
         var p = e.GetPosition(this);
         if (Plot.Width < 1 || Plot.Height < 1) return;
         var x = ClipKeyframeMath.ClampValue(ClipKeyframeProperty.PositionX, (p.X-Plot.Center.X)/Plot.Width*PositionWidth);

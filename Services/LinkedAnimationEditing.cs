@@ -54,4 +54,29 @@ internal static class LinkedAnimationEditing
         }
         return true;
     }
+
+    // A volume-slider edit is an explicit value command, not a structural
+    // key delta. Update existing matching keys on every companion even if
+    // only the audio or video side was previously animated.
+    internal static bool SetVolume(EditorProject project,TimelineClip source,double time,double value)
+    {
+        var targets=Targets(project,source);
+        var anchor=source.Start+time;
+        var plans=new List<(TimelineClip Clip,ClipKeyframe[] Keys)>();
+        foreach(var clip in targets)
+        {
+            var local=anchor-clip.Start;
+            if(project.LockedTracks[clip.TrackIndex] || local< -1e-6 || local>clip.Duration+1e-6)return false;
+            local=Math.Clamp(local,0,clip.Duration);
+            var keys=clip.Keyframes.ToList();
+            var existing=keys.FirstOrDefault(k=>k.Property==ClipKeyframeProperty.VolumeDb &&
+                ClipKeyframeMath.TimeSlot(k.Time)==ClipKeyframeMath.TimeSlot(local));
+            if(existing is not null)keys.Remove(existing);
+            keys.Add(existing is null?new ClipKeyframe(ClipKeyframeProperty.VolumeDb,local,value):existing with {Value=value});
+            if(!ClipKeyframeMath.ValidKeys(clip,keys))return false;
+            plans.Add((clip,keys.OrderBy(k=>k.Time).ToArray()));
+        }
+        foreach(var plan in plans){plan.Clip.Keyframes.Clear();plan.Clip.Keyframes.AddRange(plan.Keys);}
+        return true;
+    }
 }

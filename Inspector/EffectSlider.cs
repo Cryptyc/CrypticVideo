@@ -246,7 +246,7 @@ internal sealed class EffectSlider : UserControl
             var volumeTargets = title == "Volume" ? LinkedAnimationEditing.Targets(host.Project,clip) : new[] {clip};
             if (volumeTargets.Any(c => host.Project.LockedTracks[c.TrackIndex] ||
                 (animated && (host.Project.PlayheadSeconds < c.Start || host.Project.PlayheadSeconds > c.Start+c.Duration)))) return;
-            var previous = clip.Keyframes.ToArray();
+            if(title=="Volume")animated=volumeTargets.Any(c=>c.Keyframes.Any(k=>k.Property==ClipKeyframeProperty.VolumeDb));
 
             // Always deliver explicit user commands to the clip, including
             // Reset at a value the model already holds. A second Reset must
@@ -254,7 +254,12 @@ internal sealed class EffectSlider : UserControl
             // by a model/slider equality check. Undo snapshots already
             // discard unchanged states.
             host.BeginEffectEdit();
-            if (property is ClipKeyframeProperty.Rotation or
+            if(title=="Volume" && animated)
+            {
+                if(!LinkedAnimationEditing.SetVolume(host.Project,clip,time,value))
+                {host.SetStatus("Linked volume key edit rejected.");return;}
+            }
+            else if (property is ClipKeyframeProperty.Rotation or
                 ClipKeyframeProperty.Zoom or ClipKeyframeProperty.PositionX or
                 ClipKeyframeProperty.PositionY)
                 ClipTransformEditing.Set(clip, property.Value, time, value);
@@ -263,17 +268,7 @@ internal sealed class EffectSlider : UserControl
             else
                 write(clip, value);
 
-            if (title == "Volume")
-            {
-                if (animated && !LinkedAnimationEditing.TryMirror(host.Project,clip,previous))
-                {
-                    clip.Keyframes.Clear(); clip.Keyframes.AddRange(previous);
-                    host.SetStatus("Linked volume key edit rejected.");
-                    host.ClipChanged(clip);
-                    return;
-                }
-                if (!animated) foreach (var linked in volumeTargets) linked.VolumeDb = value;
-            }
+            if(title=="Volume"&&!animated)foreach(var linked in volumeTargets)linked.VolumeDb=value;
             host.MarkDirty();
             host.ClipChanged(clip);
         };

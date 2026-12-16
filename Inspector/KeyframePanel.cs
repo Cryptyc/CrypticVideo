@@ -213,7 +213,7 @@ internal sealed class KeyframePanel : UserControl
         panel.Children.Add(curveToolbar);
         panel.Children.Add(EditorTheme.Help(
             "Pasting replaces the destination curve and anchors its first key " +
-            "at the playhead. Compatible properties: same type, or Position X ↔ Y."));
+            "at the playhead, preserving relative subframe timing. Compatible properties: same type, or Position X ↔ Y."));
         UpdatePasteAvailability();
 
         panel.Children.Add(new TextBlock
@@ -403,7 +403,7 @@ internal sealed class KeyframePanel : UserControl
                 _host.Project.PlayheadSeconds >= item.Start &&
                 _host.Project.PlayheadSeconds <= item.Start+item.Duration &&
                 _curveClipboard.CanPaste(item, ActiveProperty,
-                    EffectSlider.ClipTime(_host.Project, item), _host.Project.FrameRate));
+                    clip.Start+EffectSlider.ClipTime(_host.Project,clip)-item.Start, _host.Project.FrameRate));
     }
 
     private void PasteCurve()
@@ -418,28 +418,23 @@ internal sealed class KeyframePanel : UserControl
             _host.SetStatus("Select a compatible keyframe property for this clip.");
             return;
         }
-        var targets = WithLinkedVolume(clip, property).ToArray();
-        // Validate every linked clip before touching any curve. A shorter
-        // companion audio clip must never be left half-pasted.
-        if (targets.Any(item => _host.Project.LockedTracks[item.TrackIndex] ||
-                _host.Project.PlayheadSeconds < item.Start || _host.Project.PlayheadSeconds > item.Start+item.Duration ||
-                !_curveClipboard.CanPaste(item, property,
-                EffectSlider.ClipTime(_host.Project, item), _host.Project.FrameRate)))
+        var anchor=clip.Start+EffectSlider.ClipTime(_host.Project,clip);
+        var targets=WithLinkedVolume(clip,property).ToArray();
+        var plans=targets.Select(item=>(Clip:item,Keys:_host.Project.LockedTracks[item.TrackIndex]
+            ?null:_curveClipboard.PlanPaste(item,property,anchor-item.Start,_host.Project.FrameRate))).ToArray();
+        if(plans.Any(p=>p.Keys is null))
         {
-            _host.SetStatus("Curve cannot be pasted here: incompatible properties " +
-                "or keyframes extend past this clip. Move the playhead earlier.");
+            _host.SetStatus("Curve cannot fit every unlocked linked clip at this sequence time.");
             return;
         }
         _host.BeginEdit();
-        var changed = false;
-        foreach (var item in targets)
-            changed |= _curveClipboard.Paste(item, property,
-                EffectSlider.ClipTime(_host.Project, item), _host.Project.FrameRate);
+        foreach(var plan in plans)
+        {
+            plan.Clip.Keyframes.Clear();plan.Clip.Keyframes.AddRange(plan.Keys!);
+        }
         _host.CommitEdit();
-        if (changed) _host.ClipChanged(clip);
-        _host.SetStatus(changed
-            ? $"Pasted {_curveClipboard.Points.Count} frame-snapped keyframes to {property}."
-            : "The curve could not be pasted.");
+        _host.ClipChanged(clip);
+        _host.SetStatus($"Pasted {_curveClipboard.Points.Count} keys to {property}.");
     }
 
     public void AddAtPlayhead()

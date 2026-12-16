@@ -131,39 +131,34 @@ internal sealed record InspectorCurveClipboard(
             new InspectorCurveClipboard(property, Array.AsReadOnly(points));
     }
 
-    internal bool CanPaste(TimelineClip clip, ClipKeyframeProperty target,
-        double at, double fps)
+    // Align the first key to the requested absolute anchor (the caller
+    // snaps the primary clip once). Preserve authored relative subframe
+    // intervals and the original cubic timing rather than quantizing each
+    // control's segment length independently.
+    internal ClipKeyframe[]? PlanPaste(TimelineClip clip,ClipKeyframeProperty target,double at,double fps)
     {
-        if (Points.Count == 0 ||
-            !InspectorKeyframeWorkflow.Compatible(Source, target) ||
-            !double.IsFinite(at) || !double.IsFinite(fps) || fps<1 ||
-            clip.IsAdjustmentLayer!=(target==ClipKeyframeProperty.AdjustmentStrength) ||
-            clip.Keyframes.Count(k=>k.Property!=target)+Points.Count>2048) return false;
-        var first = Points[0].Time;
-        var startFrame = (long)Math.Round(at * fps);
-        var frames = Points.Select(p =>
-            (long)Math.Round((p.Time - first) * fps)).ToArray();
-        return startFrame >= 0 && startFrame + frames.Max() <=
-            (long)Math.Floor(clip.Duration * fps + 1e-6) &&
-            frames.Distinct().Count() == frames.Length;
-    }
-
-    internal bool Paste(TimelineClip clip, ClipKeyframeProperty target,
-        double at, double fps)
-    {
-        fps = Math.Max(1, fps);
-        if (!CanPaste(clip, target, at, fps)) return false;
-        var startFrame = (long)Math.Round(at * fps);
-        var first = Points[0].Time;
-        var copied = Points.Select(p => p with
+        if(Points.Count==0 || !InspectorKeyframeWorkflow.Compatible(Source,target) ||
+            !double.IsFinite(at)||!double.IsFinite(fps)||fps<1 || at< -1e-6 ||
+            clip.IsAdjustmentLayer!=(target==ClipKeyframeProperty.AdjustmentStrength))return null;
+        var first=Points[0].Time;
+        var copied=Points.Select(p=>p with
         {
-            Property = target,
-            Time = (startFrame + (long)Math.Round((p.Time - first) * fps)) / fps,
-            Value = ClipKeyframeMath.ClampValue(target, p.Value)
+            Property=target,Time=Math.Max(0,at+p.Time-first),
+            Value=ClipKeyframeMath.ClampValue(target,p.Value)
         }).ToArray();
-        clip.Keyframes.RemoveAll(k => k.Property == target);
-        clip.Keyframes.AddRange(copied);
-        clip.Keyframes.Sort((a, b) => a.Time.CompareTo(b.Time));
+        if(copied.Any(k=>k.Time>clip.Duration+1e-6))return null;
+        var result=clip.Keyframes.Where(k=>k.Property!=target).Concat(copied)
+            .OrderBy(k=>k.Time).ToArray();
+        return ClipKeyframeMath.ValidKeys(clip,result)?result:null;
+    }
+    internal bool CanPaste(TimelineClip clip,ClipKeyframeProperty target,double at,double fps) =>
+        PlanPaste(clip,target,at,fps) is not null;
+
+    internal bool Paste(TimelineClip clip,ClipKeyframeProperty target,double at,double fps)
+    {
+        var keys=PlanPaste(clip,target,at,fps);
+        if(keys is null)return false;
+        clip.Keyframes.Clear();clip.Keyframes.AddRange(keys);
         return true;
     }
 }

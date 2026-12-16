@@ -73,10 +73,13 @@ internal static class StackEffectAutomation
 
     private static IReadOnlyList<StackAmountKeyframe> SetCore(StackEffect effect,double time,double amount,double fps)
     {
-        var at = Math.Round(time * Math.Max(1, fps)) / Math.Max(1, fps);
+        // Callers supply clip-local frame-snapped time, including the
+        // exact terminal boundary of a non-frame-aligned clip.
+        var at = time;
         var existing = effect.AmountKeys ?? Array.Empty<StackAmountKeyframe>();
-        var old = existing.FirstOrDefault(k => Math.Abs(k.Time - at) <
-            0.5 / Math.Max(1, fps));
+        var old = existing.Where(k=>Math.Abs(k.Time-at)<.5/Math.Max(1,fps))
+            .OrderBy(k=>Math.Abs(k.Time-at)).FirstOrDefault();
+        if(old is not null)at=old.Time;
         var next = existing.Where(k => old is null || !ReferenceEquals(k, old))
             .Append(old is null ? new StackAmountKeyframe(at,amount) : old with {Time=at,Amount=amount})
             .OrderBy(k => k.Time).ToArray();
@@ -88,9 +91,10 @@ internal static class StackEffectAutomation
     public static IReadOnlyList<StackAmountKeyframe> RemoveAt(
         StackEffect effect, double time, double fps)
     {
-        return (effect.AmountKeys ?? Array.Empty<StackAmountKeyframe>())
-            .Where(k => Math.Abs(k.Time - time) > 0.5 / Math.Max(1, fps))
-            .ToArray();
+        var keys=effect.AmountKeys ?? Array.Empty<StackAmountKeyframe>();
+        var nearest=keys.Where(k=>Math.Abs(k.Time-time)<=.5/Math.Max(1,fps))
+            .OrderBy(k=>Math.Abs(k.Time-time)).FirstOrDefault();
+        return keys.Where(k=>k!=nearest).ToArray();
     }
 
     public static string Curve(StackEffect effect, string clock = "T")
@@ -142,70 +146,78 @@ internal static class StackEffectAutomation
         return result;
     }
 
-    private static StackEffect RebaseAmount(StackEffect effect, double from,
-        double duration, double fps)
+    private static StackAmountKeyframe Subsegment(StackAmountKeyframe left,StackAmountKeyframe right,
+        double begin,double end,double newTime)
     {
-        var keys = effect.AmountKeys;
-        if (keys is not { Count: > 0 }) return effect;
-        if (duration <= 0) return effect with
-        { AmountKeys = Array.Empty<StackAmountKeyframe>() };
+        var t0=Math.Clamp((begin-left.Time)/(right.Time-left.Time),0,1);
+        var t1=Math.Clamp((end-left.Time)/(right.Time-left.Time),0,1);
+        if(left.Easing is KeyframeEasing.Linear or KeyframeEasing.Hold)
+            return left with {Time=newTime,Amount=left.Amount+(right.Amount-left.Amount)*ClipKeyframeMath.Ease(t0,left.Easing)};
+        var (first,second)=left.Easing switch
+        {
+            KeyframeEasing.Bezier=>(left.CurveOut,left.CurveIn),
+            KeyframeEasing.EaseIn=>(0d,1d/3),
+            KeyframeEasing.EaseOut=>(2d/3,1d),
+            _=>(0d,1d)
+        };
+        var (a,b,c,d)=ClipKeyframeMath.Subcurve(0,first,second,1,t0,t1);
+        var span=d-a;
+        var outValue=span>1e-14?Math.Clamp((b-a)/span,0,1):0;
+        var inValue=span>1e-14?Math.Clamp((c-a)/span,outValue,1):1;
+        return new StackAmountKeyframe(newTime,left.Amount+(right.Amount-left.Amount)*a,KeyframeEasing.Bezier)
+            {CurveOut=outValue,CurveIn=inValue};
+    }
 
+    private static StackEffect RebaseAmount(StackEffect effect,double from,double duration,double fps)
+    {
+        if(effect.AmountKeys is not {Count:>0} keys)return effect;
+        if(duration<=0)return effect with {AmountKeys=Array.Empty<StackAmountKeyframe>()};
         var end=from+duration;
-        var list=new SortedDictionary<double,StackAmountKeyframe>();
-        void Put(double original,KeyframeEasing easing=KeyframeEasing.Linear)
-        {
-            var at=Math.Clamp(original-from,0,duration);
-            list[at]=new(at,Evaluate(effect,original),easing);
-        }
-        Put(from); Put(end);
+        if(end<=keys[0].Time || from>=keys[^1].Time)
+            return effect with {AmountKeys=new[]{new StackAmountKeyframe(0,Evaluate(effect,from))}};
+        var result=new SortedDictionary<double,StackAmountKeyframe>();
         foreach(var key in keys)
-            if(key.Time>=from && key.Time<=end)
-                list[Math.Clamp(key.Time-from,0,duration)] = key with {Time=Math.Clamp(key.Time-from,0,duration)};
-        for(int i=0;i+1<keys.Count;i++)
+            if(key.Time>=from&&key.Time<=end)
+                result[key.Time-from]=key with {Time=key.Time-from};
+        for(var i=1;i<keys.Count;i++)
         {
-            var left=keys[i];var right=keys[i+1];
+            var left=keys[i-1];var right=keys[i];
             var lo=Math.Max(from,left.Time);var hi=Math.Min(end,right.Time);
-            if(hi<=lo)continue;
-            var full=lo==left.Time && hi==right.Time;
-            if(left.Easing==KeyframeEasing.Bezier)
-            {
-                var at=Math.Clamp(lo-from,0,duration);
-                if(full) { list[at]=left with {Time=at}; continue; }
-                var span=right.Time-left.Time;
-                var (a,b,c,d)=ClipKeyframeMath.Subcurve(0,left.CurveOut,left.CurveIn,1,
-                    (lo-left.Time)/span,(hi-left.Time)/span);
-                var valueSpan=d-a;
-                var control1=valueSpan>1e-12?Math.Clamp((b-a)/valueSpan,0,1):0;
-                var control2=valueSpan>1e-12?Math.Clamp((c-a)/valueSpan,control1,1):1;
-                list[at]=new StackAmountKeyframe(at,Evaluate(effect,lo),KeyframeEasing.Bezier)
-                    {CurveOut=control1,CurveIn=control2};
-                continue;
-            }
-            var easing=full || left.Easing is KeyframeEasing.Linear or KeyframeEasing.Hold
-                ?left.Easing:KeyframeEasing.Linear;
-            Put(lo,easing);
-            if(!full && left.Easing is not (KeyframeEasing.Linear or KeyframeEasing.Hold))
-            {
-                // Truncated eased intervals cannot retain the original
-                // polynomial using only two new endpoints. Sample at frame
-                // times, bounded; never reapply easing to those samples.
-                int steps=Math.Min(32,Math.Max(2,(int)Math.Round((hi-lo)*fps)));
-                for(int step=1;step<steps;step++)
-                    Put(lo+(hi-lo)*step/steps);
-            }
+            if(hi-lo<1e-5 || (lo==left.Time&&hi==right.Time))continue;
+            result[lo-from]=Subsegment(left,right,lo,hi,lo-from);
+            if(hi<right.Time)result[hi-from]=new StackAmountKeyframe(hi-from,Evaluate(effect,hi));
         }
-        // Preserve actual start/end and authored close points. The project
-        // validator requires at least 10 microseconds between keys.
-        var distinct=new List<StackAmountKeyframe>();
-        foreach(var key in list.Values)
+        // Original keys plus clipped boundary replacements cannot exceed
+        // the authored key budget. Avoid decimation of untouched segments.
+        return effect with {AmountKeys=result.Values.ToArray()};
+    }
+
+    internal static StackEffect InsertEvaluated(StackEffect effect,int slot,double time,double fps)
+    {
+        if(!double.IsFinite(time)||time<0||!double.IsFinite(fps)||fps<=0)
+            throw new InvalidOperationException("Invalid key time.");
+        var keys=Keys(effect,slot)?.ToList() ?? new List<StackAmountKeyframe>();
+        if(keys.Any(k=>Math.Abs(k.Time-time)<1e-5))return effect;
+        if(keys.Count>=64)throw new InvalidOperationException("Maximum 64 animated points per effect.");
+        var left=keys.LastOrDefault(k=>k.Time<time);var right=keys.FirstOrDefault(k=>k.Time>time);
+        if(left is not null && right is not null)
         {
-            if(distinct.Count==0 || key.Time-distinct[^1].Time>=1e-5)distinct.Add(key);
-            else if(key.Time==duration && distinct.Count>1)distinct[^1]=key;
+            keys[keys.IndexOf(left)]=Subsegment(left,right,left.Time,time,left.Time);
+            keys.Add(Subsegment(left,right,time,right.Time,time));
         }
-        var ordered=distinct.ToArray();
-        // JSON project validation caps animation at 64 keyframes.
-        return effect with { AmountKeys = ordered.Length <= 64
-            ? ordered : Enumerable.Range(0,64).Select(i=>ordered[(int)Math.Round(i*(ordered.Length-1)/63d)]).ToArray() };
+        else
+        {
+            if(keys.Count==0&&time>1/fps)keys.Add(new StackAmountKeyframe(0,BaseValue(effect,slot)));
+            keys.Add(new StackAmountKeyframe(time,Evaluate(effect,time,slot)));
+        }
+        var sorted=keys.OrderBy(k=>k.Time).ToArray();
+        return slot switch
+        {
+            0=>effect with {AmountKeys=sorted},
+            1=>effect with {Parameter1Keys=sorted},
+            2=>effect with {Parameter2Keys=sorted},
+            _=>throw new ArgumentOutOfRangeException(nameof(slot))
+        };
     }
 
     // Segment edits change the immutable key record, not a render-only
