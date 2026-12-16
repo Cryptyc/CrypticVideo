@@ -47,6 +47,7 @@ internal sealed class SoftwareMaskRasterizer
     private sealed record Prepared(ClipMask Mask,Pose[] Poses);
     private readonly MaskRasterRequest _request;
     private readonly int[][] _plans;
+    private readonly Dictionary<string,DenseSubjectCodec.Sampler> _dense=new();
     private Prepared[] _prepared=Array.Empty<Prepared>();
     private readonly float[] _sample,_sum,_clip,_effects,_nearest,_feather;
     private readonly double[] _crossings=new double[ClipMask.MaxOutlineVertices];
@@ -56,6 +57,8 @@ internal sealed class SoftwareMaskRasterizer
         request.Validate();_request=request;_w=request.Timing.Width;_h=request.Timing.Height;
         _plans=request.Masks.Select(m=>m.Shape==ClipMaskShape.Polygon?
             m.TessellationPlan(request.ReferencePixels):Array.Empty<int>()).ToArray();
+        foreach(var mask in request.Masks)
+            if(mask.DenseMatte is { } dense)_dense[mask.Id]=new DenseSubjectCodec.Sampler(dense);
         _sample=new float[_w];_sum=new float[_w];_clip=new float[_w];_effects=new float[_w];
         _nearest=new float[_w];_feather=new float[_w];
     }
@@ -64,6 +67,7 @@ internal sealed class SoftwareMaskRasterizer
     {
         var time=_request.Offset+_request.Timing.FirstTime+
             frame*_request.Timing.Rate.Denominator/(double)_request.Timing.Rate.Numerator;
+        foreach(var sampler in _dense.Values)sampler.At(time);
         _prepared=_request.Masks.Select((mask,index)=>{
             var plan=_plans[index];
             var next=mask.Shape==ClipMaskShape.Polygon?mask.OutlineNextIndices(plan):Array.Empty<int>();
@@ -138,7 +142,11 @@ internal sealed class SoftwareMaskRasterizer
             var mask=item.Mask;Array.Clear(_sum);
             foreach(var p in item.Poses)
             {
-                if(mask.Shape==ClipMaskShape.Polygon)Polygon(p,y/(double)_h);
+                if(_dense.TryGetValue(mask.Id,out var dense))
+                {
+                    for(int x=0;x<_w;x++)_sample[x]=dense.Coverage((x+.5)/_w,(y+.5)/_h);
+                }
+                else if(mask.Shape==ClipMaskShape.Polygon)Polygon(p,y/(double)_h);
                 else Primitive(mask,p,y/(double)_h);
                 for(var x=0;x<_w;x++)_sum[x]+=mask.Inverted?1-_sample[x]:_sample[x];
             }

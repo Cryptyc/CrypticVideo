@@ -29,6 +29,7 @@ if (args.Length > 0 && args[0] == "--motion-graphics-smoke")
     return;
 }
 CrypticVideo.Tests.SubjectRotoscopeChecks.Contracts();
+CrypticVideo.Tests.DenseSubjectChecks.Contracts();
 CrypticVideo.Tests.AdvancedKeyframeChecks.Contracts();
 if (args.Length > 0 && args[0] == "--advanced-keyframe-smoke")
 {

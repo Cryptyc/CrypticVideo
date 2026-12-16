@@ -460,6 +460,8 @@ internal sealed class GpuCompositePlan
 
             var activeMasks = fx.Masks?.Where(m => m.Enabled).ToArray() ??
                 Array.Empty<ClipMask>();
+            if(activeMasks.Any(m=>m.DenseMatte is not null))
+                throw new NotSupportedException("Dense AI matte requires software compositing.");
             if (activeMasks.Length > ClipMask.MaxPerClip || activeMasks.Any(m =>
                 m.LegacyFeather ||
                 !ClipMask.IsValid(m, clip.FullMaskDuration) ||

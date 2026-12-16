@@ -3,7 +3,7 @@ using System.Globalization;
 namespace CrypticVideo.Models;
 
 /// <summary>Normalized to the source image (0–1), before video transforms.</summary>
-public enum ClipMaskShape { Rectangle, Ellipse, Polygon }
+public enum ClipMaskShape { Rectangle, Ellipse, Polygon, DenseSubject }
 
 /// <summary>Mask the clip alpha, or blend its filtered image over the original.</summary>
 public enum MaskApplication { Clip, Effects, CornerPin }
@@ -54,7 +54,7 @@ public sealed record ClipMask(
     MaskTrackingMode TrackingMode = MaskTrackingMode.Translation,
     double MotionBlurSeconds = 0, MaskFeatherMode FeatherMode = MaskFeatherMode.Smooth,
     int MotionBlurSamples = 3, MaskTrackingSampling TrackingSampling = MaskTrackingSampling.EveryFrame,
-    IReadOnlyList<int>? PolygonRingCounts = null)
+    IReadOnlyList<int>? PolygonRingCounts = null, DenseSubjectMatte? DenseMatte = null)
 {
     public const int MaxPerClip = 4;
     public const int MaxTrackingPoints = 512;
@@ -435,6 +435,8 @@ public sealed record ClipMask(
     public ClipMask Crop(double from, double to)
     {
         var result = DeepCopy();
+        if(DenseMatte is { } dense)
+            return result with { DenseMatte=dense with { Offset=dense.Offset+from } };
         if (Track is { Count: > 0 })
         {
             var start = CenterAt(from);
@@ -503,6 +505,12 @@ public sealed record ClipMask(
             (mask.Shape != ClipMaskShape.Polygon && mask.TrackingMode != MaskTrackingMode.Translation) ||
             mask.Track?.Count > MaxTrackingPoints)
             return false;
+        if(mask.Shape==ClipMaskShape.DenseSubject)
+            return mask.DenseMatte is { } matte && mask.Application!=MaskApplication.CornerPin &&
+                mask.Track is null && mask.PolygonVertices is null && mask.PolygonKeys is null &&
+                mask.PolygonRingCounts is null && mask.Feather==0 && mask.MotionBlurSeconds==0 &&
+                CrypticVideo.Services.DenseSubjectCodec.Valid(matte);
+        if(mask.DenseMatte is not null)return false;
         static bool Between(double value, double min, double max) =>
             double.IsFinite(value) && value >= min && value <= max;
         static bool ValidVertex(MaskVertex? v) => v is not null &&

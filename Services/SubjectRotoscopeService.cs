@@ -7,22 +7,22 @@ namespace CrypticVideo.Services;
 /// <summary>Independent AI inference with stable editable temporal contour correspondence.</summary>
 internal static class SubjectRotoscopeService
 {
-    internal const double MaxSeconds=20;
+    internal const double MaxSeconds=120;
     private const int Side=SubjectIsolationService.Side;
     private const int Bytes=Side*Side*3;
 
     internal static async Task<ClipMask> AnalyzeAsync(string path,double sourceIn,double duration,
-        SequenceFrameRate rate,SubjectModelSettings model,CancellationToken token)
+        SequenceFrameRate rate,SubjectModelSettings model,CancellationToken token,bool dense=false,IProgress<string>? progress=null)
     {
         if(!rate.IsValid || !double.IsFinite(sourceIn) || sourceIn<0 ||
             !double.IsFinite(duration) || duration<=0 || duration>MaxSeconds)
-            throw new ArgumentException("Invalid AI roto clip timing (maximum 20 seconds).");
+            throw new ArgumentException("Invalid AI roto clip timing (maximum 120 seconds).");
         var last=Math.Max(0L,(long)Math.Ceiling(duration*rate.Value-1e-7)-1);
         var stride=Math.Max(1L,Math.Max((long)Math.Round(rate.Value/8), (last+158)/159));
         var indices=new List<long>();
         for(long i=0;i<last;i+=stride)indices.Add(i);
         indices.Add(last);
-        if(indices.Count<2)throw new InvalidOperationException("AI roto needs at least two video frames.");
+        if(indices.Count<2 && !dense)throw new InvalidOperationException("AI roto needs at least two video frames.");
         double Time(long i)=>i*rate.Denominator/(double)rate.Numerator;
         static string F(double x)=>x.ToString("0.#########",CultureInfo.InvariantCulture);
         var seek=Math.Max(0,Math.Floor(sourceIn)-1);
@@ -50,13 +50,20 @@ internal static class SubjectRotoscopeService
             GlobalResourceManager.Priority.Normal,2,1,token,"AI roto inference");
         return await Task.Run(()=>SubjectModelCache.Use(model,lease.Token,session=>{
             var contours=new List<SubjectIsolationService.SubjectContour>(frames.Count);
-            foreach(var rgb in frames)
+            using var writer=new DenseSubjectCodec.Writer();
+            for(int i=0;i<frames.Count;i++)
             {
                 lease.Token.ThrowIfCancellationRequested();
-                var prediction=SubjectIsolationService.Predict(session,rgb,lease.Token);
-                contours.Add(Refine(SubjectIsolationService.ExtractContours(prediction,lease.Token),prediction));
+                progress?.Report($"AI segmentation {i+1}/{frames.Count}…");
+                var prediction=SubjectIsolationService.Predict(session,frames[i],lease.Token);
+                if(dense)writer.Add(Time(indices[i]),DenseSubjectCodec.FromPrediction(prediction));
+                else contours.Add(Refine(SubjectIsolationService.ExtractContours(prediction,lease.Token),prediction));
             }
-            return Build(contours,indices.Select(Time).ToArray(),duration,lease.Token);
+            if(!dense)return Build(contours,indices.Select(Time).ToArray(),duration,lease.Token);
+            var mask=new ClipMask(Guid.NewGuid().ToString("N"),ClipMaskShape.DenseSubject,"AI soft matte",
+                Feather:0,DenseMatte:writer.Finish());
+            if(!ClipMask.IsValid(mask,duration))throw new InvalidOperationException("Invalid dense AI matte.");
+            return mask;
         }),lease.Token);
     }
 

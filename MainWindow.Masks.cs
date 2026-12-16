@@ -23,6 +23,7 @@ public partial class MainWindow
     Task IClipEditHost.TrackMaskAsync(bool backwards) => TrackMaskAsync(backwards);
     Task IClipEditHost.IsolateSubjectAsync() => IsolateSubjectAsync();
     Task IClipEditHost.RotoscopeSubjectAsync() => IsolateSubjectAsync(temporal:true);
+    Task IClipEditHost.DenseSubjectAsync() => IsolateSubjectAsync(temporal:true,dense:true);
     Task IClipEditHost.ConfigureSubjectModelAsync() => ConfigureSubjectModelAsync();
     void IClipEditHost.CancelMaskTracking() => _maskTrackingCancellation?.Cancel();
     void IClipEditHost.RefreshMaskOverlay() => UpdateMaskOverlay();
@@ -40,6 +41,7 @@ public partial class MainWindow
             return;
         }
         var mask = SelectedMask(clip);
+        if(mask?.DenseMatte is not null){_maskOverlay.Show(null,0,false);_maskOverlay.IsHitTestVisible=false;return;}
         var local = ClipRelativeTime(clip);
         var (w,h) = _project.SequenceSettings.FitWithin(FfmpegMediaService.PreviewWidth,FfmpegMediaService.PreviewHeight);
         var raster = MaskGeometry.RasterSize(clip.Fit,MaskGeometry.SourceAspect(_project,clip,(double)w/h),w,h);
@@ -179,7 +181,7 @@ public partial class MainWindow
         }
     }
 
-    private async Task IsolateSubjectAsync(bool temporal=false)
+    private async Task IsolateSubjectAsync(bool temporal=false,bool dense=false)
     {
         var project=_project;
         var clip=SelectedClip();
@@ -195,8 +197,8 @@ public partial class MainWindow
         if(asset is null) { SetStatus("No video source to isolate.");return; }
         var sourceIn=clip.SourceIn;var duration=clip.Duration;
         var rate=project.SequenceSettings.FrameRate;
-        if(temporal && (asset.IsStillImage || duration>SubjectRotoscopeService.MaxSeconds))
-        {SetStatus("AI roto requires video of up to 20 seconds; split longer shots first.");return;}
+        if(temporal && ((!dense && asset.IsStillImage) || duration>SubjectRotoscopeService.MaxSeconds))
+        {SetStatus("AI roto requires video of up to 120 seconds; split longer shots first.");return;}
         var request = new MaskGeometry.AnalysisRequest(project,clip,asset);
         var time=asset.IsStillImage?0:sourceIn+Math.Min(ClipRelativeTime(clip),
             Math.Max(0,duration-1.0/project.FrameRate));
@@ -217,7 +219,11 @@ public partial class MainWindow
                 SetStatus(temporal?"Analysing AI roto across the clip…":"Isolating subject on the current source frame…");
                 ClipMask mask;
                 if(temporal)
-                    mask=await SubjectRotoscopeService.AnalyzeAsync(asset.FilePath,sourceIn,duration,rate,model,cancellation.Token);
+                    mask=await SubjectRotoscopeService.AnalyzeAsync(asset.FilePath,asset.IsStillImage?0:sourceIn,
+                        asset.IsStillImage?1/rate.Value:duration,rate,model,cancellation.Token,dense,
+                        new Progress<string>(message=>{
+                            if(ReferenceEquals(_maskTrackingCancellation,cancellation))SetStatus(message);
+                        }));
                 else
                 {
                     var contour=await SubjectIsolationService.IsolateAsync(asset.FilePath,time,model,cancellation.Token);
@@ -233,7 +239,9 @@ public partial class MainWindow
                 if(ReferenceEquals(SelectedClip(),clip)) _maskSelection.MaskId=mask.Id;
                 CommitEdit();
                 QueueEffectRefresh(clip);
-                SetStatus($"Subject isolated: {mask.RingCount} contour(s), {mask.PolygonVertices!.Count} editable vertices, "+
+                SetStatus(mask.DenseMatte is { } matte
+                    ? $"Dense subject matte: {DenseSubjectCodec.Count(matte)} soft-alpha samples. Software compositing."
+                    : $"Subject isolated: {mask.RingCount} contour(s), {mask.PolygonVertices!.Count} editable vertices, "+
                     $"{mask.PolygonKeys?.Count??0} animation keys. Refine or track the mask.");
             }
             finally
@@ -250,7 +258,7 @@ public partial class MainWindow
     {
         var clip = SelectedClip();
         var mask = SelectedMask(clip);
-        if (clip is null || mask is null || mask.Application==MaskApplication.CornerPin || clip.IsAudio ||
+        if (clip is null || mask is null || (mask.Application==MaskApplication.CornerPin || mask.DenseMatte is not null) || clip.IsAudio ||
             _project.LockedTracks[clip.TrackIndex] ||
             _maskTrackingCancellation is not null) return;
         var asset = _project.Media.FirstOrDefault(a => a.Id == clip.MediaId);

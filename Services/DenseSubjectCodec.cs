@@ -1,0 +1,125 @@
+using System.Buffers;
+using System.IO.Compression;
+using System.Runtime.CompilerServices;
+using CrypticVideo.Models;
+
+namespace CrypticVideo.Services;
+
+/// <summary>Bounded compressed 320x320 alpha samples. Render retains two decoded planes.</summary>
+internal static class DenseSubjectCodec
+{
+    internal const int Side=320, Pixels=Side*Side, MaxFrames=512, MaxChars=4*1024*1024;
+    private sealed record Entry(double Time,byte[] Compressed);
+    private sealed record Bank(Entry[] Entries);
+    private static readonly ConditionalWeakTable<DenseSubjectMatte,Bank> Banks=new();
+    internal sealed class Writer : IDisposable
+    {
+        private readonly MemoryStream _stream=new();
+        private readonly BinaryWriter _writer;
+        private int _count;
+        private double _last=-1;
+        internal Writer()
+        {
+            _writer=new BinaryWriter(_stream);
+            _writer.Write(0x314d5643);_writer.Write(0);
+        }
+        internal void Add(double time,byte[] alpha)
+        {
+            if(!double.IsFinite(time)||time<0||time<=_last||alpha.Length!=Pixels||_count>=MaxFrames)
+                throw new InvalidOperationException("Invalid dense matte sample.");
+            var buffer=new byte[BrotliEncoder.GetMaxCompressedLength(Pixels)];
+            if(!BrotliEncoder.TryCompress(alpha,buffer,out int bytes,quality:3,window:18))
+                throw new InvalidOperationException("Cannot compress dense matte.");
+            if((_stream.Length+12+bytes+2)/3*4>MaxChars)
+                throw new InvalidOperationException("Dense matte storage budget exceeded. Split clip or use polygon roto.");
+            _writer.Write(time);_writer.Write(bytes);_writer.Write(buffer,0,bytes);
+            _last=time;_count++;
+        }
+        internal DenseSubjectMatte Finish()
+        {
+            if(_count==0)throw new InvalidOperationException("No matte samples.");
+            _stream.Position=4;_writer.Write(_count);_writer.Flush();
+            return new(Convert.ToBase64String(_stream.ToArray()));
+        }
+        public void Dispose(){_writer.Dispose();_stream.Dispose();}
+    }
+    private static Bank Read(DenseSubjectMatte matte)
+    {
+        if(matte.Data is not {Length:>0 and <=MaxChars})
+            throw new InvalidDataException("Invalid dense matte size.");
+        using var stream=new MemoryStream(Convert.FromBase64String(matte.Data),false);
+        using var reader=new BinaryReader(stream);
+        if(reader.ReadInt32()!=0x314d5643)throw new InvalidDataException("Unknown dense matte format.");
+        var count=reader.ReadInt32();
+        if(count is <1 or >MaxFrames)throw new InvalidDataException("Invalid dense matte frame count.");
+        var entries=new Entry[count];var last=-1.0;var scratch=new byte[Pixels];
+        for(int i=0;i<count;i++)
+        {
+            var time=reader.ReadDouble();var bytes=reader.ReadInt32();
+            if(!double.IsFinite(time)||time<0||time<=last||time>86400||
+                bytes<=0||bytes>BrotliEncoder.GetMaxCompressedLength(Pixels)||bytes>stream.Length-stream.Position)
+                throw new InvalidDataException("Invalid dense matte entry.");
+            var compressed=reader.ReadBytes(bytes);
+            Decode(compressed,scratch);
+            entries[i]=new(time,compressed);last=time;
+        }
+        if(stream.Position!=stream.Length)throw new InvalidDataException("Trailing matte bytes.");
+        return new(entries);
+    }
+    private static void Decode(byte[] compressed,byte[] output)
+    {
+        using var decoder=new BrotliDecoder();
+        if(decoder.Decompress(compressed,output,out int consumed,out int written)!=OperationStatus.Done||
+            consumed!=compressed.Length||written!=Pixels)
+            throw new InvalidDataException("Malformed dense matte plane.");
+    }
+    internal static bool Valid(DenseSubjectMatte matte)
+    {
+        if(!double.IsFinite(matte.Offset)||Math.Abs(matte.Offset)>86400)return false;
+        try{_=Banks.GetValue(matte,Read);return true;}
+        catch(Exception ex) when(ex is IOException or FormatException or ArgumentException){return false;}
+    }
+    internal static int Count(DenseSubjectMatte matte)=>Banks.GetValue(matte,Read).Entries.Length;
+    internal sealed class Sampler
+    {
+        private readonly Entry[] _entries;
+        private readonly double _offset;
+        private byte[] _a=new byte[Pixels],_b=new byte[Pixels];
+        private int _i=-1,_j=-1;
+        private double _phase;
+        internal Sampler(DenseSubjectMatte matte)
+        { _entries=Banks.GetValue(matte,Read).Entries;_offset=matte.Offset; }
+        internal void At(double time)
+        {
+            time+=_offset;
+            int lo=0,hi=_entries.Length-1;
+            while(lo<hi){int mid=(lo+hi)/2;if(_entries[mid].Time<time)lo=mid+1;else hi=mid;}
+            int j=lo,i=Math.Max(0,j-1);
+            if(time>=_entries[^1].Time)i=j=_entries.Length-1;
+            if(time<=_entries[0].Time)i=j=0;
+            if(_j==i && _i!=i){(_a,_b)=(_b,_a);(_i,_j)=(_j,_i);}
+            if(_i!=i){Decode(_entries[i].Compressed,_a);_i=i;}
+            if(_j!=j){Decode(_entries[j].Compressed,_b);_j=j;}
+            _phase=i==j?0:Math.Clamp((time-_entries[i].Time)/(_entries[j].Time-_entries[i].Time),0,1);
+        }
+        internal float Coverage(double u,double v)
+        {
+            double x=Math.Clamp(u*Side-.5,0,Side-1),y=Math.Clamp(v*Side-.5,0,Side-1);
+            int x0=(int)x,y0=(int)y,x1=Math.Min(x0+1,Side-1),y1=Math.Min(y0+1,Side-1);
+            double Sample(byte[] p)
+            {
+                double tx=x-x0,ty=y-y0;
+                return (p[y0*Side+x0]*(1-tx)+p[y0*Side+x1]*tx)*(1-ty)+
+                    (p[y1*Side+x0]*(1-tx)+p[y1*Side+x1]*tx)*ty;
+            }
+            return (float)((Sample(_a)*(1-_phase)+Sample(_b)*_phase)/255);
+        }
+    }
+    // Do not normalize independently per frame: preserve empty foreground.
+    internal static byte[] FromPrediction(float[] values)
+    {
+        if(values.Length!=Pixels||values.Any(v=>!float.IsFinite(v)||v<-.001f||v>1.001f))
+            throw new InvalidOperationException("Dense matte requires a sigmoid probability model in [0,1].");
+        return values.Select(v=>(byte)Math.Clamp((int)Math.Round(v*255),0,255)).ToArray();
+    }
+}

@@ -24,7 +24,7 @@ internal sealed class MaskPanel : UserControl
     // Set while the controls are being filled: picker changes then are not user choices.
     private bool _syncing;
     private readonly TextBlock _modelStatus;
-    private readonly Button _configureModel,_forgetModel,_isolateSubject,_rotoscopeSubject;
+    private readonly Button _configureModel,_forgetModel,_isolateSubject,_rotoscopeSubject,_denseSubject;
 
     private MaskSelection Selection => _host.MaskSelection;
 
@@ -85,9 +85,12 @@ internal sealed class MaskPanel : UserControl
         _isolateSubject=new Button {Content="AI isolate subject (local ONNX)"};
         _isolateSubject.Click+=async (_,_)=>await _host.IsolateSubjectAsync();
         root.Children.Add(_isolateSubject);
-        _rotoscopeSubject=new Button {Content="AI roto whole clip (up to 20 s)"};
+        _rotoscopeSubject=new Button {Content="AI polygon roto (up to 120 s)"};
         _rotoscopeSubject.Click+=async (_,_)=>await _host.RotoscopeSubjectAsync();
         root.Children.Add(_rotoscopeSubject);
+        _denseSubject=new Button {Content="AI soft alpha matte (software)"};
+        _denseSubject.Click+=async (_,_)=>await _host.DenseSubjectAsync();
+        root.Children.Add(_denseSubject);
         _picker = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
         _picker.SelectionChanged += (_, _) =>
         {
@@ -201,6 +204,7 @@ internal sealed class MaskPanel : UserControl
                 project.Media.Any(a=>a.Id==clip.MediaId && a.HasVideo);
             _rotoscopeSubject.IsEnabled=_isolateSubject.IsEnabled && clip.Duration<=SubjectRotoscopeService.MaxSeconds &&
                 project.Media.Any(a=>a.Id==clip.MediaId && a.HasVideo && !a.IsStillImage);
+            _denseSubject.IsEnabled=_isolateSubject.IsEnabled && clip.Duration<=SubjectRotoscopeService.MaxSeconds;
             var editable = !project.LockedTracks[clip.TrackIndex] && !_host.IsTrackingMask;
             _picker.ItemsSource = clip.Masks.Select(mask =>
                 $"{mask.Name} · {mask.Shape}" + (mask.Enabled ? "" : " · Off")).ToArray();
@@ -219,7 +223,7 @@ internal sealed class MaskPanel : UserControl
             {
                 AddSettings(clip, chosen, editable);
             }
-            var canTrack = chosen is not null && chosen.Application != MaskApplication.CornerPin && editable &&
+            var canTrack = chosen is not null && chosen.DenseMatte is null && chosen.Application != MaskApplication.CornerPin && editable &&
                 !clip.TimeRemap.Enabled && !clip.Stabilization.Enabled &&
                 clip.Title is null && string.IsNullOrEmpty(clip.SourceSequenceId) &&
                 project.Media.Any(a => a.Id == clip.MediaId && !a.IsStillImage && a.HasVideo);
@@ -339,6 +343,14 @@ internal sealed class MaskPanel : UserControl
         up.Click += (_,_) => MoveMask(-1);
         down.Click += (_,_) => MoveMask(1);
         order.Children.Add(up); order.Children.Add(down); _settings.Children.Add(order);
+        if(chosen.DenseMatte is { } matte)
+        {
+            _settings.Children.Add(new TextBlock {
+                Text=$"{DenseSubjectCodec.Count(matte)} soft-alpha samples · 320 × 320 · software rendering. "+
+                    "Use another polygon mask to refine coverage. Reanalyse to replace the AI matte.",
+                TextWrapping=TextWrapping.Wrap,FontSize=11 });
+            return;
+        }
         if (chosen.Shape == ClipMaskShape.Polygon)
             AddPolygonSettings(clip, chosen, time, editable);
         else

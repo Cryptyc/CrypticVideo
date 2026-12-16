@@ -79,6 +79,7 @@ internal static class ClipMaskFilterBuilder
 
     internal static bool StaticRaster(ClipMask mask)
     {
+        if(mask.DenseMatte is { } dense)return DenseSubjectCodec.Count(dense)==1;
         var track=mask.Track;
         if(track is {Count:>1} && track.Any(p=>p.X!=track[0].X || p.Y!=track[0].Y))return false;
         var keys=mask.PolygonKeys;
@@ -89,6 +90,8 @@ internal static class ClipMaskFilterBuilder
     private static string Raster(ClipMask[] active,double localStart,int bitDepth,
         string label,bool separateApplications,int referencePixels,bool blurLegacyCoverage=true,MaskRasterTiming? timing=null)
     {
+        if(timing is null && active.Any(m=>m.DenseMatte is not null))
+            throw new NotSupportedException("Dense AI masks require the timed software raster path.");
         if(timing is not null)return StreamedRaster(active,localStart,bitDepth,label,separateApplications,
             referencePixels,blurLegacyCoverage,timing);
         var format=bitDepth==10?"yuva444p10le":"gbrap";
@@ -229,6 +232,7 @@ internal static class ClipMaskFilterBuilder
 
     private static string ShapeAlpha(ClipMask mask,string clock,int referencePixels)
     {
+        if(mask.DenseMatte is not null)throw new NotSupportedException("Dense AI masks require the timed software raster path.");
         var count=mask.ShutterSampleCount;
         var plan=mask.Shape==ClipMaskShape.Polygon?mask.TessellationPlan(referencePixels):Array.Empty<int>();
         if(count==1)return InstantAlpha(mask,clock,plan);
