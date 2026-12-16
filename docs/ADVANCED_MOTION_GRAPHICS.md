@@ -60,8 +60,9 @@ removed on completion/cancel. All native paths remain opt-in.
 Run the complete managed build and native C++ build on Windows, then
 PlaybackEffectsChecks. The --motion-graphics-smoke <ffmpeg.exe> [--native]
 mode exercises software SDR/PQ/HLG pixels, slice clocks, vector admission,
-and native pixel comparisons. Verify actual isolated staging and rejected
-fallback cases, UI undo/redo, project/template reopen, mixed RTL/LTR and font
+and native pixel comparisons. Native mode requires successful isolated staging,
+checks parent SDR/PQ/HLG output and temporary-file cleanup, and fails if native
+staging falls back. Verify rejected fallback cases, UI undo/redo, project/template reopen, mixed RTL/LTR and font
 fallback, masks, portrait, and performance before enabling native defaults.
 
 A Linux standalone FFmpeg gray-plane test compared the twelve non-normal

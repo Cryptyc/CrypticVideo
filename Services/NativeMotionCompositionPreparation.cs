@@ -40,6 +40,9 @@ internal sealed class NativeMotionCompositionPreparation : IAsyncDisposable
             child.VideoPrerollFrames == 0 && child.VideoHistoryOrigin is null &&
             rate.IsValid && child.DurationSeconds is > 0 and <= 120 &&
             NativeGpuExportService.IsFrameAligned(child.DurationSeconds, rate) &&
+            NativeGpuExportService.IsFrameAligned(parent.Start, rate) &&
+            NativeGpuExportService.IsFrameAligned(parent.SourceIn, rate) &&
+            NativeGpuExportService.IsFrameAligned(parent.Duration, rate) &&
             NativeGpuExportService.FrameCount(child) <= NativeExportWorker.MaximumClipFrames &&
             (child.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709) == VideoColourSpace.Rec709 &&
             width is (960 or 1920 or 3840) && height == width * 9 / 16 &&

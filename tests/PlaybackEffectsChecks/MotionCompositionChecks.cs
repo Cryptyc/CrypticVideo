@@ -46,8 +46,10 @@ internal static class MotionCompositionChecks
                 time.ToString("R", System.Globalization.CultureInfo.InvariantCulture), "-frames:v", "1",
                 "-threads", "1", "-pix_fmt", profile == VideoColourSpace.Rec709 ? "bgra" : "yuv420p10le",
                 "-f", "rawvideo", "-" }) info.ArgumentList.Add(arg);
-            using var child = Process.Start(info) ?? throw new InvalidOperationException("Cannot start FFmpeg.");
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+            using var streams = SoftwareMaskStreams.Prepare(info, timeout.Token, out _, out _);
+            using var child = Process.Start(info) ?? throw new InvalidOperationException("Cannot start FFmpeg.");
+            streams?.Attach(child);
             using var data = new MemoryStream();
             var errors = child.StandardError.ReadToEndAsync(timeout.Token);
             try
@@ -79,14 +81,17 @@ internal static class MotionCompositionChecks
         if (!native) return;
         Require(NativeGpuDecoder.IsInstalled, "Windows rebuilt native runtime is required");
         var names = new[] { NativeMotionCompositionPlan.OptInVariable,
-            "CRYPTICVIDEO_EXPERIMENTAL_NATIVE_VECTOR_RASTER", "CRYPTICVIDEO_REQUIRE_NATIVE_VECTOR_RASTER" };
+            "CRYPTICVIDEO_EXPERIMENTAL_NATIVE_VECTOR_RASTER", "CRYPTICVIDEO_REQUIRE_NATIVE_VECTOR_RASTER",
+            NativeMotionCompositionPreparation.OptInVariable, "CRYPTICVIDEO_FFMPEG_DIR" };
         var old = names.Select(Environment.GetEnvironmentVariable).ToArray();
         try
         {
-            foreach (var name in names) Environment.SetEnvironmentVariable(name, "1");
+            foreach (var name in names[..^1]) Environment.SetEnvironmentVariable(name, "1");
+            Environment.SetEnvironmentVariable(names[^1], Path.GetDirectoryName(Path.GetFullPath(ffmpeg)));
             timer.Restart();
             var plan = GpuCompositePlan.Build(sequence, Array.Empty<MediaAsset>());
-            using var renderer = NativeGpuCompositor.Open(plan, width, height);
+            using (var renderer = NativeGpuCompositor.Open(plan, width, height))
+            {
             var (times, layers) = plan.Evaluate(1);
             Require(renderer.Render(times, layers, 0, out _) == NativeGpuCompositor.FrameStatus.Presented,
                 "native vector render did not present");
@@ -98,6 +103,41 @@ internal static class MotionCompositionChecks
             var mae = sum / frame.Length;
             Require(mae < 5, $"native/software full-frame error {mae:0.###}");
             Console.WriteLine($"Native vector render/open/capture: {timer.Elapsed.TotalMilliseconds:0} ms; mean absolute error {mae:0.###}");
+            }
+
+            // Exercise the actual isolated worker and mandatory reference proof.
+            using var stagingTimeout = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+            var originalParent = sequence.Clips.Single();
+            var effects = originalParent.Effects with { Opacity = .65, PositionX = 18 };
+            var grouped = sequence with { Clips = new[] { originalParent with { Effects = effects } } };
+            string stagedPath;
+            await using (var prepared = await NativeMotionCompositionPreparation.PrepareAsync(
+                grouped, settings, null, stagingTimeout.Token))
+            {
+                Require(prepared.PreparedGroups == 1, "isolated native group failed qualification");
+                var replacement = prepared.Sequence.Clips.Single();
+                stagedPath = replacement.SourcePath;
+                Require(replacement.NestedSequence is null && replacement.Effects == effects &&
+                    replacement.SourceIn == originalParent.SourceIn && File.Exists(stagedPath),
+                    "isolated staging lost parent effects, clock or source lifetime");
+                var expected = await Render(grouped, 1);
+                var actual = await Render(prepared.Sequence, 1);
+                Require(expected.Zip(actual, (a, b) => Math.Abs(a - b)).Average() < 5,
+                    "isolated SDR parent output differs from software");
+                foreach (var profile in new[] { VideoColourSpace.Rec2020Pq, VideoColourSpace.Rec2020Hlg })
+                {
+                    var colour = new ColourManagementSettings(WorkingSpace: profile);
+                    var hdrExpected = await Render(grouped with { ColourSettings = colour }, 1, profile);
+                    var hdrActual = await Render(prepared.Sequence with { ColourSettings = colour }, 1, profile);
+                    double difference = 0;
+                    for (var i = 0; i < hdrExpected.Length; i += 2)
+                        difference += Math.Abs(System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(hdrExpected.AsSpan(i, 2)) -
+                            System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(hdrActual.AsSpan(i, 2)));
+                    Require(difference / (hdrExpected.Length / 2) < 20, "isolated HDR parent output differs from software");
+                }
+            }
+            Require(!File.Exists(stagedPath), "isolated group temporary file survived disposal");
+            Console.WriteLine("PASS isolated native staging and SDR/PQ/HLG parent parity");
         }
         finally
         {
