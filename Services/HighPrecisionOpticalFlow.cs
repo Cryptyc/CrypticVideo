@@ -40,17 +40,30 @@ internal static class HighPrecisionOpticalFlow
             _first=first;_second=second;_raster=raster;
             _gw=(raster.Width+Tile-1)/Tile;_gh=(raster.Height+Tile-1)/Tile;
             _forward=Estimate(first,second,token);_backward=Estimate(second,first,token);
-            double raw=0,residual=0;int bad=0,n=0;
-            for(int y=0;y<8;y++)for(int x=0;x<8;x++)
+            // A cut can be chroma-only (identical luma with different hue).
+            // Test each plane on its own sampling grid, compensating motion
+            // before classification so ordinary translating colour is not a cut.
+            int offset=0;
+            bool cut=false;
+            double peak=(1<<raster.Bits)-1;
+            for(int plane=0;plane<3;plane++)
             {
-                int px=Math.Min(raster.Width-1,(2*x+1)*raster.Width/16),py=Math.Min(raster.Height-1,(2*y+1)*raster.Height/16);
-                var v=Field(_forward,px,py);double peak=(1<<raster.Bits)-1;
-                double a=first[py*raster.Width+px];
-                raw+=Math.Abs(a-second[py*raster.Width+px])/peak;
-                double e=Math.Abs(a-Sample(second,0,raster.Width,raster.Height,px+v.X,py+v.Y))/peak;
-                residual+=e;if(e>.18)bad++;n++;
+                int sx=plane==0?1:raster.ChromaX,sy=plane==0?1:raster.ChromaY;
+                int w=plane==0?raster.Width:raster.ChromaWidth,h=plane==0?raster.Height:raster.ChromaHeight;
+                double raw=0,residual=0;int bad=0,n=0;
+                for(int y=0;y<8;y++)for(int x=0;x<8;x++)
+                {
+                    int px=Math.Min(w-1,(2*x+1)*w/16),py=Math.Min(h-1,(2*y+1)*h/16);
+                    var v=Field(_forward,px*sx,py*sy);
+                    double value=first[offset+py*w+px];
+                    raw+=Math.Abs(value-second[offset+py*w+px])/peak;
+                    double e=Math.Abs(value-Sample(second,offset,w,h,px+v.X/sx,py+v.Y/sy))/peak;
+                    residual+=e;if(e>.18)bad++;n++;
+                }
+                cut|=raw/n>.20 && residual/n>.16 && bad/(double)n>.55;
+                offset+=w*h;
             }
-            _cut=raw/n>.20 && residual/n>.16 && bad/(double)n>.55;
+            _cut=cut;
         }
         private Vector[] Estimate(ushort[] a,ushort[] b,CancellationToken token)
         {
