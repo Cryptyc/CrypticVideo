@@ -153,7 +153,8 @@ internal static class AudioRoutingGraph
         foreach (var (track, raw) in rawTracks.OrderBy(x => x.Key))
         {
             var route = Route(track);
-            var native = surround && !tapping && NativeSurroundRouting.IsTrack(sequence, track);
+            var native = surround && NativeSurroundRouting.IsTrack(sequence, track) &&
+                (!tapping || sequence.RoutingTrackTap == track);
             var pre = $"[routePre{track}]";
             output.Append(raw + $"apad=pad_dur={seconds},atrim=duration={seconds},asetpts=PTS-STARTPTS," +
                 (native ? "aformat=channel_layouts=5.1" : ChannelFilter(route.ChannelMapping)) + "," +

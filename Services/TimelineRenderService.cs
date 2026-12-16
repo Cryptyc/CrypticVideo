@@ -846,7 +846,8 @@ internal static class TimelineRenderService
                 !Strip(item.clip.TrackIndex).Mute &&
                 (!anySolo || Strip(item.clip.TrackIndex).Solo)).ToArray();
             var surround = settings.AudioLayout == AudioDeliveryLayout.Surround51 &&
-                sequence.RoutingTap is null && !sequence.RoutingTrackTap.HasValue;
+                sequence.RoutingTap is null && (!sequence.RoutingTrackTap.HasValue ||
+                    NativeSurroundRouting.IsTrack(sequence, sequence.RoutingTrackTap.Value));
             if (surround) NativeSurroundRouting.Validate(sequence);
             for (var n = 0; n < audio.Length; n++)
             {
@@ -856,7 +857,8 @@ internal static class TimelineRenderService
                 output.Append(SourceProcessingService.AudioMapping(clip.SourceAudioMapping));
                 output.Append(TimeRemapFilterBuilder.Audio(clip,
                     sequence.FramesPerSecond));
-                output.Append(surround && NativeSurroundRouting.IsTrack(sequence, clip.TrackIndex)
+                output.Append(surround && NativeSurroundRouting.IsTrack(sequence, clip.TrackIndex) &&
+                    (!sequence.RoutingTrackTap.HasValue || sequence.RoutingTrackTap.Value == clip.TrackIndex)
                     ? SourceProcessingService.AudioAfterTiming(clip.SourceEffects, NativeSurroundRouting.Normalize(clip.SourceAudioLayout))
                     : SourceProcessingService.AudioAfterTiming(clip.SourceEffects));
                 var gain = ClipEffectFilterBuilder.VolumeExpression(clip.Effects, clip.Keyframes);

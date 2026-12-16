@@ -2655,6 +2655,45 @@ Check("continuous restoration is identified before preview slicing", () =>
     Expect(!DialogueCleanupFilterBuilder.RequiresContinuousHistory(new DialogueCleanupSettings(LoudnessMatchGainDb: 3)), "stateless gain bounced");
 });
 
+Check("six-channel VST3 delay preserves timing and bounded degraded recovery is explicit", () =>
+{
+    byte[] Pcm(int count)
+    {
+        var bytes = new byte[count * 24];
+        for (var i = 0; i < count; i++)
+            for (var c = 0; c < 6; c++)
+                System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(i * 24 + c * 4, 4), (c + 1) / 16f);
+        return bytes;
+    }
+    var strict = new Vst3AdaptiveDelay(2048, 512, 6);
+    Expect(strict.Map(Pcm(512), 512).Length == 0, "leading native latency leaked");
+    Expect(strict.Map(Pcm(512), 512).Length == 512 * 24, "six-channel delay wrong");
+    var rejected = false;
+    try { strict.Map(Pcm(512), 0); }
+    catch (Vst3LatencyChangedException) { rejected = true; }
+    Expect(rejected, "strict export accepted missing wet history");
+    var recovery = new Vst3AdaptiveDelay(2048, 512, 6, (position, frames) =>
+    {
+        Expect(position == 512 && frames == 512, "dry bridge read wrong programme region");
+        return Pcm(frames);
+    });
+    Expect(recovery.Map(Pcm(512), 512).Length == 0, "initial delay incorrect");
+    var first = recovery.Map(Pcm(512), 512);
+    var next = recovery.Map(Pcm(512), 0);
+    var last = recovery.Map(Pcm(512), 0);
+    Expect(first.Length + next.Length + last.Length == 2048 * 24 &&
+        recovery.RecoveredFrames == 512 && recovery.Remaining == 0, "recovery moved sample clock");
+    for (var c = 0; c < 6; c++)
+        Near(System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian(next.AsSpan(256 * 24 + c * 4, 4)),
+            (c + 1) / 16d, "dry bridge mixed discrete channels");
+    var oversized = new Vst3AdaptiveDelay(20000, 6000, 6, (_, count) => Pcm(count));
+    for (var i = 0; i < 12; i++) oversized.Map(Pcm(512), 6000);
+    rejected = false;
+    try { oversized.Map(Pcm(512), 0); }
+    catch (Vst3LatencyChangedException) { rejected = true; }
+    Expect(rejected, "oversized recovery gap accepted");
+});
+
 Check("native 5.1 route preserves source layout and six-channel gain", () =>
 {
     var clip = new RenderClip("native", "fixture.wav", 0, 0, 1, 0,
@@ -2668,6 +2707,10 @@ Check("native 5.1 route preserves source layout and six-channel gain", () =>
     Expect(graph.Contains("SL-BL|SR-BR") && graph.Contains("val(5)*") &&
         graph.Contains("aformat=channel_layouts=5.1"), "native channel graph downmixed or lost gain");
     Expect(!TimelinePreviewGraph.AudioFilter(sequence).Contains("SL-BL"), "stereo mode unexpectedly used surround graph");
+    Expect(AudioStemExportService.Plan(sequence, true, false, AudioDeliveryLayout.Surround51).Single(x => x.Track == 0).Channels == 6,
+        "native track stem lost channel count");
+    Expect(TimelinePreviewGraph.AudioFilter(sequence with { RoutingTrackTap = 0 }, true).Contains("val(5)*"),
+        "native track tap lost discrete gain");
     using var stream = new MemoryStream();
     var header = Vst3PcmWave.WriteHeader(stream, 2, 6);
     stream.Write(new byte[48]);

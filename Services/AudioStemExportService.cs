@@ -24,7 +24,7 @@ internal static class AudioStemExportService
                 var name = definitions is not null ? definitions[i].Name : "Track " + (i + 1);
                 result.Add(new($"track-{i + 1:00}-{SafeName(name)}.wav", "track",
                     definitions is not null ? definitions[i].Id : (i + 1).ToString(CultureInfo.InvariantCulture),
-                    name, 2, Track: i));
+                    name, layout == AudioDeliveryLayout.Surround51 && NativeSurroundRouting.IsTrack(sequence, i) ? 6 : 2, Track: i));
             }
         }
         if (buses)
@@ -100,7 +100,7 @@ internal static class AudioStemExportService
                         RoutingTrackTap = stem.Track, RoutingTap = stem.Bus,
                         RoutingTapPostFader = stem.Bus is not null
                     };
-                    await WriteAsync(tapped, target, stem.Kind == "master" ? layout :
+                    await WriteAsync(tapped, target, stem.Channels == 6 ? AudioDeliveryLayout.Surround51 :
                         AudioDeliveryLayout.Stereo, frameCount, token);
                 }
             }

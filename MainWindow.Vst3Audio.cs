@@ -88,7 +88,7 @@ public partial class MainWindow
                 throw new InvalidOperationException("Install the updated VST3 worker before starting playback.");
             return true;
         }
-        var recover = _vstPreparedRecoveryRevision == _revision;
+        var recover = !_exportReferenceMonitoring && _vstPreparedRecoveryRevision == _revision;
         var key = VstPreviewKey(sequence) + (_surroundMonitoring ? ":51" : ":stereo") + (recover ? ":recovery" : "");
         if (_vstPreparedAudio is { } prepared && _vstPreparedKey == key)
         {
@@ -160,6 +160,17 @@ public partial class MainWindow
                 {
                     if (revision != _revision || _closing ||
                         !ReferenceEquals(_vstAudioPrepareCancel, owner)) return;
+                    if (!recover && !_exportReferenceMonitoring && _playingRequested &&
+                        sequenceId == _project.ActiveSequenceId && !_professionalTrimPlaybackEnd.HasValue &&
+                        ex.Message.Contains("VST3 latency changed", StringComparison.Ordinal))
+                    {
+                        _vstPreparedRecoveryRevision = _revision;
+                        // A different recovery key makes the old owner stale.
+                        // Strict export and reference monitoring never use this path.
+                        SetStatus("Retrying preview with bounded, explicitly degraded VST3 recovery.");
+                        PlayCurrentSegment();
+                        return;
+                    }
                     PausePlayback();
                     SetStatus("Audio preparation could not start: " + ex.Message +
                         " Bypass the failing plug-in or inspect its preset.");

@@ -115,6 +115,68 @@ internal static class AudioStreamingIntegration
         finally { Vst3HostClient.SafeDelete(script); }
     }
 
+    private static async Task CheckRestorationPreparationAsync(string path, CancellationToken token)
+    {
+        var clip = Clip(path, 0, "restoration") with
+        {
+            Effects = new ClipEffects(DialogueCleanup: new DialogueCleanupSettings(RemoveClicks: true, ReduceRoomTail: true))
+        };
+        var sequence = Sequence(new[] { clip }, .5);
+        await using var prepared = await Vst3AudioPreparation.PrepareAsync(sequence, token, prepareRestoration: true);
+        Check(!Vst3AudioPreparation.HasStatefulRestoration(prepared.Sequence), "restoration state still in window graph");
+        var bounced = prepared.Sequence.Clips.Single(c => c.HasAudio);
+        Check(bounced.SourcePath != path, "restoration was not bounced");
+        Vst3PcmWave.Validate(bounced.SourcePath, Rate / 2);
+        var buffer = Buffer(); var ready = Ready();
+        var producer = Vst3RealtimePreview.ProduceReferenceAsync(prepared.Sequence, .2, .5,
+            buffer, ready, false, token);
+        var pcm = await DrainAsync(buffer, producer, (int)(.3 * Rate), token);
+        Check(pcm.Length == (int)(.3 * Rate) * 4, "restored seek changed sample count");
+    }
+
+    private static async Task CheckNative51Async(CancellationToken token)
+    {
+        var path = Path.Combine(Path.GetTempPath(), "cryptic-native51-" + Guid.NewGuid().ToString("N") + ".wav");
+        var root = Path.Combine(Path.GetTempPath(), "cryptic-native51-stems-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            using (var file = File.Create(path))
+            {
+                Vst3PcmWave.WriteHeader(file, Rate, 6);
+                var data = new byte[Rate * 24];
+                for (var c = 0; c < 6; c++)
+                    BinaryPrimitives.WriteSingleLittleEndian(data.AsSpan((100 + c * 200) * 24 + c * 4, 4), .1f * (c + 1));
+                file.Write(data);
+            }
+            var clip = Clip(path, 0, "native51") with { Duration = 1, SourceAudioLayout = "5.1" };
+            var seq = Sequence(new[] { clip }, 1);
+            var strips = seq.AudioTracks!.ToArray();
+            strips[3] = new AudioTrackSettings(Routing: new TrackAudioRouting(MasterSpeaker: MixerSpeakerPosition.Source51));
+            seq = seq with { AudioTracks = strips };
+            var output = await AudioStemExportService.ExportAsync(seq, root, true, false,
+                AudioDeliveryLayout.Surround51, null, token);
+            foreach (var file in new[] { Path.Combine(output, "00-master.wav"), Directory.GetFiles(output, "track-04-*.wav").Single() })
+            {
+                using var wave = new WaveFileReader(file);
+                Check(wave.WaveFormat.Channels == 6 && wave.WaveFormat.BitsPerSample == 24 &&
+                    wave.Length == Rate * 18, "native stem format invalid");
+                var data = new byte[Rate * 18];
+                wave.ReadExactly(data);
+                for (var i = 0; i < Rate; i++)
+                    for (var c = 0; c < 6; c++)
+                    {
+                        var j = i * 18 + c * 3;
+                        var value = (data[j] | data[j + 1] << 8 | data[j + 2] << 16);
+                        if ((value & 0x800000) != 0) value -= 0x1000000;
+                        var expected = i == 100 + c * 200 ? .1 * (c + 1) : 0;
+                        Check(Math.Abs(value / 8388608d - expected) < .00001, "native 5.1 impulse changed channel or time");
+                    }
+            }
+        }
+        finally { File.Delete(path); Directory.Delete(root, true); }
+    }
+
     public static async Task RunAsync()
     {
         var path = Fixture();
@@ -135,6 +197,8 @@ internal static class AudioStreamingIntegration
             Impulses(result, starts.Select(s => (int)Math.Round(s * Rate) + Impulse).ToArray());
 
             await CheckFullReferenceAsync(path, token);
+            await CheckRestorationPreparationAsync(path, token);
+            await CheckNative51Async(token);
 
             var effect = new Vst3EffectInstance("variable", "fake.vst3", new string('0', 32), "variable");
             var sequence = Sequence(new[] { Clip(path, 0, "dynamic") with

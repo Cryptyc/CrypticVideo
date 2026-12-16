@@ -985,18 +985,13 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                 // after Init, not the endpoint mix format. Check the same
                 // endpoint before opening the shared conversion stream.
                 using var enumerator = new MMDeviceEnumerator();
-                var endpoint = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Console);
-                try
-                {
-                    wasapi = new WasapiOut(endpoint, AudioClientShareMode.Shared, true, 50);
-                    if (!SurroundEndpointPolicy.SupportsDiscrete51(((IWavePosition)wasapi).OutputWaveFormat))
-                        throw new InvalidOperationException("Configure the Windows default endpoint for 5.1 back speakers (FL FR FC LFE BL BR). Other masks are not supported.");
-                }
-                catch
-                {
-                    if (wasapi is null) endpoint.Dispose();
-                    throw;
-                }
+                using var endpoint = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Console);
+                // MMDevice.AudioClient creates a separate owned client.
+                // WasapiOut owns/disposes that client; MMDevice.Dispose
+                // only releases cached meter/session/volume objects.
+                wasapi = new WasapiOut(endpoint, AudioClientShareMode.Shared, true, 50);
+                if (!SurroundEndpointPolicy.SupportsDiscrete51(((IWavePosition)wasapi).OutputWaveFormat))
+                    throw new InvalidOperationException("Configure the Windows default endpoint for 5.1 back speakers (FL FR FC LFE BL BR). Other masks are not supported.");
             }
             else wasapi = new WasapiOut(AudioClientShareMode.Shared, true, 50);
             wasapi.Init(provider);
