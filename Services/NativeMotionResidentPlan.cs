@@ -50,6 +50,9 @@ internal static class NativeMotionResidentPlan
                 !double.IsFinite(parent.SourceIn) || parent.SourceIn < 0 ||
                 !double.IsFinite(parent.Duration) || parent.Duration <= 0 ||
                 parent.SourceIn + parent.Duration > child.DurationSeconds + 1e-7 ||
+                !NativeGpuExportService.IsFrameAligned(parent.Start, scene.FrameRate) ||
+                !NativeGpuExportService.IsFrameAligned(parent.SourceIn, scene.FrameRate) ||
+                !NativeGpuExportService.IsFrameAligned(parent.Duration, scene.FrameRate) ||
                 parent.Fit != CanvasFit.Fit || parent.PreviewIntermediate is not null ||
                 parent.PreviewVideoPath is not null || parent.StableVideoClock ||
                 (child.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709) != VideoColourSpace.Rec709 ||
@@ -57,6 +60,8 @@ internal static class NativeMotionResidentPlan
                 child.Clips.Any(c => !c.IsStillImage || c.IsAudio || c.HasAudio || c.IsAdjustmentLayer ||
                     c.NestedSequence is not null || c.TimeRemap.Enabled || c.SourceIn != 0 ||
                     c.Start < 0 || c.Start + c.Duration > child.DurationSeconds + 1e-7 ||
+                    !NativeGpuExportService.IsFrameAligned(c.Start, child.FrameRate) ||
+                    !NativeGpuExportService.IsFrameAligned(c.Duration, child.FrameRate) ||
                     c.PreviewIntermediate is not null || c.PreviewVideoPath is not null ||
                     !c.SourcePath.EndsWith(".png", StringComparison.OrdinalIgnoreCase)))
                 throw new NotSupportedException("Motion group requires the original isolated source clock.");

@@ -54,6 +54,51 @@ internal sealed class MotionTextLayout : IDisposable
     private static extern bool GetStringTypeW(uint type, [MarshalAs(UnmanagedType.LPWStr)] string text,
         int length, [Out] ushort[] types);
 
+    // Windows 10/11 includes an unversioned ICU export surface. Use its
+    // current UAX #9 implementation for embedding/isolate resolution,
+    // retaining Uniscribe script boundaries and a legacy fallback.
+    [DllImport("icu.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern IntPtr ubidi_open();
+    [DllImport("icu.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern void ubidi_close(IntPtr bidi);
+    [DllImport("icu.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern void ubidi_setPara(IntPtr bidi, IntPtr text, int length,
+        byte paragraphLevel, IntPtr embeddingLevels, ref int error);
+    [DllImport("icu.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern IntPtr ubidi_getLevels(IntPtr bidi, ref int error);
+
+    internal static bool TryResolveIcuLevels(string text, out byte[] levels)
+    {
+        levels = Array.Empty<byte>();
+        if (!OperatingSystem.IsWindows() || text.Length == 0) return false;
+        IntPtr bidi = IntPtr.Zero;
+        GCHandle pinned = default;
+        try
+        {
+            bidi = ubidi_open();
+            if (bidi == IntPtr.Zero) return false;
+            pinned = GCHandle.Alloc(text.ToCharArray(), GCHandleType.Pinned);
+            var error = 0;
+            // UBIDI_DEFAULT_LTR: use the paragraph's first strong direction.
+            ubidi_setPara(bidi, pinned.AddrOfPinnedObject(), text.Length, 0xfe, IntPtr.Zero, ref error);
+            if (error > 0) return false;
+            var pointer = ubidi_getLevels(bidi, ref error);
+            if (error > 0 || pointer == IntPtr.Zero) return false;
+            var resolved = new byte[text.Length];
+            Marshal.Copy(pointer, resolved, 0, resolved.Length);
+            if (resolved.Any(l => l > 126)) return false;
+            levels = resolved;
+            return true;
+        }
+        catch (DllNotFoundException) { return false; }
+        catch (EntryPointNotFoundException) { return false; }
+        finally
+        {
+            try { if (bidi != IntPtr.Zero) ubidi_close(bidi); }
+            finally { if (pinned.IsAllocated) pinned.Free(); }
+        }
+    }
+
     internal static DirectionalRun[] Itemize(string line)
     {
         if (line.Length == 0) return Array.Empty<DirectionalRun>();
@@ -71,10 +116,22 @@ internal sealed class MotionTextLayout : IDisposable
         ushort state = level;
         var items = new ScriptItem[line.Length + 2];
         var hr = ScriptItemize(line, line.Length, items.Length, ref control, ref state, items, out var count);
-        if (hr < 0 || count < 1 || count >= items.Length || items[count].Position != line.Length)
-            return new[] { new DirectionalRun(0, line.Length, level, 0) };
-        return Enumerable.Range(0, count).Select(i => new DirectionalRun(
-            items[i].Position, items[i + 1].Position, (byte)(items[i].State & 31), i)).ToArray();
+        var scripts = hr < 0 || count < 1 || count >= items.Length || items[count].Position != line.Length
+            ? new[] { new DirectionalRun(0, line.Length, level, 0) }
+            : Enumerable.Range(0, count).Select(i => new DirectionalRun(
+                items[i].Position, items[i + 1].Position, (byte)(items[i].State & 31), i)).ToArray();
+        if (!TryResolveIcuLevels(line, out var resolved)) return scripts;
+        var result = new List<DirectionalRun>();
+        foreach (var script in scripts)
+        {
+            for (var at = script.Start; at < script.End;)
+            {
+                var first = at++;
+                while (at < script.End && resolved[at] == resolved[first]) at++;
+                result.Add(new DirectionalRun(first, at, resolved[first], result.Count));
+            }
+        }
+        return result.ToArray();
     }
 
     internal static int[] VisualOrder(byte[] levels)

@@ -1,72 +1,85 @@
 # PR 13 — Advanced motion graphics
 
-Grouped templates insert one ordinary title clip or optionally expand to separate
-timeline clips. Shared typography, shape layers, stagger, entrance/exit presets,
-easing, independent transforms, opacity, visibility and blend modes are editable.
-The dedicated canvas supports scrub and private draft positioning; Apply commits
-one timeline transaction. The layer curve dialog supports up to 128 normalized
-transform keys, including Bézier controls and velocity. Template package v6
-imports v1–v5.
+Grouped titles insert a single editable timeline clip or expand to separate
+tracks. The dedicated composition canvas supports layer selection, scrub,
+dragging, private draft Apply/Cancel and undo. Shared typography, shape layers,
+stagger, entrance/exit presets, easing, independent transforms, opacity,
+visibility and all blend modes are editable. The layer curve dialog supports
+128 normalized transform keys, including Bézier controls and velocity.
+Template package v6 imports v1–v5.
 
-Layer masks use normalized source coordinates. Rectangles and ellipses support
-inversion, feather and up to 48 ordered animated centre points (normalized layer
-time). Normal-sized masks use the shared clip-mask raster/coverage engine,
-including native mask admission, and preserve unmasked vector artwork. Very
-small legacy hard masks retain the old raster representation. Independent
-track expansion preserves mask keys in clip-local seconds.
+Rectangle/ellipse masks have inversion, feather and up to 48 ordered animated
+centre points in normalized layer time. Normal-sized masks use the shared
+clip-mask coverage engine and preserve unmasked vector artwork. Very small
+legacy hard masks keep the original raster representation.
 
-Typography: Windows Uniscribe resolves paragraph-level script and directional
-runs, the system font manager chooses fallback faces by grapheme, and HarfBuzz
-shapes visual runs while retaining original UTF-16 cluster indices. Line
-wrapping preserves paragraph direction. Ligatures remain intact and belong to
-the first logical grapheme of their cluster. Missing glyphs and bitmap-only
-outlines remain subject to available system fonts; cross-font and complex
-Unicode conformance is not yet qualified on Windows.
+Windows ICU resolves paragraph bidi embeddings/isolates where available;
+Uniscribe supplies script boundaries and legacy bidi fallback. System font
+fallback and HarfBuzz shape visual runs while preserving logical UTF-16
+clusters through wrapping. Formatting controls do not consume visible
+animation units. Bitmap-only or missing outlines use the ordinary PNG
+reference, not fabricated GPU outlines. Installed fonts and platform text
+conformance still require Windows qualification.
 
-The browser caches small artwork rasters and applies the production mask
-coverage formula. Its 8-bit channel blend formulas support every clip blend
-mode, including subtract and addition, with backdrop-alpha correction. This
-removes the mode substitutions; antialiasing, resampling, transform order and
-full-resolution pixel equivalence still require qualification.
+The browser's low-resolution animated mode uses the 12 non-normal FFmpeg
+channel arithmetic formulas and backdrop-alpha correction. The browser and
+composition editor additionally offer an explicit exact full-resolution
+frame inspection through the production transparent graph. It returns an
+alpha-preserving PNG at the authored resolution, cancels stale requests,
+and rejects canvases beyond 33,554,432 pixels rather than silently downscaling.
+The animated thumbnail remains an approximation for interactive speed.
 
 ## Experimental native paths
 
-- CRYPTICVIDEO_EXPERIMENTAL_NATIVE_VECTOR_RASTER=1: Direct2D renders bounded,
-  CRC-checked embedded PNG vector/glyph outline recipes and shadows into D3D11
-  textures. GPU unpremultiplication supplies straight alpha. PNG pixels are
-  still produced for the software reference, and bitmap-only or unsupported
-  recipes use the original WIC upload.
+- CRYPTICVIDEO_EXPERIMENTAL_NATIVE_VECTOR_RASTER=1: Direct2D renders bounded
+  embedded vector/glyph paths and shadows into same-device D3D11 textures,
+  followed by GPU straight-alpha conversion. Unsupported vector recipes and
+  bitmap-only glyphs use ordinary PNG upload.
 - CRYPTICVIDEO_EXPERIMENTAL_NATIVE_MOTION_COMPOSITION=1: neutral full-duration
-  groups can flatten to ordered native stages; full native delivery retains
-  the existing reference parity gate.
-- CRYPTICVIDEO_EXPERIMENTAL_NATIVE_ISOLATED_MOTION=1: eligible groups render
-  independently on a multi-layer transparent native SDR target, to a private
-  lossless RGBA intermediate. Full-resolution sampled colour and exact alpha
-  validation against the original software graph must pass before replacing
-  a child source. The unchanged parent graph applies its group effects/masks,
-  source offset and final Rec.709-to-PQ/HLG conversion. This supports a
-  hybrid multi-layer HDR delivery/prepared-preview route without blending
-  individual graphics in a different transfer. No full live GPU-resident
-  nested group or native-only HDR group pipeline is claimed.
+  groups flatten to ordered native stages (older experimental path).
+- CRYPTICVIDEO_EXPERIMENTAL_RESIDENT_MOTION=1: the native stage binding
+  explicitly identifies child/parent boundaries. Each group uses an isolated
+  transparent SDR GPU scratch pair and is sampled once by its parent in the
+  root compositor. In PQ/HLG, transfer conversion happens at the parent edge
+  after SDR child blending. No intermediate file or CPU readback is required
+  for these group passes. Supported parent effects/masks use existing
+  native shader admission. Trim/split clocks are preserved. Live SDR and HDR
+  monitor planning and native H264/HEVC delivery are integrated. Native
+  delivery retains independent decoded output parity validation before
+  publication. Source topology changes require a fresh compositor;
+  group-aware prefix/scrub caches and rolling cache mixing are not admitted.
+- CRYPTICVIDEO_EXPERIMENTAL_NATIVE_ISOLATED_MOTION=1: fallback native staging
+  renders an independent RGBA intermediate with full-resolution sampled
+  colour and exact alpha proof; the unchanged software parent graph consumes
+  it. Unsupported staging falls back to the original software graph.
 
-Isolated staging is bounded to 16:9 960/1920/3840 output, 120 seconds per
-child, 12 native stages, 8 attempted groups and 1 GiB retained intermediates.
-Unsupported canvases, plans, parity failures and missing drivers use the
-unchanged software graph. Files live only for the consumer's render and are
-removed on completion/cancel. All native paths remain opt-in.
+Resident admission is deliberately bounded to matching 16:9 canvases up to
+3840×2160, 4 groups and 12 total native stages, frame-aligned edits,
+SDR title children and supported source/parent shader operations. Arbitrary
+nested timelines, retimed groups, unusual canvases and unsupported effects
+retain existing software/hybrid fallback. Staging retains its 1 GiB disk
+budget and temporary-file cleanup. All new native paths remain opt-in.
 
-## Validation
+## Qualification
 
-Run the complete managed build and native C++ build on Windows, then
-PlaybackEffectsChecks. The --motion-graphics-smoke <ffmpeg.exe> [--native]
-mode exercises software SDR/PQ/HLG pixels, slice clocks, vector admission,
-and native pixel comparisons. Native mode requires successful isolated staging,
-checks parent SDR/PQ/HLG output and temporary-file cleanup, and fails if native
-staging falls back. Verify rejected fallback cases, UI undo/redo, project/template reopen, mixed RTL/LTR and font
-fallback, masks, portrait, and performance before enabling native defaults.
+Run the managed and native builds on Windows with the pinned FFmpeg tools,
+then PlaybackEffectsChecks. Use:
 
-A Linux standalone FFmpeg gray-plane test compared the twelve non-normal
-blend channel formulas over all 65,536 input pairs per mode with zero
-mismatches. This validates the channel math only, not complete editor output.
-Windows compilation, full regression tests and GPU qualification were not run.
-No CI/workflow changes.
+    dotnet build CrypticVideo.csproj -c Release -p:BuildNativeGpuDecoder=true
+    dotnet run --project tests/PlaybackEffectsChecks/PlaybackEffectsChecks.csproj -c Release -- --motion-graphics-smoke C:\ffmpeg\bin\ffmpeg.exe --native
+
+The native smoke requires actual resident preview frames, HDR monitor
+submission, native SDR/PQ/HLG delivery (with the established independent
+delivery parity gate), isolated staging and cleanup, and reports wall times.
+It fails rather than accepting software fallback. The GPU and hardware HEVC
+encoder must be available. Without --native, the smoke checks software
+SDR/PQ/HLG, sliced clocks and exact transparent full-size inspection.
+Contracts include bidi controls, mixed-script shaping, normalized mask clocks,
+resident topology and source-clock gating.
+
+A previous standalone Linux FFmpeg gray-plane check compared 786,432 channel
+pairs over all 12 non-normal blend modes, with zero mismatches. This is not
+full-frame editor parity. Windows managed/native compilation, UI verification,
+Unicode conformance, hardware parity and performance measurements have not
+been executed in the Linux implementation environment. Keep experimental
+paths opt-in pending actual qualification. No CI/workflow changes.

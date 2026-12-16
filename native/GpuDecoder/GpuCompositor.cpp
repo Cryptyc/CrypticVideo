@@ -3388,7 +3388,9 @@ public:
                 source->path=path;
                 source->expectedFile=Identify(path);
                 source->identity=MakeIdentity(path,source->expectedFile);
-                LoadPng(*source,path.c_str());
+                // The parent binding carries geometry and immutable identity
+                // only. Its actual texture is produced by the group passes.
+                if(source->motionRole!=2)LoadPng(*source,path.c_str());
                 VerifySource(*source);
             } else {
                 if(++hardwareDecoders>kMaxDecoders)
@@ -4144,12 +4146,12 @@ public:
             bool reopening=false;
             for(int i=0;i<Count();++i)if(active[i]) {
                 const auto& source=*_sources[i];
-                reopening|=!source.adjustment && !source.texture;
+                reopening|=!source.adjustment && source.motionRole!=2 && !source.texture;
             }
             ReleaseOptionalForMandatory(PrefixReserve(layers,times,scopeRequested),reopening);
             if(reopening)for(int i=0;i<Count();++i)if(active[i]) {
                 auto& source=*_sources[i];
-                if(source.adjustment || source.texture)continue;
+                if(source.adjustment || source.motionRole==2 || source.texture)continue;
                 if(source.still) {
                     VerifySource(source);
                     LoadPng(source,source.path.c_str());

@@ -96,12 +96,16 @@ internal static class MotionCompositionChecks
         Require(NativeGpuDecoder.IsInstalled, "Windows rebuilt native runtime is required");
         var names = new[] { NativeMotionCompositionPlan.OptInVariable,
             "CRYPTICVIDEO_EXPERIMENTAL_NATIVE_VECTOR_RASTER", "CRYPTICVIDEO_REQUIRE_NATIVE_VECTOR_RASTER",
-            NativeMotionCompositionPreparation.OptInVariable, "CRYPTICVIDEO_FFMPEG_DIR" };
+            NativeMotionCompositionPreparation.OptInVariable, NativeMotionResidentPlan.OptInVariable,
+            NativeGpuExportService.OptInVariable, NativeGpuExportService.HdrOptInVariable,
+            "CRYPTICVIDEO_FFMPEG_DIR" };
         var old = names.Select(Environment.GetEnvironmentVariable).ToArray();
         try
         {
             foreach (var name in names[..^1]) Environment.SetEnvironmentVariable(name, "1");
             Environment.SetEnvironmentVariable(names[^1], Path.GetDirectoryName(Path.GetFullPath(ffmpeg)));
+            // First qualify the existing flattened and intermediate routes.
+            Environment.SetEnvironmentVariable(NativeMotionResidentPlan.OptInVariable, null);
             timer.Restart();
             var plan = GpuCompositePlan.Build(sequence, Array.Empty<MediaAsset>());
             using (var renderer = NativeGpuCompositor.Open(plan, width, height))
@@ -152,6 +156,68 @@ internal static class MotionCompositionChecks
             }
             Require(!File.Exists(stagedPath), "isolated group temporary file survived disposal");
             Console.WriteLine("PASS isolated native staging and SDR/PQ/HLG parent parity");
+
+            Environment.SetEnvironmentVariable(NativeMotionResidentPlan.OptInVariable, "1");
+            var live = GpuCompositePlan.Build(grouped, Array.Empty<MediaAsset>());
+            Require(live.HasResidentMotion && live.Layers.Count == 3, "resident plan did not preserve group topology");
+            timer.Restart();
+            using (var renderer = NativeGpuCompositor.Open(live, width, height))
+            {
+                foreach (var time in new[] { 0d, .1, .5, 1, 1.9, .5 })
+                {
+                    var evaluated = live.Evaluate(time);
+                    var wait = Stopwatch.StartNew();
+                    while (renderer.Render(evaluated.Times, evaluated.Layers, 0, out _) ==
+                        NativeGpuCompositor.FrameStatus.Busy)
+                    {
+                        Require(wait.Elapsed < TimeSpan.FromSeconds(5), "resident compositor remained busy");
+                        await Task.Delay(10, stagingTimeout.Token);
+                    }
+                    var frame = renderer.CaptureFrame(0, width, height);
+                    var expected = await Render(grouped, time);
+                    Require(frame.Zip(expected, (a, b) => Math.Abs(a - b)).Average() < 5,
+                        $"resident group differs from software at {time:0.###} s");
+                    Require(Math.Abs(frame[center] - expected[center]) <= 12 &&
+                        Math.Abs(frame[center + 2] - expected[center + 2]) <= 12,
+                        "resident parent opacity was not applied once after child composition");
+                }
+            }
+            Console.WriteLine($"Resident native preview and software reference checks: {timer.Elapsed.TotalMilliseconds:0} ms");
+
+            // Exercise actual native-only delivery (no isolated RGBA staging
+            // or software compositor fallback accepted). Native export's own
+            // mandatory decoded output parity gate is independent of this test.
+            Environment.SetEnvironmentVariable(NativeMotionCompositionPreparation.OptInVariable, null);
+            var folder = Path.Combine(Path.GetTempPath(), "cv-motion-native-test-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            try
+            {
+                foreach (var profile in new[] { VideoColourSpace.Rec709, VideoColourSpace.Rec2020Pq, VideoColourSpace.Rec2020Hlg })
+                {
+                    using var exportTimeout = new CancellationTokenSource(TimeSpan.FromMinutes(10));
+                    var delivery = settings with { Destination = Path.Combine(folder, profile + ".mp4"),
+                        Codec = profile == VideoColourSpace.Rec709 ? ExportVideoCodec.H264 : ExportVideoCodec.Hevc,
+                        Mode = ExportEncoderMode.HardwareOnly, OutputColour = profile, VideoBitrateKbps = 12000 };
+                    var scene = grouped with { ColourSettings = new ColourManagementSettings(WorkingSpace: profile) };
+                    if (profile != VideoColourSpace.Rec709)
+                    {
+                        var monitor = GpuCompositePlan.BuildHdrMonitor(scene, Array.Empty<MediaAsset>(), width, height);
+                        Require(monitor.HasResidentMotion && monitor.NativeHdrProfile == profile &&
+                            monitor.HdrSourceProfiles().All(p => p == 0), "HDR monitor converted individual child sources");
+                        using var renderer = NativeGpuCompositor.OpenHdrMonitor(monitor, width, height);
+                        var frame = monitor.Evaluate(1);
+                        Require(renderer.Render(frame.Times, frame.Layers, 0, out _) ==
+                            NativeGpuCompositor.FrameStatus.Presented, "resident HDR monitor did not render");
+                        renderer.DiscardFrame(0);
+                    }
+                    timer.Restart();
+                    var result = await NativeGpuExportService.RenderAsync(scene, delivery, null, exportTimeout.Token);
+                    Require(result.UsedNativeGpuCompositing && !result.FellBack && File.Exists(delivery.Destination),
+                        "resident delivery fell back from native GPU");
+                    Console.WriteLine($"PASS resident native {profile} delivery: {timer.Elapsed.TotalMilliseconds:0} ms");
+                }
+            }
+            finally { Directory.Delete(folder, recursive: true); }
         }
         finally
         {
@@ -290,6 +356,12 @@ internal static class MotionCompositionChecks
         Require(!NativeMotionCompositionPreparation.Eligible(group, group.NestedSequence!,
             new ExportSettings("fixture.mp4", "mpeg4", 1080, 1920, 1000)),
             "unsupported staging canvas accepted");
+        Require(MotionCompositionService.UnitCount("A\u2067ב\u2069B", MotionTextUnit.Grapheme) == 3,
+            "bidi format controls consumed animated graphemes");
+        var isolate = "A \u2067אב\u2069 B";
+        if (MotionTextLayout.TryResolveIcuLevels(isolate, out var levels))
+            Require((levels[3] & 1) == 1 && (levels[4] & 1) == 1 &&
+                (levels[0] & 1) == 0 && (levels[^1] & 1) == 0, "ICU isolate embedding levels");
         Require(MotionTextLayout.VisualOrder(new byte[] { 0, 1, 1, 0 }).SequenceEqual(new[] { 0, 2, 1, 3 }),
             "bidirectional visual level order");
         using (var paint = new SKPaint { Typeface = SKTypeface.Default, TextSize = 92 })
@@ -302,6 +374,17 @@ internal static class MotionCompositionChecks
             if (OperatingSystem.IsWindows())
                 Require(MotionTextLayout.Itemize(mixed).Any(run => (run.Level & 1) != 0),
                     "Windows itemizer failed to resolve RTL text");
+            foreach (var text in new[] { isolate, "مرحبا 123 (ABC)", "A\u0301 हिन्दी 👩‍🚀",
+                "שלום English 42 — مرحبا", "日本語 Latin Ελληνικά" })
+            {
+                var line = layout.Shape(text, 0);
+                Require(line.Width > 0 && line.Runs.All(run =>
+                    run.Glyphs.Length == run.Points.Length && run.Glyphs.Length == run.Clusters.Length &&
+                    run.Clusters.All(cluster => cluster >= 0 && cluster < text.Length) &&
+                    run.Points.All(point => float.IsFinite(point.X) && float.IsFinite(point.Y))),
+                    "complex text shaping lost valid glyph/cluster coordinates");
+                Require(layout.Wrap(text, 0, 150).Length > 0, "complex paragraph wrapping returned no lines");
+            }
         }
         Require(MotionPreviewBlend.Channel(ClipBlendMode.Subtract, 192, 64) == 128 &&
             MotionPreviewBlend.Channel(ClipBlendMode.SoftLight, 192, 64) == 166 &&

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using CrypticVideo.Models;
 
 namespace CrypticVideo.Services;
@@ -97,6 +98,13 @@ internal static class MotionCompositionService
         return result.ToArray();
     }
 
+    // Formatting controls (including bidi isolates) are kept in shaping
+    // context but must not consume a visible animation unit. A grapheme
+    // containing a real character, combining mark or ZWJ emoji remains whole.
+    internal static bool IsVisibleUnit(string element) => !string.IsNullOrWhiteSpace(element) &&
+        element.EnumerateRunes().Any(r => Rune.GetUnicodeCategory(r) is not
+            (UnicodeCategory.Format or UnicodeCategory.Control));
+
     internal static int[] UnitMap(string text, MotionTextUnit mode)
     {
         var result = new List<int>();
@@ -105,6 +113,7 @@ internal static class MotionCompositionService
         foreach (var element in Graphemes(text))
         {
             if (string.IsNullOrWhiteSpace(element)) { inside = false; continue; }
+            if (!IsVisibleUnit(element)) continue;
             if (!inside) { word++; inside = true; }
             result.Add(mode == MotionTextUnit.Grapheme ? result.Count :
                 mode == MotionTextUnit.Word ? word : 0);

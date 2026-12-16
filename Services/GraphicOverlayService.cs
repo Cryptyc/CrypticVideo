@@ -49,7 +49,7 @@ internal static class GraphicOverlayService
             throw new InvalidOperationException("Animated compositions must use their render sequence, not a still.");
         // Keep historic cache keys for the original 16:9 raster.
         var recipe = (width == CanvasWidth && height == CanvasHeight
-            ? "titles-1920x1080-v8|" : $"titles-{width}x{height}-v8|") +
+            ? "titles-1920x1080-v9|" : $"titles-{width}x{height}-v9|") +
             JsonSerializer.Serialize(title with { Composition = null });
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(recipe)))
             .ToLowerInvariant();
@@ -482,7 +482,7 @@ internal static class GraphicOverlayService
                 var at = 0;
                 foreach (var element in MotionCompositionService.Graphemes(line))
                 {
-                    if (!string.IsNullOrWhiteSpace(element))
+                    if (MotionCompositionService.IsVisibleUnit(element))
                     {
                         var unit = cursor < map.Length ? map[cursor] : -1;
                         cursor++;
@@ -576,9 +576,9 @@ internal static class GraphicOverlayService
                 var at = 0;
                 foreach (var element in MotionCompositionService.Graphemes(line))
                 {
-                    var chosen = !string.IsNullOrWhiteSpace(element) &&
+                    var chosen = MotionCompositionService.IsVisibleUnit(element) &&
                         cursor < map.Length && map[cursor] == title.TextUnitIndex;
-                    if (!string.IsNullOrWhiteSpace(element)) cursor++;
+                    if (MotionCompositionService.IsVisibleUnit(element)) cursor++;
                     if (chosen)
                     {
                         if (start < 0) start = at;
