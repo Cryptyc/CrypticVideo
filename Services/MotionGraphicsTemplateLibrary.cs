@@ -74,8 +74,8 @@ internal static class MotionGraphicsTemplateLibrary
             if (template.Composition is not null)
             {
                 if (template.MotionOnly) return false;
-                MotionCompositionService.Plan(template.Graphic, template.Composition,
-                    template.Duration, 30, template.FadeOut);
+                MotionCompositionService.ValidateRecipe(template.Graphic, template.Composition,
+                    template.Duration, template.FadeOut);
             }
             return true;
         }

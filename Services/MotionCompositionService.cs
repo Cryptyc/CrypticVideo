@@ -299,11 +299,12 @@ internal static class MotionCompositionService
         {
             var layer = layers[i];
             var place = layer.Placement;
-            if (!place.Visible || place.Opacity <= 0) continue;
+            // Retain real authored leaves even when every layer is hidden.
+            // A transparent group remains a valid source, without a dummy PNG.
             clips.Add(new RenderClip(layer.Name, GraphicOverlayService.GetOrCreateTitle(layer.Graphic, settings),
                 layers.Length - 1 - i, layer.Start, layer.Duration, 0,
                 new ClipEffects(PositionX: place.X, PositionY: place.Y, Zoom: place.Zoom,
-                    RotationDegrees: place.Rotation, Opacity: place.Opacity,
+                    RotationDegrees: place.Rotation, Opacity: place.Visible ? place.Opacity : 0,
                     Masks: layer.DynamicMask("motion-mask-" + i) is { } mask ? new[] { mask } : null),
                 false, false, "", Keys(layer), VideoTransitionKind.Dissolve,
                 layer.Entrance, layer.FadeOut, AudioTransitionKind.None, 0, 0,

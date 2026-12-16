@@ -183,7 +183,9 @@ internal sealed class GpuCompositePlan
         IReadOnlyList<MediaAsset> media, int width, int height)
     {
         var resident = NativeMotionResidentPlan.Enabled && NativeMotionResidentPlan.HasGroups(sequence);
-        if (!resident) sequence=NativeHdrNestedPlan.Flatten(sequence);
+        if (resident)
+            throw new NotSupportedException("Resident HDR confidence monitoring is not hardware-qualified; use the colour-managed viewer or validated HDR cache.");
+        sequence=NativeHdrNestedPlan.Flatten(sequence);
         if (!sequence.FrameRate.IsValid || sequence.Clips.Where(c => !c.IsAudio).Any(c =>
             !NativeGpuExportService.IsFrameAligned(c.Start, sequence.FrameRate) ||
             !NativeGpuExportService.IsFrameAligned(c.Duration, sequence.FrameRate) ||
@@ -196,10 +198,7 @@ internal sealed class GpuCompositePlan
         // not: do not silently display unqualified transfer/effect kernels.
         foreach(var layer in plan.Layers)
         {
-            // Resident groups have an explicit experimental opt-in, not
-            // blanket admission for ordinary unqualified HDR stills/effects.
-            if (resident && layer.MotionRole != 0) continue;
-            if(layer.IsAdjustment || layer.OrderedEffects || layer.Masks.Count!=0 ||
+             if(layer.IsAdjustment || layer.OrderedEffects || layer.Masks.Count!=0 ||
                 layer.Clip.IsStillImage || layer.Clip.ColourInfo?.Profile!=plan.NativeHdrProfile)
                 throw new NotSupportedException("Live HDR transfer/effects require independent parity qualification; use colour-managed preview or a validated HDR cache.");
         }
@@ -255,6 +254,7 @@ internal sealed class GpuCompositePlan
         if (NativeMotionResidentPlan.Enabled && NativeMotionResidentPlan.HasGroups(sequence))
             return BuildResidentMotion(sequence, media, preparedByFfmpeg, nativeHdr,
                 exactFramePlayback, deliveryCanvas, deliveryWidth, deliveryHeight);
+        var authoritative = sequence;
         if (!nativeHdr || deliveryCanvas)
             sequence = NativeMotionCompositionPlan.Flatten(sequence, allowHdrSingleLayer: nativeHdr && deliveryCanvas);
         if(nativeHdr && deliveryCanvas) sequence=NativeHdrNestedPlan.Flatten(sequence);
@@ -292,7 +292,8 @@ internal sealed class GpuCompositePlan
             new RenderGraphRequest(deliveryCanvas ? positionSpace.Width : 960,
                 deliveryCanvas ? positionSpace.Height : 540, working,
                 IncludeVideo: true, IncludeAudio: false),
-            previous?.PreparedByFfmpeg == false && !preparedByFfmpeg ? previous.Graph : null);
+            ReferenceEquals(authoritative, sequence) && previous?.PreparedByFfmpeg == false && !preparedByFfmpeg
+                ? previous.Graph : null);
         var nodes = graph.Nodes.Where(node => node.Stage is
             RenderStage.VideoComposite or RenderStage.VideoAdjustment).ToArray();
         if (nodes.Length is < 1 or > MaximumStages)
@@ -678,6 +679,10 @@ internal sealed class GpuCompositePlan
         RendererProfiler.Observe("Incremental graph reused nodes", graph.Delta.ReusedNodes);
         RendererProfiler.Observe("Incremental graph reused subtrees", graph.ReusedSubtrees);
         RendererProfiler.Observe("Incremental graph dirty nodes", graph.Delta.DirtyNodes.Count);
+        // Native flattening is video-only execution lowering, never the
+        // timeline snapshot exposed to audio/master and invalidation callers.
+        if (!ReferenceEquals(authoritative, sequence))
+            graph = RenderExecutionGraphBuilder.Build(authoritative, graph.Request);
         return new GpuCompositePlan(list, graph, preparedByFfmpeg, nativeHdr ? working : VideoColourSpace.Rec709, exactFramePlayback,
             deliveryCanvas ? new Vector2(positionSpace.Width,
                 positionSpace.Width * (float)outputCanvas.Height / outputCanvas.Width) : new Vector2(960, 540));
@@ -695,6 +700,9 @@ internal sealed class GpuCompositePlan
         media = NativeMotionResidentPlan.WithArtworkMedia(sequence, media);
         var root = Build(surrogate, media, nativeHdr: nativeHdr, exactFramePlayback: exactFramePlayback,
             deliveryCanvas: deliveryCanvas, deliveryWidth: width, deliveryHeight: height);
+        if (root.Layers.Any(l => GpuOpticalFlowTiming.WantsFlow(l.Clip) ||
+            l.Clip.Effects.EffectStack?.Any(e => e.Enabled && StackEffectRules.IsTemporal(e.Kind)) == true))
+            throw new NotSupportedException("Resident group sessions do not yet admit temporal or optical flow root stages.");
         var groups = sequence.Clips.Where(c => c.NestedSequence?.TransparentComposition == true)
             .ToDictionary(c => c.ClipId, StringComparer.Ordinal);
         var layers = new List<GpuCompositeLayer>();

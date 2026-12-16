@@ -21,6 +21,49 @@
 namespace cvgraphics {
 using Microsoft::WRL::ComPtr;
 constexpr uint32_t MaxBytes=2*1024*1024, MaxVerbs=65536, MaxDraws=256;
+inline bool TrustedArtworkPath(const wchar_t* path) {
+    // Restrict optional recipe execution to the generated cache namespace.
+    // File bytes remain untrusted and are independently pixel-qualified.
+    wchar_t local[32768]{},full[32768]{};
+    const DWORD n=GetEnvironmentVariableW(L"LOCALAPPDATA",local,32768);
+    const DWORD m=GetFullPathNameW(path,32768,full,nullptr);
+    if(!n || n>=32768 || !m || m>=32768)return false;
+    const std::wstring prefix=std::wstring(local)+L"\\CrypticVideo\\GraphicCache\\";
+    std::wstring actual(full);
+    if(actual.size()!=prefix.size()+68 ||
+        _wcsnicmp(actual.c_str(),prefix.c_str(),prefix.size())!=0 ||
+        _wcsicmp(actual.c_str()+actual.size()-4,L".png")!=0)return false;
+    for(size_t i=prefix.size();i<actual.size()-4;++i)
+        if(!((actual[i]>=L'0'&&actual[i]<=L'9')||(actual[i]>=L'a'&&actual[i]<=L'f')))return false;
+    return true;
+}
+
+inline bool MatchesReference(ID3D11Device* device,ID3D11DeviceContext* context,
+    ID3D11Texture2D* texture,const uint8_t* reference,UINT stride,UINT width,UINT height) {
+    D3D11_TEXTURE2D_DESC td{};texture->GetDesc(&td);
+    if(td.Width!=width || td.Height!=height || td.Format!=DXGI_FORMAT_B8G8R8A8_UNORM)return false;
+    td.Usage=D3D11_USAGE_STAGING;td.BindFlags=0;td.CPUAccessFlags=D3D11_CPU_ACCESS_READ;td.MiscFlags=0;
+    ComPtr<ID3D11Texture2D> staging;
+    if(FAILED(device->CreateTexture2D(&td,nullptr,&staging)))return false;
+    context->CopyResource(staging.Get(),texture);
+    D3D11_MAPPED_SUBRESOURCE map{};
+    if(FAILED(context->Map(staging.Get(),0,D3D11_MAP_READ,0,&map)))return false;
+    uint64_t error=0,high=0;
+    const uint64_t count=uint64_t(width)*height;
+    for(UINT y=0;y<height;++y) {
+        auto* actual=static_cast<const uint8_t*>(map.pData)+size_t(y)*map.RowPitch;
+        auto* expected=reference+size_t(y)*stride;
+        for(UINT x=0;x<width;++x,actual+=4,expected+=4) {
+            int worst=std::abs(int(actual[3])-int(expected[3]));
+            for(int c=0;c<3;++c)worst=std::max(worst,std::abs(
+                (int(actual[c])*actual[3]+127)/255-(int(expected[c])*expected[3]+127)/255));
+            error+=worst;if(worst>12)++high;
+        }
+    }
+    context->Unmap(staging.Get(),0);
+    return error<=count*2 && high*1000<=count*5;
+}
+
 inline bool Required() noexcept {
     wchar_t value[3]{};
     return GetEnvironmentVariableW(L"CRYPTICVIDEO_REQUIRE_NATIVE_VECTOR_RASTER",value,3)==1 && value[0]==L'1';

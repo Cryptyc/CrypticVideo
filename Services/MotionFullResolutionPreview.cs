@@ -30,12 +30,15 @@ internal static class MotionFullResolutionPreview
                 settings, recipe.SourceDuration, "motion-inspect"), token).ConfigureAwait(false);
             var frame = Math.Clamp(SequenceTimecode.FrameAt(Math.Max(0, time), child.FrameRate),
                 0L, Math.Max(0, NativeGpuExportService.FrameCount(child) - 1));
+            // Slice on the rational frame lattice. The existing window code
+            // carries original keys, mask clock and fade lead into the slice.
+            child = TimelinePreviewGraph.Slice(child, SequenceTimecode.SecondsAt(frame, child.FrameRate),
+                1 / child.FramesPerSecond);
             var output = new ExportSettings("motion-inspection.png", "png",
                 settings.Width, settings.Height, 1000);
             var graph = TimelineRenderService.BuildPlainFilterGraph(child, output,
                 includeVideo: true, includeAudio: false, transparent: true);
-            graph = graph.TrimEnd().TrimEnd(';') + ";[vout]select='eq(n," +
-                frame.ToString(CultureInfo.InvariantCulture) + ")',format=rgba[inspect]";
+            graph = graph.TrimEnd().TrimEnd(';') + ";[vout]format=rgba[inspect]";
             script = Path.Combine(Path.GetTempPath(), "cv-motion-inspect-" + Guid.NewGuid().ToString("N") + ".ffgraph");
             await File.WriteAllTextAsync(script, graph, token).ConfigureAwait(false);
             using var sources = new NativeGpuExportService.SourceReadLease(child, token);

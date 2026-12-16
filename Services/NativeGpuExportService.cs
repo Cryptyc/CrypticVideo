@@ -586,7 +586,7 @@ internal static class NativeGpuExportService
             }
             if (!resident && !videoSequence.Clips.Any(c => !c.IsAudio && !c.IsStillImage && !c.IsAdjustmentLayer))
                 throw new NotSupportedException("Native export requires at least one video source.");
-            var plan = GpuCompositePlan.Build(videoSequence, media,nativeHdr:hdr, deliveryCanvas: true,
+            var plan = GpuCompositePlan.Build(sequence, media,nativeHdr:hdr, deliveryCanvas: true,
                 deliveryWidth: settings.Width, deliveryHeight: settings.Height);
             if (plan.PreparedByFfmpeg ||
                 !resident && !plan.Layers.Any(l => !l.IsAdjustment && !l.Clip.IsStillImage &&

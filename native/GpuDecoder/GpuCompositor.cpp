@@ -1581,6 +1581,9 @@ class Compositor {
     ComPtr<ID3D11PixelShader> _ps, _maskPs, _stackPs, _deliveryMaskPs, _motionSdrPs;
     bool _residentMotion{};
     std::array<RenderTexture,2> _motionPingpong;
+    RenderTexture _motionBoundary;
+    // Two FP16 intermediates and one explicit 8-bit SDR boundary.
+    static constexpr uint64_t kMotionScratchBytes=192ull*1024*1024;
     int _hdrProfile{};
     bool _deliveryMode{};
     bool _mixedHdrSources{};
@@ -1714,27 +1717,7 @@ class Compositor {
         // Optional vector recipe is part of the exact leased PNG file. If
         // unsupported or a driver rejects Direct2D, keep the established WIC
         // upload path; native delivery still compares against software pixels.
-        if(cvgraphics::Enabled()) {
-            try {
-                auto recipe=cvgraphics::ReadRecipe(path);
-                if(!recipe.empty()) {
-                    const auto w=static_cast<UINT>(source.exportWidth?source.exportWidth:_width);
-                    const auto h=static_cast<UINT>(source.exportHeight?source.exportHeight:_height);
-                    CheckNewScratchBytes(uint64_t(w)*h*24);
-                    auto texture=cvgraphics::Render(_device.Get(),_context.Get(),recipe,w,h);
-                    ComPtr<ID3D11ShaderResourceView> view;
-                    Check(_device->CreateShaderResourceView(texture.Get(),nullptr,&view),
-                        "Cannot sample native vector graphics");
-                    source.texture=std::move(texture);source.view=std::move(view);
-                    return;
-                }
-                if(cvgraphics::Required())throw std::runtime_error("Required vector recipe absent.");
-            } catch(...) {
-                if(cvgraphics::Required())throw;
-                /* optional GPU artwork: ordinary PNG remains authoritative */
-            }
-        }
-        ComPtr<IWICImagingFactory> factory;
+         ComPtr<IWICImagingFactory> factory;
         Check(CoCreateInstance(CLSID_WICImagingFactory,nullptr,
             CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory)),
             "Cannot create Windows PNG imaging factory");
@@ -1773,6 +1756,29 @@ class Compositor {
         Check(converter->CopyPixels(nullptr,stride,
             static_cast<UINT>(pixels.size()),pixels.data()),
             "Cannot upload WIC title image");
+        // Independently compare generated GPU artwork against WIC pixels.
+        // This one-time load qualification is never a per-frame readback.
+        if(cvgraphics::Enabled() && cvgraphics::TrustedArtworkPath(path)) {
+            try {
+                auto recipe=cvgraphics::ReadRecipe(path);
+                if(!recipe.empty()) {
+                    CheckNewScratchBytes(uint64_t(rasterWidth)*rasterHeight*28);
+                    auto texture=cvgraphics::Render(_device.Get(),_context.Get(),recipe,rasterWidth,rasterHeight);
+                    if(!cvgraphics::MatchesReference(_device.Get(),_context.Get(),texture.Get(),
+                        pixels.data(),stride,rasterWidth,rasterHeight))
+                        throw std::runtime_error("GPU vector artwork differs from authoritative PNG.");
+                    ComPtr<ID3D11ShaderResourceView> view;
+                    Check(_device->CreateShaderResourceView(texture.Get(),nullptr,&view),
+                        "Cannot sample qualified native vector graphics");
+                    source.texture=std::move(texture);source.view=std::move(view);
+                    return;
+                }
+                if(cvgraphics::Required())throw std::runtime_error("Required vector recipe absent.");
+            } catch(...) {
+                if(cvgraphics::Required())throw;
+            }
+        } else if(cvgraphics::Required() && cvgraphics::Enabled())
+            throw std::runtime_error("Required vector artwork is not a generated cache file.");
         D3D11_TEXTURE2D_DESC td{};
         td.Width=static_cast<UINT>(rasterWidth);
         td.Height=static_cast<UINT>(rasterHeight);
@@ -2253,6 +2259,16 @@ class Compositor {
         const uint64_t pixels=uint64_t(_width)*_height;
         uint64_t bytes=0;
         for(const auto& target:_pingpong)if(!target.texture)bytes+=pixels*8;
+        if(_residentMotion) {
+            for(const auto& target:_motionPingpong)if(!target.texture)bytes+=pixels*8;
+            if(!_motionBoundary.texture)bytes+=pixels*4;
+            // Reserve separate SDR coverage scratch for child masks.
+            for(int i=0;i<Count();++i)if(times[i]>=0 && _sources[i]->motionRole==1 &&
+                layers[i].operation.y==-2 && layers[i].operation.z>0) {
+                const auto& source=*_sources[i];
+                bytes+=uint64_t(source.exportWidth)*source.exportHeight*4;
+            }
+        }
         bool ordered=false,masked=false;
         for(int i=0;i<Count();++i)if(times[i]>=0) {
             ordered|=layers[i].advancedColour.w>.5f;
@@ -2490,6 +2506,7 @@ class Compositor {
         if(pressure || count==0)DropEffectCache();
         if(pressure || count==0) {
             for(auto& target:_motionPingpong)target=RenderTexture{};
+            _motionBoundary=RenderTexture{};
             for(auto& workspace:_motionDeliveryScratch)workspace=DeliveryScratch{};
         }
         if(_historyView) _historyIdle=0;
@@ -4029,15 +4046,20 @@ public:
     // The ordinary parent Draw samples that texture exactly once. Root
     // checkpoints cannot cross group boundaries, so this path deliberately
     // disables prefix/history reuse until group-aware cache identities exist.
-    void DrawResidentMotion(const LayerConstants* layers,
-        const std::array<bool,kMaxStages>& active,RenderTexture& dest) {
-        const uint64_t groupBytes=uint64_t(_width)*_height*4;
-        if(groupBytes*2>64ull*1024*1024)throw std::runtime_error("Resident motion scratch budget exceeded.");
+    void PrepareResidentMotionTargets() {
+        const uint64_t pixels=uint64_t(_width)*_height;
+        if(pixels*20>kMotionScratchBytes)throw std::runtime_error("Resident motion scratch budget exceeded.");
         uint64_t missing=0;
-        for(const auto& target:_motionPingpong)if(!target.texture)missing+=groupBytes;
+        for(const auto& target:_motionPingpong)if(!target.texture)missing+=pixels*8;
+        if(!_motionBoundary.texture)missing+=pixels*4;
         CheckNewScratchBytes(missing);
         for(auto& target:_motionPingpong)if(!target.texture)
-            InitTarget(target,false,DXGI_FORMAT_B8G8R8A8_UNORM);
+            InitTarget(target,false,DXGI_FORMAT_R16G16B16A16_FLOAT);
+        if(!_motionBoundary.texture)InitTarget(_motionBoundary,false,DXGI_FORMAT_B8G8R8A8_UNORM);
+    }
+
+    void DrawResidentMotion(const LayerConstants* layers,
+        const std::array<bool,kMaxStages>& active,RenderTexture& dest) {
         const FLOAT opaque[]={0,0,0,1},transparent[]={0,0,0,0};
         RenderTexture* root=&_pingpong[0];
         _context->ClearRenderTargetView(root->target.Get(),opaque);
@@ -4063,9 +4085,15 @@ public:
                 std::swap(_deliveryScratch,_motionDeliveryScratch);
                 _hdrProfile=0;_ps=_motionSdrPs;
                 try {
-                    for(int j=first;j<i;++j)if(active[j]) {
+                    int last=-1;
+                    for(int j=first;j<i;++j)if(active[j])last=j;
+                    if(last<0) {
+                        _context->ClearRenderTargetView(_motionBoundary.target.Get(),transparent);
+                        group=&_motionBoundary;
+                    } else for(int j=first;j<=last;++j)if(active[j]) {
                         auto child=layers[j];child.additional.x=0;child.additional.z=0;
-                        auto* next=group==&_motionPingpong[0]?&_motionPingpong[1]:&_motionPingpong[0];
+                        auto* next=j==last?&_motionBoundary:
+                            (group==&_motionPingpong[0]?&_motionPingpong[1]:&_motionPingpong[0]);
                         Draw(*_sources[j],child,*group,*next,nullptr,false);
                         group=next;
                     }
@@ -4648,6 +4676,9 @@ public:
                 for(int k=0;k<scratchNeeded;++k)
                     InitTarget(_pingpong[k],false,_scratchFormat);
             }
+            // Allocate mandatory group resources before submitting any group
+            // shader work, with the same projected device-budget admission.
+            if(_residentMotion && count)PrepareResidentMotionTargets();
             // Gaps do not lock in a precision before allocation has been tested.
             if(count) _scratchFormatChosen=true;
             SampleMemory();
