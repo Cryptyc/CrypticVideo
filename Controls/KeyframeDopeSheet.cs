@@ -43,6 +43,7 @@ internal sealed class KeyframeDopeSheet : Control
     public int SelectionCount => _selected.Count;
     public event Action? EditStarting;
     public event Action? Edited;
+    public Func<bool>? AcceptEdit { get; set; }
     public event Action? EditCompleted;
     public event Action? SelectionChanged;
     public event Action<double>? SeekRequested;
@@ -65,8 +66,8 @@ internal sealed class KeyframeDopeSheet : Control
     {
         if (_clipId != clip?.Id)
         {
+            EndDrag();
             _selected.Clear();
-            _drag = null;
             _clipId = clip?.Id;
             SelectionChanged?.Invoke();
         }
@@ -86,13 +87,31 @@ internal sealed class KeyframeDopeSheet : Control
         InvalidateVisual();
     }
 
+    public int SetSelectedEasing(KeyframeEasing easing)
+    {
+        if (EditedClip is not { } clip || !IsEnabled || _selected.Count == 0) return 0;
+        EditStarting?.Invoke();
+        var changed = InspectorKeyframeWorkflow.SetEasing(clip, _selected, easing);
+        if (changed.Count > 0 && AcceptEdit?.Invoke()==false) changed=Array.Empty<ClipKeyframe>();
+        if (changed.Count > 0)
+        {
+            _selected.Clear();
+            foreach (var key in changed) _selected.Add(key);
+            Edited?.Invoke();
+        }
+        EditCompleted?.Invoke();
+        SelectionChanged?.Invoke();
+        InvalidateVisual();
+        return changed.Count;
+    }
+
     public int RemoveSelected()
     {
-        if (EditedClip is not { } clip || _selected.Count == 0) return 0;
+        if (EditedClip is not { } clip || !IsEnabled || _selected.Count == 0) return 0;
         EditStarting?.Invoke();
         var removed = InspectorKeyframeWorkflow.Remove(clip, _selected);
-        _selected.Clear();
-        if (removed != 0) Edited?.Invoke();
+        if (removed != 0 && AcceptEdit?.Invoke()==false) removed=0;
+        if (removed != 0) { _selected.Clear(); Edited?.Invoke(); }
         EditCompleted?.Invoke();
         SelectionChanged?.Invoke();
         InvalidateVisual();
@@ -244,7 +263,7 @@ internal sealed class KeyframeDopeSheet : Control
     protected override void OnPointerMoved(PointerEventArgs e)
     {
         base.OnPointerMoved(e);
-        if (_drag is null || EditedClip is not { } clip) return;
+        if (_drag is null || EditedClip is not { } clip || _selected.Count == 0 || !IsEnabled) return;
         var width = Math.Max(1, Bounds.Width - LabelWidth - RightMargin);
         var delta = (long)Math.Round((e.GetPosition(this).X - _dragX) /
             width * clip.Duration * FrameRate);
@@ -253,7 +272,7 @@ internal sealed class KeyframeDopeSheet : Control
         var previousEarliest = _selected.Min(key => key.Time);
         var moved = InspectorKeyframeWorkflow.Translate(
             clip, _selected, step, FrameRate);
-        if (moved.Count == 0) return;
+        if (moved.Count == 0 || AcceptEdit?.Invoke()==false) return;
         var actual = (long)Math.Round(
             (moved.Min(key => key.Time) - previousEarliest) * FrameRate,
             MidpointRounding.AwayFromZero);
@@ -293,13 +312,14 @@ internal sealed class KeyframeDopeSheet : Control
     /// snapshot operation. No other lanes or interpolators are touched.</summary>
     private void NudgeSelection(int frames, double valuePercent)
     {
-        if (EditedClip is not { } clip || _selected.Count == 0) return;
+        if (EditedClip is not { } clip || !IsEnabled || _selected.Count == 0) return;
         EditStarting?.Invoke();
         var changed = frames != 0
             ? InspectorKeyframeWorkflow.Translate(clip, _selected,
                 frames, FrameRate)
             : InspectorKeyframeWorkflow.AdjustValues(clip, _selected,
                 valuePercent);
+        if (changed.Count > 0 && AcceptEdit?.Invoke()==false) changed=Array.Empty<ClipKeyframe>();
         if (changed.Count > 0)
         {
             _selected.Clear();

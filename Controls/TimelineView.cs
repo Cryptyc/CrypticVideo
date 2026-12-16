@@ -1265,8 +1265,16 @@ public partial class TimelineView : Control
         if (_gesture == Gesture.Keyframe && _draggingKeyframe is { } keyframe)
         {
             var proposedTime = TimeAt(point.X) - _activeClip.Start;
+            if (Project.LockedTracks[_activeClip.TrackIndex]) return;
+            var before = _activeClip.Keyframes.ToArray();
             var updated = _activeClip.MoveKeyframe(keyframe, proposedTime,
                 keyframe.Value, Project.FrameRate);
+            if (!LinkedAnimationEditing.TryMirror(Project,_activeClip,before))
+            {
+                _activeClip.Keyframes.Clear();_activeClip.Keyframes.AddRange(before);
+                EditRejected?.Invoke("Linked volume key move would collide, leave a clip, or edit a locked track.");
+                return;
+            }
             _draggingKeyframe = updated;
             var moved = updated != keyframe;
             _editChanged |= moved;

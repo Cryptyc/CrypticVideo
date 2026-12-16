@@ -208,8 +208,28 @@ internal static class NativeGpuExportService
             if (clip.VideoFadeOut > 0)
                 Around(clip.Start + (clip.VideoFadeOutAt ??
                     (clip.Duration - clip.VideoFadeOut)) + clip.VideoFadeOut / 2);
-            foreach (var key in clip.Keyframes.Where(k => k.Property != ClipKeyframeProperty.VolumeDb))
-                Around(clip.Start + key.Time);
+            foreach (var lane in clip.Keyframes.Where(k=>k.Property!=ClipKeyframeProperty.VolumeDb).GroupBy(k=>k.Property))
+            {
+                var keys=lane.OrderBy(k=>k.Time).ToArray();
+                foreach(var key in keys)Around(clip.Start+key.Time);
+                for(var i=1;i<keys.Length;i++)
+                {
+                    var left=keys[i-1];var right=keys[i];
+                    if(left.Easing!=KeyframeEasing.Bezier)continue;
+                    var start=Math.Max(0,left.Time);var end=Math.Min(clip.Duration,right.Time);
+                    if(end<=start)continue;
+                    // Compare asymmetric temporal curves inside each
+                    // segment; endpoints alone cannot expose overshoot
+                    // or wrong time inversion.
+                    foreach(var fraction in new[]{.25,.5,.75})
+                        Add(Frame(clip.Start+start+(end-start)*fraction));
+                    foreach(var fraction in ClipKeyframeMath.BezierExtrema(left,right))
+                    {
+                        var time=left.Time+(right.Time-left.Time)*fraction;
+                        if(time>=start&&time<=end)Around(clip.Start+time);
+                    }
+                }
+            }
             foreach(var effect in (clip.SoftwareEffectStack??clip.Effects.EffectStack??Array.Empty<StackEffect>()).Where(e=>e.Enabled))
             {
                 // The proof must cover all effect curves, including short

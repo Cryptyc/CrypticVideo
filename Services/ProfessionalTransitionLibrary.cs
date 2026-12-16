@@ -124,7 +124,7 @@ internal static class ProfessionalTransitionLibrary
     {
         if (clip.IsAudio || (clip.IsAdjustmentLayer &&
             !AllowedOnAdjustmentLayer(kind)) || !Enum.IsDefined(kind) ||
-            !Enum.IsDefined(easing) || !double.IsFinite(seconds) ||
+            !Enum.IsDefined(easing) || easing==KeyframeEasing.Bezier || !double.IsFinite(seconds) ||
             !double.IsFinite(softness) || softness < 0 || softness > .25)
             throw new ArgumentException(
                 "Select an ordinary video or title clip for directional and motion transitions.");

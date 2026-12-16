@@ -577,7 +577,7 @@ internal static partial class ProjectFileService
             clip.VideoTransition = VideoTransitionKind.None;
             Fix("video transition");
         }
-        if (!Enum.IsDefined(clip.VideoTransitionEasing)) { clip.VideoTransitionEasing = KeyframeEasing.Linear; Fix("video transition"); }
+        if (!Enum.IsDefined(clip.VideoTransitionEasing) || clip.VideoTransitionEasing == KeyframeEasing.Bezier) { clip.VideoTransitionEasing = KeyframeEasing.Linear; Fix("video transition"); }
         clip.VideoTransitionSoftness = Fixed(clip.VideoTransitionSoftness, 0, .25, 0, "video transition");
         if (!Enum.IsDefined(clip.AudioTransition)) { clip.AudioTransition = AudioTransitionKind.None; Fix("audio transition"); }
         (clip.VideoFadeIn, clip.VideoFadeOut) = FitFades(clip.VideoFadeIn, clip.VideoFadeOut, clip.Duration, () => Fix("video fades"));

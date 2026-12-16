@@ -382,13 +382,9 @@ public partial class MainWindow
                 return;
             var time = clock.Elapsed.TotalSeconds % template.Duration;
             var factor = strength.Value / 100;
-            double Value(ClipKeyframeProperty property, double basis)
-            {
-                var points = template.Keys.Where(k => k.Property == property)
-                    .OrderBy(k => k.Time).ToArray();
-                var played = ClipKeyframeMath.EvaluateSorted(basis, points, time);
-                return basis + (played - basis) * factor;
-            }
+            var scaled=MotionGraphicsTemplateLibrary.ScaleKeys(template,template.Duration,factor);
+            double Value(ClipKeyframeProperty property, double basis) =>
+                ClipKeyframeMath.EvaluateSorted(basis,scaled.Where(k=>k.Property==property).ToArray(),time);
             var zoom = Value(ClipKeyframeProperty.Zoom, template.Zoom);
             var rotation = Value(ClipKeyframeProperty.Rotation, template.Rotation);
             var x = Value(ClipKeyframeProperty.PositionX, template.PositionX);
@@ -433,10 +429,7 @@ public partial class MainWindow
                     Duration = values.Duration,
                     FadeIn = template.FadeIn * values.Duration / template.Duration,
                     FadeOut = template.FadeOut * values.Duration / template.Duration,
-                    Keys = template.Keys.Select(k => k with
-                    {
-                        Time = k.Time * values.Duration / template.Duration
-                    }).ToArray()
+                    Keys = MotionGraphicsTemplateLibrary.ScaleKeys(template,values.Duration,1)
                 };
                 clock.Restart();
                 Animate();
@@ -696,22 +689,7 @@ public partial class MainWindow
                 var values = Parameters(original);
                 var named = (saveName.Text ?? "").Trim();
                 var group = (saveCategory.Text ?? "").Trim();
-                var scaledKeys = original.Keys.Select(k =>
-                {
-                    var basis = k.Property switch
-                    {
-                        ClipKeyframeProperty.PositionX => original.PositionX,
-                        ClipKeyframeProperty.PositionY => original.PositionY,
-                        ClipKeyframeProperty.Zoom => original.Zoom,
-                        _ => original.Rotation
-                    };
-                    return k with
-                    {
-                        Time = k.Time * values.Duration / original.Duration,
-                        Value = ClipKeyframeMath.ClampValue(k.Property,
-                            basis + (k.Value - basis) * values.Strength)
-                    };
-                }).ToArray();
+                var scaledKeys=MotionGraphicsTemplateLibrary.ScaleKeys(original,values.Duration,values.Strength);
                 var saved = original with
                 {
                     Id = Guid.NewGuid().ToString("N"),

@@ -128,6 +128,7 @@ internal static class TimelineEditValidation
         var old = before.Clips.GroupBy(c => c.Id).ToDictionary(g => g.Key, g => g.First());
         var media = project.Media.Select(m => m.Id).ToHashSet(StringComparer.Ordinal);
         var ids = new HashSet<string>(StringComparer.Ordinal);
+        var live=project.Clips.ToDictionary(c=>c.Id,StringComparer.Ordinal);
         foreach (var clip in after.Clips)
         {
             if (string.IsNullOrWhiteSpace(clip.Id) || !ids.Add(clip.Id))
@@ -138,6 +139,9 @@ internal static class TimelineEditValidation
                 !double.IsFinite(clip.Start + clip.Duration) || !double.IsFinite(clip.SourceIn))
                 throw new InvalidOperationException("Invalid clip timing or track.");
             old.TryGetValue(clip.Id, out var prior);
+            if ((prior is null || prior.KeyframesJson!=clip.KeyframesJson || prior.Duration!=clip.Duration) &&
+                live.TryGetValue(clip.Id,out var model) && !ClipKeyframeMath.ValidKeys(model,model.Keyframes))
+                throw new InvalidOperationException("Invalid clip animation keys or keyframe limit exceeded.");
             if (!string.IsNullOrEmpty(clip.MediaId) && prior?.MediaId != clip.MediaId &&
                 !media.Contains(clip.MediaId))
                 throw new InvalidOperationException("Referenced media is no longer in the project.");

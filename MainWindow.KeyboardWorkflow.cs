@@ -261,9 +261,7 @@ public partial class MainWindow
             _project.PlayheadSeconds - clip.Start), 0, clip.Duration);
         TimelineKeyboardEdit(() =>
         {
-            clip.SetKeyframe(ClipKeyframeProperty.VolumeDb, time,
-                clip.EffectValue(ClipKeyframeProperty.VolumeDb, time));
-            return true;
+            return LinkedAnimationEditing.EditKey(_project,clip,ClipKeyframeProperty.VolumeDb,time);
         }, "Added audio volume keyframe.", "Unable to add volume keyframe.");
     }
 

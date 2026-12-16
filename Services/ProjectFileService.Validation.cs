@@ -424,7 +424,7 @@ internal static partial class ProjectFileService
             return "the clip's VST 3 effect chain has invalid settings";
         if (clip.Grade is not null && !ColorGrade.IsValid(clip.Grade)) return "its colour grade is invalid";
         if (clip.IsAudio && clip.Grade is { IsNeutral: false }) return "it is an audio clip with a colour grade";
-        if (!Enum.IsDefined(clip.VideoTransition) || !Enum.IsDefined(clip.VideoTransitionEasing) ||
+        if (!Enum.IsDefined(clip.VideoTransition) || !Enum.IsDefined(clip.VideoTransitionEasing) || clip.VideoTransitionEasing == KeyframeEasing.Bezier ||
             !double.IsFinite(clip.VideoTransitionSoftness) || clip.VideoTransitionSoftness is < 0 or > .25)
             return "its video transition is invalid";
         if (clip.IsAdjustmentLayer &&
@@ -492,9 +492,9 @@ internal static partial class ProjectFileService
         return range.Minimum >= -.02 && range.Maximum <= asset.DurationSeconds + .05;
     }
 
-    // 240 buckets/s separates distinct frames at every supported rate (≤60 fps).
+    // Subframe trim boundaries use the same identity as the live model.
     private static (ClipKeyframeProperty, long) KeyframeSlot(KeyframeEntry keyframe) =>
-        (keyframe.Property, (long)Math.Round(keyframe.Time * 240));
+        (keyframe.Property, ClipKeyframeMath.TimeSlot(keyframe.Time));
 
     private static string? KeyframeProblem(ClipEntry clip, KeyframeEntry? keyframe)
     {
@@ -511,6 +511,9 @@ internal static partial class ProjectFileService
             _ => false
         };
         if (!Enum.IsDefined(keyframe.Property) || !Enum.IsDefined(keyframe.Easing) ||
+            !ClipKeyframeMath.ValidTimeControls(keyframe.BezierTimeOut, keyframe.BezierTimeIn) ||
+            !double.IsFinite(keyframe.BezierOut) || keyframe.BezierOut is < -1 or > 1 ||
+            !double.IsFinite(keyframe.BezierIn) || keyframe.BezierIn is < -1 or > 1 ||
             (clip.IsAdjustmentLayer && keyframe.Property != ClipKeyframeProperty.AdjustmentStrength) ||
             !double.IsFinite(keyframe.Time) ||
             keyframe.Time < 0 || keyframe.Time > clip.Duration + 1e-6 ||

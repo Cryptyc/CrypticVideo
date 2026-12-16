@@ -12,7 +12,7 @@ namespace CrypticVideo.Services;
 internal static partial class ProjectFileService
 {
     public const string Extension = ".crypticvideo";
-    public const int CurrentVersion = 28;
+    public const int CurrentVersion = 29;
     internal const long MaximumProjectBytes = 32L * 1024 * 1024;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -184,7 +184,9 @@ internal static partial class ProjectFileService
         Title = c.Title,
         Keyframes = c.Keyframes.Select(k => new KeyframeEntry
         {
-            Property = k.Property, Time = k.Time, Value = k.Value, Easing = k.Easing
+            Property = k.Property, Time = k.Time, Value = k.Value, Easing = k.Easing,
+            BezierOut = k.BezierOut, BezierIn = k.BezierIn,
+            BezierTimeOut = k.BezierTimeOut, BezierTimeIn = k.BezierTimeIn
         }).ToList()
     };
 
@@ -469,7 +471,9 @@ internal static partial class ProjectFileService
         };
         clip.CaptionWords.AddRange(item.CaptionWords ?? new List<CaptionWordTiming>());
         clip.Keyframes.AddRange((item.Keyframes ?? new()).Select(k =>
-            new ClipKeyframe(k.Property, k.Time, k.Value, k.Easing)));
+            new ClipKeyframe(k.Property, k.Time, k.Value, k.Easing)
+            { BezierOut = k.BezierOut, BezierIn = k.BezierIn,
+              BezierTimeOut = k.BezierTimeOut, BezierTimeIn = k.BezierTimeIn }));
         clip.Masks.AddRange(item.Masks ?? new List<ClipMask>());
         clip.EffectStack.AddRange((item.EffectStack ?? new List<StackEffect>()).Select(
             effect => effect with { Grade = AbsoluteGrade(effect.Grade, directory) }));
@@ -632,4 +636,8 @@ internal sealed class KeyframeEntry
     public double Time { get; set; }
     public double Value { get; set; }
     public KeyframeEasing Easing { get; set; } = KeyframeEasing.Linear;
+    public double BezierOut { get; set; }
+    public double BezierIn { get; set; }
+    public double BezierTimeOut { get; set; } = 1.0 / 3;
+    public double BezierTimeIn { get; set; } = 2.0 / 3;
 }

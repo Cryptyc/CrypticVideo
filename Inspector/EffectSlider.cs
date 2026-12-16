@@ -243,30 +243,39 @@ internal sealed class EffectSlider : UserControl
                 clip.Keyframes.Any(k => k.Property == p);
             var time = ClipTime(host.Project, clip);
 
+            var volumeTargets = title == "Volume" ? LinkedAnimationEditing.Targets(host.Project,clip) : new[] {clip};
+            if(title=="Volume")animated=volumeTargets.Any(c=>c.Keyframes.Any(k=>k.Property==ClipKeyframeProperty.VolumeDb));
+            if (volumeTargets.Any(c => host.Project.LockedTracks[c.TrackIndex] ||
+                (animated && (host.Project.PlayheadSeconds < c.Start || host.Project.PlayheadSeconds > c.Start+c.Duration)))) return;
+
             // Always deliver explicit user commands to the clip, including
             // Reset at a value the model already holds. A second Reset must
             // be able to invalidate an out-of-date preview, not be dropped
             // by a model/slider equality check. Undo snapshots already
             // discard unchanged states.
             host.BeginEffectEdit();
-            if (property is ClipKeyframeProperty.Rotation or
+            if(title=="Volume" && animated)
+            {
+                if(!LinkedAnimationEditing.SetVolume(host.Project,clip,time,value))
+                {host.SetStatus("Linked volume key edit rejected.");return;}
+            }
+            else if (property is ClipKeyframeProperty.Rotation or
                 ClipKeyframeProperty.Zoom or ClipKeyframeProperty.PositionX or
                 ClipKeyframeProperty.PositionY)
-                ClipTransformEditing.Set(clip, property.Value, time, value);
+            {
+                if(!ClipTransformEditing.Set(clip,property.Value,time,value))
+                {host.SetStatus("Transform key edit rejected.");host.ClipChanged(clip);return;}
+            }
             else if (animated && property is { } key)
-                clip.SetKeyframe(key, time, value);
+            {
+                var plan=ClipKeyframeMath.PlanKeyEdit(clip,key,time,value);
+                if(plan is null){host.SetStatus("Animation key edit rejected.");host.ClipChanged(clip);return;}
+                ClipKeyframeMath.ApplyKeyPlan(clip,plan);
+            }
             else
                 write(clip, value);
 
-            if (title == "Volume" && !string.IsNullOrEmpty(clip.LinkGroupId))
-            {
-                foreach (var linked in TimelineEditing.WithLinkedClips(host.Project, new[] { clip.Id }))
-                {
-                    if (linked.Id == clip.Id) continue;
-                    if (animated) linked.SetKeyframe(ClipKeyframeProperty.VolumeDb, time, value);
-                    else linked.VolumeDb = value;
-                }
-            }
+            if(title=="Volume"&&!animated)foreach(var linked in volumeTargets)linked.VolumeDb=value;
             host.MarkDirty();
             host.ClipChanged(clip);
         };

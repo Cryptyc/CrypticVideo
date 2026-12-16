@@ -26,7 +26,7 @@ public partial class MainWindow
     // Native child HWNDs cannot be composited with Avalonia editor overlays.
     // Return to the ordinary viewer before interactive comparison or editing.
     private bool HdrViewerToolsCompatible() =>
-        !_viewerBypassEffects && !_viewerTransformEnabled && !_viewerGuidesEnabled &&
+        !_viewerBypassEffects && !_viewerTransformEnabled && !_viewerMotionPathEnabled && !_viewerGuidesEnabled &&
         _professionalGuide == ViewerGuideMode.Off &&
         _professionalSignal == ViewerSignalMode.Clean &&
         (_viewerComparison?.Mode ?? ViewerComparisonMode.After) == ViewerComparisonMode.After &&

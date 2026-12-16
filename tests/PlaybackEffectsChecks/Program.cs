@@ -15,6 +15,17 @@ if (NativeExportWorker.IsMode(args))
     return;
 }
 
+CrypticVideo.Tests.AdvancedKeyframeChecks.Contracts();
+if (args.Length > 0 && args[0] == "--advanced-keyframe-smoke")
+{
+    try
+    {
+        if (args.Length != 2) throw new ArgumentException("Usage: --advanced-keyframe-smoke <ffmpeg executable>");
+        await CrypticVideo.Tests.AdvancedKeyframeChecks.PixelsAsync(args[1]);
+    }
+    catch (Exception ex) { Console.Error.WriteLine(ex); Environment.ExitCode = 1; }
+    return;
+}
 CrypticVideo.Tests.SecondaryColourChecks.Contracts();
 if (args.Length > 0 && args[0] == "--secondary-colour-smoke")
 {

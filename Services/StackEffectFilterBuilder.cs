@@ -56,11 +56,14 @@ internal static class StackEffectFilterBuilder
             var clock = timeOffset == 0 ? "T" : $"(T+{N(timeOffset)})";
             var position = StackEffectAutomation.Curve(effect, clock);
             var fraction = $"(({position}-{N(minimum)})/{N(maximum - minimum)})";
+            var custom=keys.Any(k=>k.Easing==KeyframeEasing.Bezier);
+            var blend=custom?$"A+(B-A)*({ClipEffectFilterBuilder.CachePerFrame(fraction,"T")})":
+                $"A*(1-({fraction}))+B*({fraction})";
             filters += $",split=2[fxLow{name}][fxHigh{name}];" +
                 $"[fxLow{name}]null{low}[fxLowReady{name}];" +
                 $"[fxHigh{name}]null{high}[fxHighReady{name}];" +
                 $"[fxLowReady{name}][fxHighReady{name}]" +
-                $"blend=all_expr='A*(1-({fraction}))+B*({fraction})'[fxMixed{name}];" +
+                $"blend=all_expr='{blend}'[fxMixed{name}];" +
                 $"[fxMixed{name}]null";
             index++;
         }
@@ -84,10 +87,13 @@ internal static class StackEffectFilterBuilder
             var high=StackEffectAutomation.WithValue(item,slot,max);
             var curve=StackEffectAutomation.Curve(effect,clock,slot);
             var fraction=$"(({curve}-{N(min)})/{N(max-min)})";
+            var custom=keys.Any(k=>k.Easing==KeyframeEasing.Bezier);
+            var blend=custom?$"A+(B-A)*({ClipEffectFilterBuilder.CachePerFrame(fraction,"T")})":
+                $"A*(1-({fraction}))+B*({fraction})";
             return $",split=2[pa{label}lo][pa{label}hi];"+
                 $"[pa{label}lo]null{Build(low,slot+1,label+"l")}[pa{label}lr];"+
                 $"[pa{label}hi]null{Build(high,slot+1,label+"h")}[pa{label}hr];"+
-                $"[pa{label}lr][pa{label}hr]blend=all_expr='A*(1-({fraction}))+B*({fraction})'[pa{label}out];[pa{label}out]null";
+                $"[pa{label}lr][pa{label}hr]blend=all_expr='{blend}'[pa{label}out];[pa{label}out]null";
         }
         return Build(effect,0,name);
     }

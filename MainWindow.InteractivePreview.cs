@@ -17,6 +17,8 @@ namespace CrypticVideo;
 public partial class MainWindow
 {
     private ViewerTransformOverlay? _viewerTransform;
+    private KeyframeMotionPath? _viewerMotionPath;
+    private bool _viewerMotionPathEnabled;
     private ViewerComparisonOverlay? _viewerComparison;
     private Button? _viewerTransformButton, _viewerGuidesButton,
         _viewerSnapButton, _viewerComparisonButton,
@@ -57,6 +59,19 @@ public partial class MainWindow
             "Drag inside the clip to move it, corner handles to zoom, or the " +
             "round handle to rotate. Shift bypasses snapping.",
             ToggleViewerTransform);
+        Tool("Motion path", "Toggle interactive position path. Use + Transform keys to add synchronized X/Y points.", () =>
+        {
+            _viewerMotionPathEnabled = !_viewerMotionPathEnabled;
+            if (_viewerMotionPathEnabled)
+            {
+                _viewerTransformEnabled = false;
+                if (_keyColorPicker?.Active == true) CancelKeyColorPicker();
+            }
+            UpdateViewerTransformOverlay();
+            UpdateViewerToolButtons();
+            if(_viewerMotionPathEnabled)SeekTo(_project.PlayheadSeconds);
+            SetStatus(_viewerMotionPathEnabled ? "Motion path enabled." : "Motion path hidden.");
+        });
         Tool("+ Transform keys",
             "Create Rotation, Zoom, Position X and Position Y keyframes at " +
             "the playhead; handles then edit the keyed values.",
@@ -172,6 +187,21 @@ public partial class MainWindow
             _viewerPreviewFeedback.Text = status;
     }
 
+    private void ConfigureViewerMotionPath()
+    {
+        if (_viewerMotionPath is not { } path) return;
+        path.SeekRequested += SeekTo;
+        path.EditStarting += () => { PausePlayback(); BeginEdit(); };
+        path.Edited += () =>
+        {
+            if (SelectedClip() is not { } clip) return;
+            MarkLiveTimelineDirty();
+            _inspector?.Keyframes.InvalidateCurve();
+            QueueEffectRefresh(clip);
+        };
+        path.EditCompleted += () => { CommitEdit(); UpdateInspector(); };
+    }
+
     private void ConfigureViewerTransform()
     {
         if (_viewerTransform is null) return;
@@ -193,21 +223,15 @@ public partial class MainWindow
                   _project.PlayheadSeconds < clip.Start + clip.Duration))
                 return;
             var localTime = ClipRelativeTime(clip);
-            void Apply(ClipKeyframeProperty property, double value) =>
-                ClipTransformEditing.Set(clip, property, localTime, value);
-            switch (action)
+            var accepted=action switch
             {
-                case ViewerTransformAction.Move:
-                    Apply(ClipKeyframeProperty.PositionX, values.PositionX);
-                    Apply(ClipKeyframeProperty.PositionY, values.PositionY);
-                    break;
-                case ViewerTransformAction.Scale:
-                    Apply(ClipKeyframeProperty.Zoom, values.Zoom);
-                    break;
-                case ViewerTransformAction.Rotate:
-                    Apply(ClipKeyframeProperty.Rotation, values.Rotation);
-                    break;
-            }
+                ViewerTransformAction.Move=>ClipTransformEditing.SetMany(clip,localTime,
+                    (ClipKeyframeProperty.PositionX,values.PositionX),(ClipKeyframeProperty.PositionY,values.PositionY)),
+                ViewerTransformAction.Scale=>ClipTransformEditing.Set(clip,ClipKeyframeProperty.Zoom,localTime,values.Zoom),
+                ViewerTransformAction.Rotate=>ClipTransformEditing.Set(clip,ClipKeyframeProperty.Rotation,localTime,values.Rotation),
+                _=>false
+            };
+            if(!accepted){SetStatus("Transform edit rejected: animation key limit or invalid values.");return;}
             MarkLiveTimelineDirty();
             _inspector?.Keyframes.InvalidateCurve();
             QueueEffectRefresh(clip);
@@ -231,6 +255,7 @@ public partial class MainWindow
             if (_keyColorPicker?.Active == true) CancelKeyColorPicker();
         }
         _viewerTransformEnabled = !_viewerTransformEnabled;
+        if (_viewerTransformEnabled) _viewerMotionPathEnabled = false;
         UpdateViewerTransformOverlay();
         UpdateViewerToolButtons();
     }
@@ -241,12 +266,17 @@ public partial class MainWindow
         if (!CanEditViewerTransform(clip)) return;
         var time = ClipRelativeTime(clip!);
         BeginEdit();
+        var before=clip!.Keyframes.ToArray();
         foreach (var property in new[]
         {
             ClipKeyframeProperty.Rotation, ClipKeyframeProperty.Zoom,
             ClipKeyframeProperty.PositionX, ClipKeyframeProperty.PositionY
         })
-            clip!.SetKeyframe(property, time, clip.EffectValue(property, time));
+            if(!ClipKeyframeMath.InsertEvaluated(clip,property,time))
+            {
+                clip.Keyframes.Clear();clip.Keyframes.AddRange(before);
+                CommitEdit();SetStatus("Cannot add all transform keys within the animation limit.");return;
+            }
         CommitEdit();
         QueueEffectRefresh(clip!);
         UpdateInspector();
@@ -259,11 +289,10 @@ public partial class MainWindow
         if (!CanEditViewerTransform(clip)) return;
         var time = ClipRelativeTime(clip!);
         BeginEdit();
-        ClipTransformEditing.Set(clip!, ClipKeyframeProperty.Rotation, time, 0);
-        ClipTransformEditing.Set(clip!, ClipKeyframeProperty.Zoom, time, 1);
-        ClipTransformEditing.Set(clip!, ClipKeyframeProperty.PositionX, time, 0);
-        ClipTransformEditing.Set(clip!, ClipKeyframeProperty.PositionY, time, 0);
+        var accepted=ClipTransformEditing.SetMany(clip!,time,(ClipKeyframeProperty.Rotation,0),
+            (ClipKeyframeProperty.Zoom,1),(ClipKeyframeProperty.PositionX,0),(ClipKeyframeProperty.PositionY,0));
         CommitEdit();
+        if(!accepted){SetStatus("Transform reset rejected: animation key limit.");return;}
         QueueEffectRefresh(clip!);
         UpdateInspector();
         SetStatus("Reset selected clip transform at playhead (undoable).");
@@ -310,9 +339,21 @@ public partial class MainWindow
             _project.PlayheadSeconds < clip.Start + clip.Duration &&
             !_project.LockedTracks[clip.TrackIndex] &&
             _keyColorPicker?.Active != true);
+        if (_viewerMotionPath is { } path)
+        {
+            var visible = _viewerMotionPathEnabled && !_viewerTransformEnabled &&
+                _keyColorPicker?.Active != true && clip is { IsAudio: false, IsAdjustmentLayer: false };
+            if (!visible || (clip is not null && _project.LockedTracks[clip.TrackIndex])) path.FinishGesture();
+            path.IsVisible = visible;
+            path.IsHitTestVisible = visible && clip is not null && !_project.LockedTracks[clip.TrackIndex];
+            path.CanvasAspect = aspect;
+            path.PositionWidth = positionSpace.Width;
+            path.PositionHeight = positionSpace.Height;
+            path.Show(visible ? clip : null, _project.PlayheadSeconds);
+        }
         if (_maskOverlay is not null)
             _maskOverlay.IsHitTestVisible =
-                !_viewerTransformEnabled && _keyColorPicker?.Active != true &&
+                !_viewerTransformEnabled && !_viewerMotionPathEnabled && _keyColorPicker?.Active != true &&
                 _maskOverlay.Editable;
         RefreshViewerComparisonValidity();
     }
@@ -352,6 +393,7 @@ public partial class MainWindow
         if (currentRevision)
         {
             var clip = SelectedClip();
+            if (_viewerMotionPath?.IsVisible == true) _viewerMotionPath.Show(clip, frameTime);
             var localTime = clip is null ? 0 :
                 Math.Clamp(SequenceTimecode.SnapSeconds(
                     Math.Max(0, frameTime - clip.Start),

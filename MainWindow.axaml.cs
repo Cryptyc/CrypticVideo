@@ -1647,6 +1647,9 @@ public partial class MainWindow : Window
         _viewerTransform = new ViewerTransformOverlay { IsHitTestVisible = false };
         ConfigureViewerTransform();
         previewSurface.Children.Add(_viewerTransform);
+        _viewerMotionPath = new KeyframeMotionPath(viewer: true) { IsVisible = false, IsHitTestVisible = false };
+        ConfigureViewerMotionPath();
+        previewSurface.Children.Add(_viewerMotionPath);
         _maskOverlay = new MaskOverlay();
         ConfigureMaskOverlay();
         previewSurface.Children.Add(_maskOverlay);

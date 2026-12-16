@@ -537,13 +537,23 @@ public enum KeyframeEasing
     EaseIn,
     EaseOut,
     EaseInOut,
-    Hold
+    Hold,
+    Bezier
 }
 
 /// <summary>Time in seconds relative to the start of the timeline clip.</summary>
 public sealed record ClipKeyframe(
     ClipKeyframeProperty Property, double Time, double Value,
-    KeyframeEasing Easing = KeyframeEasing.Linear);
+    KeyframeEasing Easing = KeyframeEasing.Linear)
+{
+    // Outgoing segment control values relative to its two endpoints, as
+    // fractions of the property's range. Time controls are normalized and
+    // ordered along the segment, defaulting to 1/3 and 2/3.
+    public double BezierOut { get; init; }
+    public double BezierIn { get; init; }
+    public double BezierTimeOut { get; init; } = 1.0 / 3;
+    public double BezierTimeIn { get; init; } = 2.0 / 3;
+}
 
 /// <summary>A media angle aligned to a shared multicam time base.</summary>
 public enum MulticamSyncMethod { Manual, EmbeddedTimecode, AudioWaveform }
@@ -706,14 +716,9 @@ public sealed class TimelineClip
     public void SetKeyframe(ClipKeyframeProperty property, double time, double value,
         KeyframeEasing? easing = null)
     {
-        time = Math.Clamp(time, 0, Duration);
-        var existing = Keyframes.FirstOrDefault(k => k.Property == property &&
-            Math.Abs(k.Time - time) <= 1e-6);
-        if (existing is not null) Keyframes.Remove(existing);
-        Keyframes.Add(new ClipKeyframe(property, time,
-            ClipKeyframeMath.ClampValue(property, value),
-            easing ?? existing?.Easing ?? KeyframeEasing.Linear));
-        Keyframes.Sort((a, b) => a.Time.CompareTo(b.Time));
+        var plan=ClipKeyframeMath.PlanKeyEdit(this,property,Math.Clamp(time,0,Duration),value,easing);
+        if(plan is null)throw new InvalidOperationException("Invalid keyframe or animation key limit exceeded.");
+        ClipKeyframeMath.ApplyKeyPlan(this,plan);
     }
 
     /// <summary>Moves one point without crossing another keyframe of the
@@ -729,9 +734,17 @@ public sealed class TimelineClip
         var next = neighbours.FirstOrDefault(k => k.Time > point.Time);
         var minimum = previous is null ? 0 : previous.Time + frame;
         var maximum = next is null ? Duration : next.Time - frame;
-        var time = Math.Round(Math.Clamp(newTime, minimum, Math.Max(minimum, maximum)) *
-            framesPerSecond) / framesPerSecond;
-        time = Math.Clamp(time, minimum, Math.Max(minimum, maximum));
+        // Trimmed subframe neighbours can be closer than one sequence
+        // frame. A value-only edit must never push the key past a neighbour.
+        var time = point.Time;
+        if(minimum<=maximum && double.IsFinite(newTime))
+        {
+            var snapped=Math.Round(newTime*framesPerSecond)/framesPerSecond;
+            time=Math.Clamp(snapped,minimum,maximum);
+            if(previous is not null && ClipKeyframeMath.TimeSlot(time)<=ClipKeyframeMath.TimeSlot(previous.Time) ||
+                next is not null && ClipKeyframeMath.TimeSlot(time)>=ClipKeyframeMath.TimeSlot(next.Time))
+                time=point.Time;
+        }
         var moved = point with
         {
             Time = time,
@@ -744,7 +757,7 @@ public sealed class TimelineClip
     }
 
     public bool RemoveKeyframe(ClipKeyframeProperty property, double time) =>
-        Keyframes.RemoveAll(k => k.Property == property && Math.Abs(k.Time - time) <= 1e-6) > 0;
+        Keyframes.RemoveAll(k => ClipKeyframeMath.SameKey(k,property,time)) > 0;
 
     public ClipEffects GetEffects() => new(RotationDegrees, Zoom, PositionX, PositionY,
         VolumeDb, EffectPreset, Opacity, Grade, EffectStack.ToArray(),

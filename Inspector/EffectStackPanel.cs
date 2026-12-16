@@ -584,20 +584,7 @@ internal sealed class EffectStackPanel : UserControl
         {
             if (_host.SelectedClip is null) return item;
             var at = PlayheadInSelection();
-            var frameRate = _host.Project.FrameRate;
-            var existing = item.AmountKeys ?? Array.Empty<StackAmountKeyframe>();
-            // A baseline makes the first late keyframe a deliberate
-            // transition instead of retroactively changing all frames.
-            var seed = existing.Count == 0 && at > 1d / frameRate
-                ? new[] { new StackAmountKeyframe(0, item.Amount) }
-                : existing.ToArray();
-            return item with
-            {
-                AmountEndpoints = null,
-                AmountKeys = StackEffectAutomation.Set(
-                    item with { AmountKeys = seed }, at,
-                    StackEffectAutomation.Evaluate(item, at), frameRate)
-            };
+            return StackEffectAutomation.InsertEvaluated(item,0,at,_host.Project.FrameRate);
         });
         removeKey.Click += (_, _) => Change(id, item =>
         {
@@ -618,6 +605,7 @@ internal sealed class EffectStackPanel : UserControl
         keysRow.Children.Add(removeKey);
         keysRow.Children.Add(keySummary);
         controls.Children.Add(keysRow);
+        AddCurveControls(controls,effect,0,editable);
         if (amountKeys.Count > 0)
             controls.Children.Add(new TextBlock
             {
@@ -695,12 +683,7 @@ internal sealed class EffectStackPanel : UserControl
             add.Click+=(_,_)=>Change(effect.Id,item=> {
                 if(_host.SelectedClip is null)return item;
                 var at=PlayheadInSelection(); var fps=_host.Project.FrameRate;
-                var existing=StackEffectAutomation.Keys(item,slot) ?? Array.Empty<StackAmountKeyframe>();
-                if(existing.Count==0 && at>1d/fps)
-                    existing=new[]{new StackAmountKeyframe(0,StackEffectAutomation.BaseValue(item,slot))};
-                var seeded=StackEffectAutomation.WithKeys(item,slot,existing);
-                return StackEffectAutomation.WithKeys(item,slot,StackEffectAutomation.Set(seeded,at,
-                    StackEffectAutomation.Evaluate(item,at,slot),fps,slot));
+                return StackEffectAutomation.InsertEvaluated(item,slot,at,fps);
             });
             remove.Click+=(_,_)=>Change(effect.Id,item=> {
                 if(_host.SelectedClip is null)return item;
@@ -714,7 +697,64 @@ internal sealed class EffectStackPanel : UserControl
             keyRow.Children.Add(new TextBlock { Text=$"{keys.Count} key(s)",FontSize=10,
                 VerticalAlignment=VerticalAlignment.Center, Foreground=Brush.Parse("#B5D6F4") });
             controls.Children.Add(keyRow);
+            AddCurveControls(controls,effect,slot,editable);
         }
+    }
+
+    private void AddCurveControls(StackPanel controls,StackEffect effect,int slot,bool editable)
+    {
+        var keys=StackEffectAutomation.Keys(effect,slot);
+        if(keys is null || keys.Count<2) return;
+        var segments=keys.Take(keys.Count-1).ToArray();
+        var segment=new ComboBox { ItemsSource=segments.Select((k,i)=>
+            $"{k.Time:0.###}s → {keys[i+1].Time:0.###}s").ToArray(), SelectedIndex=0,
+            IsEnabled=editable, HorizontalAlignment=HorizontalAlignment.Stretch };
+        var mode=new ComboBox { ItemsSource=new[]{"Linear","Ease in","Ease out","Ease in + out","Hold","Custom cubic"},
+            IsEnabled=editable, HorizontalAlignment=HorizontalAlignment.Stretch };
+        var first=new Slider { Minimum=0, Maximum=1, TickFrequency=.01,IsEnabled=editable };
+        var second=new Slider { Minimum=0, Maximum=1, TickFrequency=.01,IsEnabled=editable };
+        var summary=new TextBlock { FontSize=10,Foreground=EditorTheme.Secondary };
+        var graph=new CrypticVideo.Controls.EffectCurvePreview();
+        void SyncGraph()
+        {
+            if(mode.SelectedIndex<0)return;
+            summary.Text=$"Control values: {first.Value:0.00} / {second.Value:0.00}";
+            graph.Show((KeyframeEasing)mode.SelectedIndex,first.Value,second.Value);
+        }
+        bool syncing=false;
+        void ShowSegment()
+        {
+            if(segment.SelectedIndex<0)return;
+            var k=segments[segment.SelectedIndex];
+            syncing=true;
+            mode.SelectedIndex=(int)k.Easing;
+            first.Value=k.CurveOut;second.Value=k.CurveIn;
+            syncing=false;
+            SyncGraph();
+        }
+        segment.SelectionChanged+=(_,_)=>ShowSegment();
+        mode.SelectionChanged+=(_,_)=>{if(!syncing)SyncGraph();};
+        first.ValueChanged+=(_,_)=>{if(syncing)return;if(first.Value>second.Value)second.Value=first.Value;SyncGraph();};
+        second.ValueChanged+=(_,_)=>{if(syncing)return;if(second.Value<first.Value)first.Value=second.Value;SyncGraph();};
+        graph.Edited+=(outValue,inValue)=>
+        {
+            syncing=true;mode.SelectedIndex=(int)KeyframeEasing.Bezier;first.Value=outValue;second.Value=inValue;syncing=false;SyncGraph();
+        };
+        graph.IsEnabled=editable;
+        var seek=new Button { Content="Seek to segment",IsEnabled=editable };
+        seek.Click+=(_,_)=>{if(_host.SelectedClip is { } clip && segment.SelectedIndex>=0)
+            _host.SeekTo(clip.Start+segments[segment.SelectedIndex].Time);};
+        var apply=new Button { Content="Apply curve", IsEnabled=editable };
+        apply.Click+=(_,_)=>{if(segment.SelectedIndex>=0 && mode.SelectedIndex>=0)
+            Change(effect.Id,item=>StackEffectAutomation.SetCurve(item,slot,segments[segment.SelectedIndex].Time,
+                (KeyframeEasing)mode.SelectedIndex,first.Value,second.Value));};
+        var panel=new StackPanel {Spacing=4};
+        panel.Children.Add(segment);panel.Children.Add(mode);panel.Children.Add(graph);
+        panel.Children.Add(new TextBlock {Text="Outgoing control",FontSize=10});panel.Children.Add(first);
+        panel.Children.Add(new TextBlock {Text="Incoming control",FontSize=10});panel.Children.Add(second);
+        panel.Children.Add(summary);panel.Children.Add(seek);panel.Children.Add(apply);
+        controls.Children.Add(new Expander {Header="Edit parameter curve",Content=panel,IsExpanded=false});
+        ShowSegment();
     }
 
     private static string DisplayValue(double amount, string unit) =>
