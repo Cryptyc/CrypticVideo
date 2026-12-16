@@ -57,7 +57,7 @@ public partial class MainWindow
 
     private bool TryApplyGpuLiveEdit()
     {
-        if (_playingRequested && _surroundMonitoring) return false;
+        if (_playingRequested && (_surroundMonitoring || _exportReferenceMonitoring)) return false;
         var planStart = Stopwatch.GetTimestamp();
         var surface = _gpuCompositeSurface;
         var previous = _gpuCompositePlan;

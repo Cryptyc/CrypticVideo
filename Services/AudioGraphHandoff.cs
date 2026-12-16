@@ -248,6 +248,7 @@ internal sealed class AudioGraphHandoff : IAsyncDisposable
     }
     public IWaveProvider Provider => _switch;
     internal BusPeak[]? ReadBusPeaks() => _switch.Active.Output.ReadBusPeaks();
+    internal void PublishPerformance() => _switch.Active.Output.PublishPerformance();
     public double QueueMs => _switch.QueueMs;
     public long UnderrunFrames => _switch.UnderrunFrames;
     internal const string RestartPrefix = "Audio graph restart required: ";

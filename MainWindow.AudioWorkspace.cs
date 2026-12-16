@@ -15,6 +15,7 @@ public partial class MainWindow
     private bool _audioWorkspaceVisible;
     private bool _surroundMonitoring;
     private bool _fullAudioHistory;
+    private bool _exportReferenceMonitoring;
     private TextBlock? _surroundMeter;
     private int _selectedAudioTrack = 4;
     private int _automationMode;
@@ -104,6 +105,17 @@ public partial class MainWindow
                 : "Fast bounded audio seek preroll selected.");
         };
         stack.Children.Add(history);
+        var reference = new CheckBox { Content = "Export-reference monitor (full graph, slower startup)", IsChecked = _exportReferenceMonitoring };
+        reference.IsCheckedChanged += (_, _) =>
+        {
+            var enabled = reference.IsChecked == true;
+            if (enabled == _exportReferenceMonitoring) return;
+            if (_playingRequested) PausePlayback();
+            _exportReferenceMonitoring = enabled;
+            SetStatus(enabled ? "Monitor the full export audio graph from sequence zero. Limited to small graphs; trim loops use ordinary playback."
+                : "Ordinary audio preview selected.");
+        };
+        stack.Children.Add(reference);
         stack.Children.Add(SectionTitle("EXISTING EQ · COMPRESSION · NOISE REDUCTION"));
         stack.Children.Add(new TextBlock
         {

@@ -168,6 +168,22 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
 
     public WaveFormat WaveFormat { get; }
     public long UnderrunFrames => Interlocked.Read(ref _underruns);
+    private long _stripTicks, _masterTicks, _profileFrames, _profileBlocks;
+
+    // Drain timings from the video/telemetry thread. The callback never
+    // touches the profiler's dictionaries, locks or sample queues.
+    internal void PublishPerformance()
+    {
+        var frames = Interlocked.Exchange(ref _profileFrames, 0);
+        var blocks = Interlocked.Exchange(ref _profileBlocks, 0);
+        var strips = Interlocked.Exchange(ref _stripTicks, 0);
+        var master = Interlocked.Exchange(ref _masterTicks, 0);
+        if (frames <= 0 || blocks <= 0) return;
+        var ms = 1000d / System.Diagnostics.Stopwatch.Frequency;
+        RendererProfiler.Observe("Audio track DSP ms per block", strips * ms / blocks);
+        RendererProfiler.Observe("Audio routing/master DSP ms per block", master * ms / blocks);
+        RendererProfiler.Observe("Audio managed processing ms per second of PCM", (strips + master) * ms * RealtimeAudioMix.Rate / frames);
+    }
 
     public RealtimeAudioOutputProvider(BufferedWaveProvider[] buffers,
         RealtimeAudioMix? mix, double origin, double end, StreamBusMeters? streamMeters = null)
@@ -290,9 +306,12 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
         _previous = parameters;
         if (parameters.Routing is { } routing) _busMixer!.Publish(routing);
         for (var track = 0; track < _dsp.Length; track++) _dsp[track].Set(parameters.Dsp[track]);
+        var profile = RendererProfiler.Enabled;
+        long stripTicks = 0, masterTicks = 0, blocks = 0;
         for (var done = 0; done < inputFrames;)
         {
             var n = Math.Min(BlockFrames, inputFrames - done);
+            var stamp = profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
              for (var track = 0; track < _buffers.Length; track++)
             {
                 var read = _buffers[track].Read(_scratch, 0, n * 8);
@@ -352,6 +371,12 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
                     trackSamples[i * 2 + 1] = r * right;
                 }
             }
+            if (profile)
+            {
+                var now = System.Diagnostics.Stopwatch.GetTimestamp();
+                stripTicks += now - stamp;
+                stamp = now;
+            }
             for (var i = 0; i < n; i++)
             {
                 var duckGain = 1d;
@@ -382,8 +407,20 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
                 right *= masterGain;
                 Emit(left, right);
             }
+            if (profile)
+            {
+                masterTicks += System.Diagnostics.Stopwatch.GetTimestamp() - stamp;
+                blocks++;
+            }
             _ramp = Math.Max(0, _ramp - n);
             done += n;
+        }
+        if (profile && blocks != 0)
+        {
+            Interlocked.Add(ref _stripTicks, stripTicks);
+            Interlocked.Add(ref _masterTicks, masterTicks);
+            Interlocked.Add(ref _profileBlocks, blocks);
+            Interlocked.Add(ref _profileFrames, inputFrames);
         }
         _position += inputFrames;
         // Only the bounded delayed tail remains once all source samples

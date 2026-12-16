@@ -113,7 +113,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     public int Play(RenderSequence sequence, double start,
         PreviewDecodeMode mode, bool gpuFirst = false, double? endAt = null,
         bool streamVst3 = false, bool loop = false, INativePreviewSchedule? rolling = null,
-        bool surround = false, bool fullAudioHistory = false)
+        bool surround = false, bool fullAudioHistory = false, bool exportReference = false)
     {
         Stop();
         // Keep all original clip geometry for source mapping, transitions
@@ -131,7 +131,11 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             throw new ArgumentException("Unsupported realtime VST3 graph.", nameof(sequence));
         if (surround && (streamVst3 || Vst3AudioPreparation.HasEffects(sequence)))
             throw new ArgumentException("5.1 monitoring does not support active VST3 inserts.", nameof(sequence));
-        var realtimeMix = surround || endAt.HasValue || streamVst3 ? null : RealtimeAudioMix.TryCreate(sequence);
+        if (exportReference && (streamVst3 || Vst3AudioPreparation.HasEffects(sequence)))
+            throw new ArgumentException("Export-reference monitoring requires prepared VST3 stems.", nameof(sequence));
+        if (exportReference && (endAt.HasValue || !AudioReferencePolicy.CanRender(sequence)))
+            throw new InvalidOperationException("Full export-reference monitoring exceeds its bounded graph limit or is a trim loop. Use ordinary preview.");
+        var realtimeMix = exportReference || surround || endAt.HasValue || streamVst3 ? null : RealtimeAudioMix.TryCreate(sequence);
         var vstControls = streamVst3 && !endAt.HasValue ? Vst3LiveControls.TryCreate(sequence) : null;
         Interlocked.Exchange(ref _slowPreviewWindows, 0);
         Interlocked.Exchange(ref _presentationTicks, 0);
@@ -144,7 +148,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             _cancel = cancellation;
             _playing = true;
             _gpuFirst = gpuFirst || rolling is not null;
-            _boundedPlayback = endAt.HasValue || (fullAudioHistory && realtimeMix is not null);
+            _boundedPlayback = exportReference || endAt.HasValue || (fullAudioHistory && realtimeMix is not null);
             _realtimeAudioMix = realtimeMix;
             _vst3LiveControls = vstControls;
         }
@@ -155,7 +159,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
                 // Reserve the whole graph before opening any of its
                 // persistent children. A superseded generation releases
                 // its lease only after producer cleanup.
-                var reference = !surround && !streamVst3 && realtimeMix is null &&
+                var reference = !exportReference && !surround && !streamVst3 && realtimeMix is null &&
                     !Vst3AudioPreparation.HasEffects(sequence) && Vst3RealtimePreview.CanStageReference(sequence);
                 using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token);
                 limit.CancelAfter(TimeSpan.FromSeconds(8));
@@ -164,7 +168,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
                 limit.CancelAfter(Timeout.InfiniteTimeSpan);
                 AudioGraphAdmission.ObservePlayback();
                 await PlayContinuouslyAsync(sequence, start, mode,
-                    generation, gpuFirst, cancellation.Token, endAt, realtimeMix, streamVst3, loop, vstControls, admission, rolling, surround, fullAudioHistory);
+                    generation, gpuFirst, cancellation.Token, endAt, realtimeMix, streamVst3, loop, vstControls, admission, rolling, surround, fullAudioHistory, exportReference);
             }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
             catch (Exception ex)

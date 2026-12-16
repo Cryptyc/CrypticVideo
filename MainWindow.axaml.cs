@@ -2509,7 +2509,8 @@ public partial class MainWindow : Window
                 SetStatus("5.1 monitoring requires stereo-only master VST3 inserts to be bypassed. Clip, track and bus inserts use prepared stereo stems.");
                 return;
             }
-            var streamVst3 = !_surroundMonitoring && CanStreamVst3Preview(sequence);
+            var exportReference = _exportReferenceMonitoring && !_professionalTrimPlaybackEnd.HasValue;
+            var streamVst3 = !exportReference && !_surroundMonitoring && CanStreamVst3Preview(sequence);
             if (!ResolveVst3PreviewAudio(ref sequence, streamVst3)) return;
             var playbackStart = _professionalTrimPlaybackStart ?? _project.PlayheadSeconds;
             if (playbackStart >= sequence.DurationSeconds - .001)
@@ -2562,7 +2563,7 @@ public partial class MainWindow : Window
             _activePlaybackGeneration = _compositePlayer.Play(sequence,
                 playbackStart, _decodeMode, gpuFirst: _activeGpuFirstPlayback && hybrid is null,
                 endAt: _professionalTrimPlaybackEnd, streamVst3: streamVst3,
-                loop: _professionalTrimPlaybackEnd.HasValue, rolling: hybrid, surround: _surroundMonitoring, fullAudioHistory: _fullAudioHistory);
+                loop: _professionalTrimPlaybackEnd.HasValue, rolling: hybrid, surround: _surroundMonitoring, fullAudioHistory: _fullAudioHistory, exportReference: exportReference);
             if (_professionalTrimPlaybackEnd.HasValue)
                 _professionalTrimLoopStarted?.Invoke(_activePlaybackGeneration, qualityStart);
             _activePlaybackRevision = graphRevision;

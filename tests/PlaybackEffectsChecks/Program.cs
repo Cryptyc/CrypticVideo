@@ -2677,6 +2677,20 @@ Check("5.1 PCM monitoring preserves discrete samples and frame count", () =>
         "5.1 loop changed sample order");
 });
 
+Check("full export reference graph enforces bounded input and delay cost", () =>
+{
+    var clip = new RenderClip("audio", "fixture.wav", 0, 0, 1, 0,
+        new ClipEffects(), true, true, "", Array.Empty<ClipKeyframe>(),
+        VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0);
+    var seq = new RenderSequence(new[] { clip }, 1, SequenceSettings.Default,
+        new[] { new AudioTrackSettings() }, new MasterAudioSettings(LimiterEnabled: false));
+    Expect(AudioReferencePolicy.CanRender(seq), "simple reference graph rejected");
+    Expect(!AudioReferencePolicy.CanRender(seq with { Clips = Enumerable.Repeat(clip, 33).ToArray() }),
+        "reference graph admitted unbounded inputs");
+    Expect(!AudioReferencePolicy.CanRender(seq with { Clips = new[] { clip with { Start = 1000 } }, DurationSeconds = 1001 }),
+        "reference graph admitted excessive delay buffer");
+});
+
 Check("5.1 loudness excludes LFE and weights rear channels", () =>
 {
     AudioMonitorSnapshot Measure(int channel)

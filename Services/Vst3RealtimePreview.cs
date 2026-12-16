@@ -484,8 +484,13 @@ internal static partial class Vst3RealtimePreview
         for (long remaining = frames; remaining > 0;)
         {
             var count = (int)Math.Min(Block, remaining);
-            var result = await session.ProcessAsync(await cursor.ReadAsync(count), token);
-            var wet = compensation.Map(result, session.Latency);
+            var input = await cursor.ReadAsync(count);
+            byte[] result;
+            using (RendererProfiler.Measure("VST3 worker block IPC and DSP"))
+                result = await session.ProcessAsync(input, token);
+            byte[] wet;
+            using (RendererProfiler.Measure("VST3 delay compensation"))
+                wet = compensation.Map(result, session.Latency);
             if (wet.Length > 0) yield return wet;
             remaining -= count;
         }
