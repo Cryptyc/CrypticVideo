@@ -115,6 +115,24 @@ internal static class ClipKeyframeMath
             end - CubicDerivative(a,b,c,d,u1) * scale, end);
     }
 
+    internal static IEnumerable<double> BezierExtrema(ClipKeyframe left,ClipKeyframe right)
+    {
+        if(left.Easing!=KeyframeEasing.Bezier)yield break;
+        var (b,c)=BezierControls(left,right);
+        var p=3*(b-left.Value);
+        var q=6*(left.Value-2*b+c);
+        var r=3*(right.Value-left.Value+3*(b-c));
+        double[] roots;
+        if(Math.Abs(r)<1e-12)roots=Math.Abs(q)<1e-12?Array.Empty<double>():new[]{-p/q};
+        else
+        {
+            var disc=q*q-4*r*p;
+            roots=disc<0?Array.Empty<double>():new[]{(-q-Math.Sqrt(disc))/(2*r),(-q+Math.Sqrt(disc))/(2*r)};
+        }
+        foreach(var u in roots)
+            if(u>0&&u<1)yield return Cubic(0,left.BezierTimeOut,left.BezierTimeIn,1,u);
+    }
+
     public static double Segment(ClipKeyframe left, ClipKeyframe right, double fraction)
     {
         var t = Math.Clamp(fraction, 0, 1);
@@ -137,7 +155,16 @@ internal static class ClipKeyframeMath
             var (b, c) = BezierControls(left, right);
             t = TimeParameter(t, left.BezierTimeOut, left.BezierTimeIn);
             var dx = CubicDerivative(0, left.BezierTimeOut, left.BezierTimeIn, 1, t);
-            return CubicDerivative(left.Value, b, c, right.Value, t) / (duration * Math.Max(dx, 1e-9));
+            var dy = CubicDerivative(left.Value,b,c,right.Value,t);
+            if(dx<1e-10 && Math.Abs(dy)<1e-10)
+            {
+                // Both derivatives vanish at a degenerate endpoint.
+                // Use the one-sided limit instead of incorrectly reporting 0.
+                var near=t<.5?Math.Min(1,t+1e-5):Math.Max(0,t-1e-5);
+                dx=CubicDerivative(0,left.BezierTimeOut,left.BezierTimeIn,1,near);
+                dy=CubicDerivative(left.Value,b,c,right.Value,near);
+            }
+            return dy / (duration * Math.Max(dx, 1e-9));
         }
         var derivative = left.Easing switch
         {

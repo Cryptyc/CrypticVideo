@@ -461,7 +461,11 @@ internal sealed class KeyframePanel : UserControl
         var inserted=ClipKeyframeMath.InsertEvaluated(clip,property,time);
         var accepted=inserted && LinkedGestureChanged();
         EndLinkedGesture();
-        if(!accepted)return;
+        if(!accepted)
+        {
+            if(!inserted)_host.SetStatus("Cannot add a keyframe within the animation limit.");
+            return;
+        }
         _host.ClipChanged(clip);
         _host.SetStatus($"Added {property} keyframe at {time:0.00}s in {clip.Name}.");
     }

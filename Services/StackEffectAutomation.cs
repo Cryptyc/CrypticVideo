@@ -164,7 +164,8 @@ internal static class StackEffectAutomation
         var span=d-a;
         var outValue=span>1e-14?Math.Clamp((b-a)/span,0,1):0;
         var inValue=span>1e-14?Math.Clamp((c-a)/span,outValue,1):1;
-        return new StackAmountKeyframe(newTime,left.Amount+(right.Amount-left.Amount)*a,KeyframeEasing.Bezier)
+        return new StackAmountKeyframe(newTime,Math.Clamp(left.Amount+(right.Amount-left.Amount)*a,
+            Math.Min(left.Amount,right.Amount),Math.Max(left.Amount,right.Amount)),KeyframeEasing.Bezier)
             {CurveOut=outValue,CurveIn=inValue};
     }
 

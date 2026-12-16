@@ -123,15 +123,26 @@ internal static class AdvancedKeyframeChecks
         Require(TimelineClipState.Capture(clip).KeyframesJson != before.KeyframesJson,
             "snapshot cache ignored key changes");
         var model = new EditorProject();
-        var layer = new TimelineClip { Duration = 4, IsAdjustmentLayer = true };
+        var layer = new TimelineClip { Name="Animation test adjustment", Duration = 4, IsAdjustmentLayer = true,
+            TrackIndex=Enumerable.Range(0,model.Tracks.Count).First(model.IsVideoTrack) };
         var strength = new ClipKeyframe(ClipKeyframeProperty.AdjustmentStrength, 0, .2, KeyframeEasing.Bezier)
-            { BezierOut = .4, BezierIn = -.1 };
+            { BezierOut = .4, BezierIn = -.1,BezierTimeOut=.13,BezierTimeIn=.91 };
         layer.Keyframes.AddRange(new[] { strength, new ClipKeyframe(strength.Property, 4, .9) });
         model.Clips.Add(layer);
         var path = Path.Combine(Path.GetTempPath(), "keyframe-contract.crypticvideo");
         var document = ProjectFileService.Capture(model, path, false, 300, 300);
         var reopened = ProjectFileService.ToModel(document, path);
-        Require(reopened.Clips.Single().Keyframes.SequenceEqual(layer.Keyframes), "project model conversion lost handles");
+        Require(document.Version==29 && reopened.Clips.Single().Keyframes.SequenceEqual(layer.Keyframes),
+            "project version/model conversion lost handles");
+        var roundtripPath=Path.Combine(Path.GetTempPath(),Guid.NewGuid()+".crypticvideo");
+        try
+        {
+            ProjectFileService.SaveAsync(ProjectFileService.Capture(model,roundtripPath,false,300,300),roundtripPath).GetAwaiter().GetResult();
+            var loaded=ProjectFileService.ReadAsync(roundtripPath).GetAwaiter().GetResult();
+            Require(ProjectFileService.ToModel(loaded,roundtripPath).Clips.Single().Keyframes.SequenceEqual(layer.Keyframes),
+                "project repair/read removed custom controls");
+        }
+        finally {if(File.Exists(roundtripPath))File.Delete(roundtripPath);}
         // Nonlinear temporal handles use inversion on both sides of the crop.
         var temporal=a with {BezierTimeOut=.08,BezierTimeIn=.92};
         Require(JsonSerializer.Deserialize<ClipKeyframe>(JsonSerializer.Serialize(temporal))==temporal,
@@ -214,6 +225,12 @@ internal static class AdvancedKeyframeChecks
         var adjustmentExpression=ClipEffectFilterBuilder.CachePerFrame(
             ClipEffectFilterBuilder.Curve(clip.GetEffects(),original,property,"T"),"T");
         Require(adjustmentExpression.Contains("ld(9)")&&adjustmentExpression.Contains("root("),"per-frame cache absent");
+        var overshoot=new ClipKeyframe(property,0,0,KeyframeEasing.Bezier)
+            {BezierOut=.45,BezierIn=.45,BezierTimeOut=.13,BezierTimeIn=.8};
+        var flatEnd=new ClipKeyframe(property,4,0);
+        var peak=ClipKeyframeMath.BezierExtrema(overshoot,flatEnd).Single();
+        Require(peak>0&&peak<1&&ClipKeyframeMath.Segment(overshoot,flatEnd,peak)>600,
+            "native qualification extrema missing");
         Console.WriteLine("PASS advanced keyframe animation contracts");
     }
 }

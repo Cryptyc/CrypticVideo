@@ -6,7 +6,7 @@ Open Keyframe animation on a selected clip. The value graph has independent outg
 
 The spatial graph shows Position X/Y paths and allows matched-time pairs to be dragged together. The viewer toolbar Motion path mode overlays the same path on the letterboxed sequence image using the same position reference as Transform mode; use + Transform keys to create paired points. It is non-exporting, disables competing transform/mask hit testing, and supports a single undo step per drag.
 
-Select multiple dope-sheet keys and apply interpolation together. Volume-key changes in graph/dope-sheet/timeline/preset edits are planned at absolute sequence time for all linked clips; locked, out-of-range or colliding companions reject the edit. Curve paste prevalidates all linked targets. Static volume sliders also check linked locks.
+Select multiple dope-sheet keys and apply interpolation together. Volume-key changes in graph/dope-sheet/timeline/preset edits are planned at absolute sequence time for all linked clips; locked, out-of-range or colliding companions reject the edit. Curve paste prevalidates all linked targets and preserves relative subframe timing at one sequence-time anchor. Static volume sliders also check linked locks.
 
 Seven built-in presets refuse to overwrite an animated lane. Save clip animation as preset captures all clip property curves to a bounded, atomically saved local AnimationPresets.json library, with apply and delete actions. Applying a custom preset scales key times to the target clip duration/frame rate; incompatible lanes or quantized collisions are rejected.
 
@@ -16,7 +16,7 @@ For each existing automatable video stack amount/secondary parameter with at lea
 
 ## Rendering
 
-Clip curves invert the monotonic temporal cubic using bisection in managed evaluation and FFmpeg root() for non-default temporal controls. Default temporal controls keep the direct polynomial. Exact parametric trimming restricts both coordinates and normalizes the resulting subsegment. Project DTOs, history, clipboard, templates and reusable presets retain controls; old records default to the old timing and easing. Native GPU constants use the shared managed evaluator, without an ABI change.
+Clip curves invert the monotonic temporal cubic using bisection in managed evaluation and FFmpeg root() for non-default temporal controls. Default temporal controls keep the direct polynomial. Exact parametric trimming restricts both coordinates and normalizes the resulting subsegment, including legacy easing. Inserting an evaluated key splits the segment without changing its shape. Clip key identity uses microsecond slots; project format 29 protects older readers from silently repairing away new interpolation. Pixel-evaluated adjustment and effect blends cache a time-dependent weight per expression/plane/slice instead of solving cubic timing per pixel. Native export parity sampling includes interior and extrema samples. Project DTOs, history, clipboard, templates and reusable presets retain controls; old records default to the old timing and easing. Native GPU constants use the shared managed evaluator, without an ABI change.
 
 ## Local validation
 
@@ -29,10 +29,15 @@ The expanded managed contracts cover cubic endpoints, slopes, nonuniform tempora
 
 Independent libavutil expression test on FFmpeg 7.1.5: 7,992 non-endpoint samples across eight ordered time-control pairs including degenerate extremes, with repeated root expressions. Maximum absolute error versus 48-step independent bisection: 3.67e-12 value units. A separate 41-frame 4×4 FFmpeg blend fixture for the temporal curve matched the reference within 0.995 luma code values. Neither independently executed fixture is a compiled application or full native pixel-parity test.
 
-An opt-in regression invokes the production C# expression builders for a temporal clip curve and a custom stack curve, and checks 82 generated blend frames (all luma pixels):
+An opt-in regression invokes the production C# expression builders for a temporal clip curve and a custom stack curve, and checks 123 generated blend frames (all luma pixels):
 ```powershell
 dotnet run -c Debug --project tests/PlaybackEffectsChecks/PlaybackEffectsChecks.csproj -- --advanced-keyframe-smoke C:\\path\\to\\ffmpeg.exe
 ```
 This managed harness has been added but has not been executed in the available environment.
 
 Manual Windows acceptance remains required: build the application and harness; test curve/velocity/pan/zoom gestures, preview path hit testing, linked locked and offset clips, undo/redo, persistence and presets, and compare native GPU and bundled FFmpeg preview/export at 23.976/29.97/59.94/120 fps including trimmed curves and parameter effects. No CI workflows introduced.
+
+
+## P1 review evidence
+
+Independent FFmpeg 7.1.5 synthetic 640×360, 5-frame blend with a temporal root: one-thread uncached 6.861s, cached 0.503s; four-thread uncached 3.201s, cached 0.178s. All four outputs share the same SHA-256 digest. A separate 10-bit YUVA geq alpha test also produced byte-identical cached/uncached output. These are expression-level tests, not application benchmarks. Managed tests and Windows/native hardware qualification remain unexecuted.

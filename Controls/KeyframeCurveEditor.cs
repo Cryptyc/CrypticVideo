@@ -105,7 +105,7 @@ internal sealed class KeyframeCurveEditor : Control
         {
             _velocityLimit = 1;
             for (var i = 1; i < points.Length; i++)
-                for (var j = 0; j <= 16; j++)
+                for (var j = 1; j < 16; j++)
                     _velocityLimit = Math.Max(_velocityLimit,
                         Math.Abs(ClipKeyframeMath.SegmentVelocity(points[i - 1], points[i], j / 16.0)));
         }
@@ -296,9 +296,13 @@ internal sealed class KeyframeCurveEditor : Control
             if (ShowVelocity)
             {
                 var slope = (2 * Math.Clamp((Graph.Bottom-position.Y)/Graph.Height,0,1)-1)*_velocityDragLimit;
-                var dx = _handle == 1 ? original.BezierTimeOut : 1-original.BezierTimeIn;
-                offset = Math.Clamp(slope * duration * Math.Max(dx, 1e-9) / (max-min) * (_handle == 1 ? 1 : -1), -1, 1);
                 time = _handle == 1 ? original.BezierTimeOut : original.BezierTimeIn;
+                // A vertical temporal tangent has no finite slope control.
+                // Pull that endpoint slightly into the segment when edited.
+                if(_handle==1 && time<.001)time=Math.Min(.01,original.BezierTimeIn);
+                if(_handle==2 && time>.999)time=Math.Max(.99,original.BezierTimeOut);
+                var dx = _handle == 1 ? time : 1-time;
+                offset = Math.Clamp(slope * duration * Math.Max(dx, 1e-9) / (max-min) * (_handle == 1 ? 1 : -1), -1, 1);
             }
             else offset = Math.Clamp((ValueAt(position.Y) - _handleAnchor) / (max - min), -1, 1);
             moved = _handle == 1 ? original with { BezierOut = offset,
