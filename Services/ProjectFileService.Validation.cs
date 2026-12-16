@@ -409,7 +409,7 @@ internal static partial class ProjectFileService
         foreach (var mask in clip.Masks)
             if (!ClipMask.IsValid(mask, clip.Duration) || (mask.DenseMatte is { } matte &&
                 !DenseSubjectCodec.SourceCompatible(matte,clip.MediaId,clip.SourceIn,clip.Duration,
-                    context.Media.TryGetValue(clip.MediaId,out var maskAsset) && GraphicOverlayService.IsImageFile(maskAsset.Path),
+                    !string.IsNullOrEmpty(clip.MediaId) && context.Media.TryGetValue(clip.MediaId,out var maskAsset) && GraphicOverlayService.IsImageFile(maskAsset.Path),
                     clip.TimeRemap.Enabled,clip.Stabilization.Enabled))) return $"the mask “{mask?.Name}” is invalid";
         if (clip.Masks.Count(mask=>mask.Application==MaskApplication.CornerPin)>1 ||
             (clip.IsAdjustmentLayer && clip.Masks.Any(mask=>mask.Application==MaskApplication.CornerPin)))

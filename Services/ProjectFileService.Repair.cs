@@ -538,12 +538,12 @@ internal static partial class ProjectFileService
         else if (clip.Masks.Count > 0)
         {
             var before = clip.Masks.Count;
-            bool still=context.Media.TryGetValue(clip.MediaId,out var maskAsset) && GraphicOverlayService.IsImageFile(maskAsset.Path);
+            bool still=media is not null && GraphicOverlayService.IsImageFile(media.Path);
             for(int i=0;i<clip.Masks.Count;i++)
             {
                 var mask=clip.Masks[i];
-                if(mask?.DenseMatte is { } legacy && DenseSubjectCodec.IsLegacy(legacy) &&
-                    DenseSubjectCodec.BindLegacy(legacy,clip.MediaId,clip.SourceIn,clip.Duration,still,
+                if(mask?.DenseMatte is { AnalysisRate:null } legacy &&
+                    DenseSubjectCodec.UpgradeRate(legacy,clip.MediaId,clip.SourceIn,clip.Duration,still,
                         clip.TimeRemap.Enabled,clip.Stabilization.Enabled,context.FramesPerSecond) is { } bound)
                 {
                     clip.Masks[i]=mask with { DenseMatte=bound };

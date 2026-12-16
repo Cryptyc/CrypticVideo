@@ -9,57 +9,77 @@ internal static class SubjectInferenceWorker
 {
     private const string Argument="--subject-inference-worker";
     private const int Pixels=320*320,Bytes=Pixels*3;
+    private static readonly SemaphoreSlim BatchGate=new(1,1);
+    private static Task? _retirement;
+    private sealed class RetirementException(Exception cause):InvalidOperationException("Subject inference worker is still retiring; retry after it exits.",cause) { }
     internal static bool IsMode(string[] args)=>args.Length==1 && args[0]==Argument;
     internal static T ConsumeBatch<T>(SubjectModelSettings model,IReadOnlyList<byte[]> frames,CancellationToken token,
         Func<Func<int,float[]>,T> consume)
     {
         if(frames.Count is <1 or >160 || frames.Any(f=>f.Length!=Bytes))
             throw new ArgumentException("Invalid subject inference batch.");
+        BatchGate.Wait(token);
+        try
+        {
+        if(_retirement is { IsCompleted:false })
+            throw new InvalidOperationException("Previous subject inference worker is still retiring.");
         if(OperatingSystem.IsWindows() && SubjectModelCache.DirectMLBuild &&
             Environment.GetEnvironmentVariable("CRYPTICVIDEO_SUBJECT_CPU")!="1")
         {
-            using var gpu=GpuWorkloadAdmission.Shared.TryAcquireTracking();
+            var gpu=GpuWorkloadAdmission.Shared.TryAcquireTracking();
             if(gpu is not null)
             {
                 try {return RunChild(model,frames,gpu,token,consume);}
-                catch(Exception ex) when(!token.IsCancellationRequested &&
-                    ex is IOException or InvalidDataException or InvalidOperationException or
-                        OperationCanceledException or TimeoutException or System.ComponentModel.Win32Exception or NotSupportedException)
+                catch(Exception ex) when(!token.IsCancellationRequested && ex is not RetirementException &&
+                    (ex is IOException or InvalidDataException or InvalidOperationException or
+                        OperationCanceledException or TimeoutException or System.ComponentModel.Win32Exception or NotSupportedException))
                 {DiagnosticsLog.LogIgnored("Isolated subject inference; retrying CPU",ex);}
             }
         }
         token.ThrowIfCancellationRequested();
         return SubjectModelCache.Use(model,token,(session,ct)=>consume(i=>
             SubjectIsolationService.Predict(session,frames[i],ct)));
+        }
+        finally {BatchGate.Release();}
     }
     private static T RunChild<T>(SubjectModelSettings model,IReadOnlyList<byte[]> frames,
         GpuWorkloadAdmission.Lease gpu,CancellationToken token,Func<Func<int,float[]>,T> consume)
     {
         using var deadline=CancellationTokenSource.CreateLinkedTokenSource(token,gpu.Preemption);
-        deadline.CancelAfter(TimeSpan.FromMinutes(10));
-        var info=NativeExportWorker.CreateStartInfo();
-        info.ArgumentList[info.ArgumentList.Count-1]=Argument;
-        var child=ChildProcess.Start(info,"Isolated subject inference",deadline.Token);
+        ChildProcess? child=null;
+        bool transferred=false;
         try
         {
+            deadline.CancelAfter(TimeSpan.FromMinutes(10));
+            var info=NativeExportWorker.CreateStartInfo();
+            info.ArgumentList[info.ArgumentList.Count-1]=Argument;
+            child=ChildProcess.Start(info,"Isolated subject inference",deadline.Token);
             return Exchange();
         }
         finally
         {
             try
             {
-                ChildProcess.StopAndWaitAsync(child.Process).GetAwaiter().GetResult();
-                child.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                if(child is not null)
+                {
+                    try { ChildProcess.StopAndWaitAsync(child.Process).GetAwaiter().GetResult(); }
+                    catch(Exception ex)
+                    {
+                        // Transfer both the process and GPU lease to the reaper.
+                        // Do not fall back to CPU while this worker is alive.
+                        transferred=true;
+                        GpuWorkloadAdmission.Shared.TrackActiveRetirement(Task.FromException(ex));
+                        _retirement=ChildProcess.ReapOwnedAsync(child,gpu);
+                        throw new RetirementException(ex);
+                    }
+                    child.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                }
             }
-            catch(Exception ex)
-            {
-                GpuWorkloadAdmission.Shared.TrackActiveRetirement(Task.FromException(ex));
-                throw;
-            }
+            finally {if(!transferred)gpu.Dispose();}
         }
         T Exchange()
         {
-            var input=child.Process.StandardInput.BaseStream;
+            var input=child!.Process.StandardInput.BaseStream;
             var output=child.Process.StandardOutput.BaseStream;
             using var header=new MemoryStream();
             using(var writer=new BinaryWriter(header,Encoding.UTF8,true))

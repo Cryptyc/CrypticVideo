@@ -283,6 +283,20 @@ internal sealed class ChildProcess : IDisposable, IAsyncDisposable
         throw new TimeoutException("Helper did not terminate after three attempts.");
     }
 
+    // For unscheduled helpers whose external admission must survive a
+    // failed bounded stop. Never dispose process handles before confirmed exit.
+    internal static async Task ReapOwnedAsync(ChildProcess child,IDisposable ownership)
+    {
+        while(true)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+            try { await StopAndWaitAsync(child.Process).ConfigureAwait(false); break; }
+            catch(Exception ex) { DiagnosticsLog.LogIgnored("Retry owned helper termination",ex); }
+        }
+        try { await child.DisposeAsync().ConfigureAwait(false); }
+        finally { ownership.Dispose(); }
+    }
+
     private static async Task ReapAsync(Process process, GlobalResourceManager.Lease lease)
     {
         while (true)

@@ -15,13 +15,26 @@ internal static class DenseSubjectChecks
             throw new InvalidOperationException("Dense mask validation");
         if(DenseSubjectCodec.Valid(new(Convert.ToBase64String(new byte[8]))))
             throw new InvalidOperationException("Invalid dense header accepted.");
-        var bound=matte with { MediaId="media",SourceStart=10,AnalyzedDuration=1 };
+        var bound=matte with { MediaId="media",SourceStart=10,AnalyzedDuration=1,AnalysisRate=SequenceFrameRate.Fps30 };
         if(!DenseSubjectCodec.SourceCompatible(bound,"media",10,1,false,false,false) ||
             DenseSubjectCodec.SourceCompatible(bound,"media",10.2,1,false,false,false) ||
             DenseSubjectCodec.SourceCompatible(bound,"media",10,2,false,false,false) ||
             DenseSubjectCodec.SourceCompatible(bound,"media",10,1,false,true,false) ||
             DenseSubjectCodec.SourceCompatible(bound,"media",10,1,false,false,true))
             throw new InvalidOperationException("Dense source mapping validation");
+        if(DenseSubjectCodec.SourceCompatible(bound with { AnalyzedDuration=5 },"media",10,5,false,false,false) ||
+            DenseSubjectCodec.SourceCompatible(bound with { AnalysisRate=null },"media",10,1,false,false,false))
+            throw new InvalidOperationException("Dense bank coverage regression");
+        if(DenseSubjectCodec.UpgradeRate(bound with { AnalysisRate=null },"media",10,1,false,false,false,30) is null)
+            throw new InvalidOperationException("Draft matte rate migration regression");
+        using(var stillWriter=new DenseSubjectCodec.Writer())
+        {
+            stillWriter.Add(0,new byte[DenseSubjectCodec.Pixels]);
+            var still=stillWriter.Finish() with {MediaId="still",SourceStart=0,AnalyzedDuration=10,AnalysisRate=SequenceFrameRate.Fps30};
+            if(!DenseSubjectCodec.SourceCompatible(still,"still",0,10,true,false,false) ||
+                DenseSubjectCodec.SourceCompatible(still,"still",0,10,false,false,false))
+                throw new InvalidOperationException("Still matte coverage regression");
+        }
         var legacy=DenseSubjectCodec.BindLegacy(matte,"media",10,1,false,false,false,30);
         if(legacy is null || !DenseSubjectCodec.SourceCompatible(legacy,"media",10,1,false,false,false) ||
             DenseSubjectCodec.BindLegacy(matte,"media",10,3,false,false,false,30) is not null)

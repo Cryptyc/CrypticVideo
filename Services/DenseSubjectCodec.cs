@@ -86,7 +86,7 @@ internal static class DenseSubjectCodec
     }
     internal static int Count(DenseSubjectMatte matte)=>Banks.GetValue(matte,Read).Entries.Length;
     internal static double[] Times(DenseSubjectMatte matte)=>Banks.GetValue(matte,Read).Entries.Select(e=>e.Time).ToArray();
-    internal static bool IsLegacy(DenseSubjectMatte matte)=>matte.MediaId is null && matte.SourceStart is null && matte.AnalyzedDuration is null;
+    internal static bool IsLegacy(DenseSubjectMatte matte)=>matte.MediaId is null && matte.SourceStart is null && matte.AnalyzedDuration is null && matte.AnalysisRate is null;
     // Legacy projects never recorded the original source range. Bind only the
     // currently retained interval if its samples can plausibly cover it.
     // Do not infer extra coverage or accept partially populated provenance.
@@ -96,16 +96,53 @@ internal static class DenseSubjectCodec
         if(!IsLegacy(matte) || remapped || stabilized || string.IsNullOrEmpty(media) ||
             !Valid(matte) || !double.IsFinite(sourceIn) || !double.IsFinite(duration) ||
             !double.IsFinite(fps) || fps<=0 || duration<=0 || matte.Offset<0 || sourceIn<matte.Offset)return null;
+        var rate=SequenceFrameRate.Nearest(fps);
+        if(rate is null)return null;
+        var bound=matte with { MediaId=media,SourceStart=still?sourceIn:sourceIn-matte.Offset,
+            AnalyzedDuration=matte.Offset+duration,AnalysisRate=rate };
+        return SourceCompatible(bound,media,sourceIn,duration,still,remapped,stabilized)?bound:null;
+    }
+    // Intermediate draft projects had source provenance but no analysis rate.
+    // Prefer the current project rate; if it changed, use a supported rate
+    // only when every stored timestamp lies on that lattice.
+    internal static DenseSubjectMatte? UpgradeRate(DenseSubjectMatte matte,string media,double sourceIn,double duration,
+        bool still,bool remapped,bool stabilized,double fps)
+    {
+        if(matte.AnalysisRate is not null)return null;
+        if(IsLegacy(matte))return BindLegacy(matte,media,sourceIn,duration,still,remapped,stabilized,fps);
+        var preferred=SequenceFrameRate.Nearest(fps);
+        foreach(var rate in SequenceFrameRate.Standard.OrderBy(r=>r==preferred?0:1).ThenByDescending(r=>r.Value))
+        {
+            var bound=matte with { AnalysisRate=rate };
+            if(SourceCompatible(bound,media,sourceIn,duration,still,remapped,stabilized))return bound;
+        }
+        return null;
+    }
+    private static bool CoversAnalysis(DenseSubjectMatte matte,bool still)
+    {
+        if(matte.AnalysisRate is not { IsValid:true } rate ||
+            matte.AnalyzedDuration is not double duration || !double.IsFinite(duration) || duration<=0)return false;
         var entries=Banks.GetValue(matte,Read).Entries;
-        if(!still && matte.Offset+duration>entries[^1].Time+1/fps+1e-6)return null;
-        return matte with { MediaId=media,SourceStart=sourceIn-matte.Offset,AnalyzedDuration=matte.Offset+duration };
+        const double epsilon=1e-6;
+        if(Math.Abs(entries[0].Time)>epsilon)return false;
+        if(still)return entries.Length==1;
+        if(duration>SubjectRotoscopeService.MaxSeconds+epsilon)return false;
+        foreach(var entry in entries)
+        {
+            double frame=entry.Time*rate.Value;
+            if(Math.Abs(frame-Math.Round(frame))>epsilon)return false;
+        }
+        // Last recorded frame covers at most one frame period after its PTS.
+        // A migrated/split bank may contain additional samples after the
+        // declared retained interval; never infer coverage past the bank.
+        return duration<=entries[^1].Time+1/rate.Value+epsilon;
     }
     internal static bool SourceCompatible(DenseSubjectMatte matte,string media,double sourceIn,double duration,bool still,
         bool remapped,bool stabilized)
     {
         if(remapped || stabilized || string.IsNullOrEmpty(media) || !double.IsFinite(sourceIn) || sourceIn<0 ||
             !double.IsFinite(duration) || duration<=0 || !Valid(matte))return false;
-        if(matte.MediaId is null || matte.SourceStart is null || matte.AnalyzedDuration is null)return false;
+        if(matte.MediaId is null || matte.SourceStart is null || matte.AnalyzedDuration is null || !CoversAnalysis(matte,still))return false;
         return matte.MediaId==media && double.IsFinite(matte.SourceStart.Value) && matte.SourceStart.Value>=0 &&
             double.IsFinite(matte.AnalyzedDuration.Value) && matte.AnalyzedDuration.Value>0 &&
             (still ? Math.Abs(sourceIn-matte.SourceStart.Value)<1e-6 :
