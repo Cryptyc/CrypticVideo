@@ -57,6 +57,20 @@ public partial class MainWindow
     private void ApplySequenceSettings(SequenceSettings settings)
     {
         if (!SequenceSettings.IsValid(settings)) return;
+        // Do not commit a new frame lattice that makes an existing
+        // authored composition impossible to schedule or reload.
+        try
+        {
+            foreach (var clip in _project.ActiveSequence.Clips)
+                if (clip.Title is { Composition: { } composition } title)
+                    MotionCompositionService.PlanValidated(title with { Composition = null },
+                        composition.Settings, composition.SourceDuration, settings.FrameRate.Value, composition.ExitDuration);
+        }
+        catch (InvalidDataException ex)
+        {
+            SetStatus("Sequence frame rate cannot be applied: " + ex.Message);
+            return;
+        }
         PausePlayback();
         var previous = _project.SequenceSettings;
         BeginEdit();

@@ -99,3 +99,5 @@ reference comparison at load. This may reject vector acceleration on particular
 fonts/drivers. Native HDR confidence monitoring now refuses resident groups
 until independent hardware qualification exists; offline native HDR delivery
 still requires its independent parity gate. The smoke asserts that refusal.
+
+Project validation and frame-rate changes now check the actual sequence lattice. Native resident child mask rasters participate in mandatory pre-draw scratch allocation and the group aggregate budget. Failed staging directory cleanup blocks subsequent staging admission until cleanup succeeds.

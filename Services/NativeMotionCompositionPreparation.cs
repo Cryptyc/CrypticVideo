@@ -19,6 +19,9 @@ internal sealed class NativeMotionCompositionPreparation : IAsyncDisposable
     private const int MaxGroups = 8;
     private const int MaxProofFrames = 48;
     private static readonly SemaphoreSlim Gate = new(1, 1);
+    // Access only while holding Gate. A failed deletion must not reset the
+    // disk allowance for the next render.
+    private static readonly HashSet<string> PendingCleanup = new(StringComparer.OrdinalIgnoreCase);
     private string? _directory;
     private bool _held;
     private long _written;
@@ -72,6 +75,22 @@ internal sealed class NativeMotionCompositionPreparation : IAsyncDisposable
             // through the consumer's entire export, not merely preparation.
             await Gate.WaitAsync(token).ConfigureAwait(false);
             lease._held = true;
+            foreach (var directory in PendingCleanup.ToArray())
+            {
+                token.ThrowIfCancellationRequested();
+                try
+                {
+                    if (Directory.Exists(directory)) Directory.Delete(directory, true);
+                    PendingCleanup.Remove(directory);
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            if (PendingCleanup.Count != 0)
+            {
+                await lease.DisposeAsync().ConfigureAwait(false);
+                return lease; // keep original software group until cleanup succeeds
+            }
             lease.Sequence = await lease.Visit(sequence, delivery, progress, token, 0).ConfigureAwait(false);
             return lease;
         }
@@ -191,10 +210,10 @@ internal sealed class NativeMotionCompositionPreparation : IAsyncDisposable
     {
         try
         {
-            if (_directory is not null)
-                try { Directory.Delete(_directory, true); }
-                catch (IOException ex) { DiagnosticsLog.LogIgnored("Native motion staging cleanup", ex); }
-                catch (UnauthorizedAccessException ex) { DiagnosticsLog.LogIgnored("Native motion staging cleanup", ex); }
+            if (_directory is not null && _held)
+                try { if (Directory.Exists(_directory)) Directory.Delete(_directory, true); }
+                catch (IOException ex) { PendingCleanup.Add(_directory); DiagnosticsLog.LogIgnored("Native motion staging cleanup", ex); }
+                catch (UnauthorizedAccessException ex) { PendingCleanup.Add(_directory); DiagnosticsLog.LogIgnored("Native motion staging cleanup", ex); }
         }
         finally { if (_held) { _held = false; Gate.Release(); } }
         return ValueTask.CompletedTask;

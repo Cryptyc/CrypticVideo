@@ -125,7 +125,7 @@ internal static partial class ProjectFileService
             yield return (seq.Clips, new ClipContext(
                 data.Version >= 10 ? seq.Tracks : null,
                 data.Version >= 12 ? seq.MulticamGroups : null,
-                media, sequenceIds), seq.Name);
+                media, sequenceIds, (data.Version >= 21 ? seq.Settings : SequenceSettings.Default)?.FrameRate.Value ?? 30), seq.Name);
     }
 
     private static SequenceEntry? NestingCycle(List<SequenceEntry> sequences)
@@ -317,7 +317,8 @@ internal static partial class ProjectFileService
     /// <summary>What a clip is checked against: its sequence's tracks and multicam groups (null in older formats), the media and the sequences.</summary>
     private sealed record ClipContext(
         List<TimelineTrack>? Tracks, IReadOnlyList<MulticamGroup>? Groups,
-        IReadOnlyDictionary<string, MediaEntry> Media, IReadOnlySet<string> SequenceIds);
+        IReadOnlyDictionary<string, MediaEntry> Media, IReadOnlySet<string> SequenceIds,
+        double FramesPerSecond = 30);
 
     private static bool OnMatchingTrack(ClipEntry clip, List<TimelineTrack>? tracks) =>
         tracks is null
@@ -455,8 +456,14 @@ internal static partial class ProjectFileService
             if (clip.IsAudio || (context.Tracks is null && clip.TrackIndex >= 3) ||
                 !string.IsNullOrEmpty(clip.MediaId))
                 return "a title must be a video clip without a media file";
-            try { GraphicOverlayService.Validate(title); }
-            catch (InvalidDataException) { return "its title text, font or layout is invalid"; }
+            try
+            {
+                GraphicOverlayService.Validate(title);
+                if (title.Composition is { } composition)
+                    MotionCompositionService.PlanValidated(title with { Composition = null },
+                        composition.Settings, composition.SourceDuration, context.FramesPerSecond, composition.ExitDuration);
+            }
+            catch (InvalidDataException) { return "its title text, font, layout or composition timing is invalid"; }
         }
 
         if (!string.IsNullOrEmpty(clip.MediaId))

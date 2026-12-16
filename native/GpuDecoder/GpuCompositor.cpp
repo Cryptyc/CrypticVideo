@@ -4046,16 +4046,51 @@ public:
     // The ordinary parent Draw samples that texture exactly once. Root
     // checkpoints cannot cross group boundaries, so this path deliberately
     // disables prefix/history reuse until group-aware cache identities exist.
-    void PrepareResidentMotionTargets() {
+    void PrepareResidentMotionTargets(const LayerConstants* layers,
+        const std::array<bool,kMaxStages>& active) {
         const uint64_t pixels=uint64_t(_width)*_height;
         if(pixels*20>kMotionScratchBytes)throw std::runtime_error("Resident motion scratch budget exceeded.");
-        uint64_t missing=0;
+        uint64_t missing=0,coverageBytes=0;
         for(const auto& target:_motionPingpong)if(!target.texture)missing+=pixels*8;
         if(!_motionBoundary.texture)missing+=pixels*4;
-        CheckNewScratchBytes(missing);
+        // Child delivery masks are the only new source-space effects admitted
+        // inside a group. Allocate their unique size-keyed workspace before
+        // submitting any group draws; root effects keep their existing path.
+        std::array<bool,kMaxStages> needed{};
+        for(int i=0;i<Count();++i)if(active[i] && _sources[i]->motionRole==1 &&
+            layers[i].operation.y==-2 && layers[i].operation.z>0) {
+            const auto& source=*_sources[i];
+            if(source.exportWidth<=0 || source.exportHeight<=0)
+                throw std::runtime_error("Invalid resident child mask raster.");
+            int slot=-1;
+            for(int j=0;j<kMaxStages;++j)if(_motionDeliveryScratch[j].width==source.exportWidth &&
+                _motionDeliveryScratch[j].height==source.exportHeight) {slot=j;break;}
+            if(slot<0)for(int j=0;j<kMaxStages;++j)if(!_motionDeliveryScratch[j].width) {
+                slot=j;_motionDeliveryScratch[j].width=source.exportWidth;
+                _motionDeliveryScratch[j].height=source.exportHeight;break;
+            }
+            if(slot<0)throw std::runtime_error("Resident child mask workspace exhausted.");
+            needed[slot]=true;
+        }
+        for(int i=0;i<kMaxStages;++i) {
+            const auto& workspace=_motionDeliveryScratch[i];
+            const auto bytes=uint64_t(workspace.width)*workspace.height*4;
+            if(needed[i] && !workspace.mask.texture)missing+=bytes;
+            if(needed[i] || workspace.mask.texture)coverageBytes+=bytes;
+        }
+        if(pixels*20+coverageBytes>256ull*1024*1024)
+            throw std::runtime_error("Resident motion and coverage exceed aggregate scratch allowance.");
+        uint64_t rootMissing=0;
+        for(const auto& target:_pingpong)if(!target.texture)rootMissing+=pixels*8;
+        CheckNewScratchBytes(missing+rootMissing);
         for(auto& target:_motionPingpong)if(!target.texture)
             InitTarget(target,false,DXGI_FORMAT_R16G16B16A16_FLOAT);
         if(!_motionBoundary.texture)InitTarget(_motionBoundary,false,DXGI_FORMAT_B8G8R8A8_UNORM);
+        for(int i=0;i<kMaxStages;++i)if(needed[i]) {
+            auto& workspace=_motionDeliveryScratch[i];
+            if(!workspace.mask.texture)InitTarget(workspace.mask,false,
+                DXGI_FORMAT_B8G8R8A8_UNORM,workspace.width,workspace.height);
+        }
     }
 
     void DrawResidentMotion(const LayerConstants* layers,
@@ -4666,6 +4701,7 @@ public:
             // ping-pong texture at all. Allocate before shader submission.
             const int scratchNeeded=_residentMotion && count?2:fullHit?0:
                 std::clamp(count-reusedCount-(reuse>=0?1:0),0,2);
+            if(_residentMotion && count)PrepareResidentMotionTargets(layers,active);
             try {
                 for(int i=0;i<scratchNeeded;++i)
                     if(!_pingpong[i].texture) InitTarget(_pingpong[i],false,_scratchFormat);
@@ -4678,7 +4714,6 @@ public:
             }
             // Allocate mandatory group resources before submitting any group
             // shader work, with the same projected device-budget admission.
-            if(_residentMotion && count)PrepareResidentMotionTargets();
             // Gaps do not lock in a precision before allocation has been tested.
             if(count) _scratchFormatChosen=true;
             SampleMemory();
