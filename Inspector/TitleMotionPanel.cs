@@ -105,7 +105,9 @@ internal sealed class TitleMotionPanel : UserControl
             if (_savedStyles.SelectedItem is not SavedTitleStyle style) return;
             if (_host.SelectedClip?.Title is not { } current) return;
             // Preserve the title's actual wording; templates store its look.
-            Edit(_ => style.Graphic with { Text = current.Text });
+            Edit(_ => style.Graphic with { Text = current.Text, Composition = current.Composition,
+                TextUnit = current.TextUnit, TextUnitIndex = current.TextUnitIndex,
+                SuppressText = current.SuppressText, SuppressPanel = current.SuppressPanel });
             _host.RefreshInspector();
         };
         var delete = new Button { Content = "Delete style" };
@@ -181,8 +183,17 @@ internal sealed class TitleMotionPanel : UserControl
             return;
         }
         var settings = composition.Settings;
-        var layers = MotionCompositionService.Plan(title with { Composition = null }, settings,
-            composition.SourceDuration, _host.Project.FrameRate, composition.ExitDuration);
+        MotionCompositionLayer[] layers;
+        try
+        {
+            layers = MotionCompositionService.Plan(title with { Composition = null }, settings,
+                composition.SourceDuration, _host.Project.FrameRate, composition.ExitDuration);
+        }
+        catch (InvalidDataException ex)
+        {
+            _compositionEditors.Children.Add(new TextBlock { Text = ex.Message, TextWrapping = TextWrapping.Wrap });
+            return;
+        }
         _compositionEditors.Children.Add(new TextBlock { Text = $"{layers.Length} internal layers · one timeline clip" });
         void Update(Func<LayeredMotionSettings, LayeredMotionSettings> edit) =>
             Edit(t => t.Composition is { } c ? t with { Composition = c with { Settings = edit(c.Settings) } } : t);
@@ -199,6 +210,23 @@ internal sealed class TitleMotionPanel : UserControl
                 if (Math.Abs(v - value) > 1e-9) change(v);
             };
         }
+        void Choice<T>(string label, T[] values, T selected, Action<T> change) where T : struct, Enum
+        {
+            _compositionEditors.Children.Add(new TextBlock { Text = label, FontSize = 11 });
+            var control = new ComboBox { ItemsSource = values, SelectedItem = selected };
+            control.SelectionChanged += (_, _) =>
+            {
+                if (control.SelectedItem is T value && !value.Equals(selected)) change(value);
+            };
+            _compositionEditors.Children.Add(control);
+        }
+        Choice("Entrance preset", Enum.GetValues<MotionEntrancePreset>(), settings.Preset,
+            v => Update(s => s with { Preset = v }));
+        Choice("Exit preset", Enum.GetValues<MotionExitPreset>(), settings.Exit,
+            v => Update(s => s with { Exit = v }));
+        Choice("Entrance easing", new[] { KeyframeEasing.Linear, KeyframeEasing.EaseIn,
+            KeyframeEasing.EaseOut, KeyframeEasing.EaseInOut }, settings.Easing,
+            v => Update(s => s with { Easing = v }));
         Number("Layer stagger (s)", settings.Stagger, 0, 2, v => Update(s => s with { Stagger = v }));
         Number("Entrance (s)", settings.Entrance, .05, 3, v => Update(s => s with { Entrance = v }));
         Number("Entrance travel (px)", settings.Travel, -540, 540, v => Update(s => s with { Travel = v }));

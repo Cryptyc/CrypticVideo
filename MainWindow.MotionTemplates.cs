@@ -405,6 +405,7 @@ public partial class MainWindow
 
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(42) };
         var clock = Stopwatch.StartNew();
+        var previewRaster = new GraphicOverlayService.CompositionPreviewCache();
         MotionGraphicsTemplate? activePreview = null;
         MotionCompositionLayer[]? previewLayers = null;
         long lastCompositionFrame = -1;
@@ -420,13 +421,13 @@ public partial class MainWindow
                 if (frame == lastCompositionFrame) return;
                 lastCompositionFrame = frame;
                 using var stream = new MemoryStream(GraphicOverlayService.RenderCompositionThumbnail(
-                    layers, time, project.ActiveSequence.Settings));
+                    layers, time, project.ActiveSequence.Settings, previewRaster));
                 var prior = preview.Source as Bitmap;
                 preview.Source = new Bitmap(stream);
                 prior?.Dispose();
                 preview.RenderTransform = new TransformGroup();
                 preview.Opacity = 1;
-                playbackLabel.Text = $"Layered preview · {layers.Length} tracks · {time:0.0}s";
+                playbackLabel.Text = $"Layered preview · {layers.Length} layers · {time:0.0}s";
                 return;
             }
             var factor = strength.Value / 100;
@@ -487,6 +488,7 @@ public partial class MainWindow
                     FadeOut = template.FadeOut * values.Duration / template.Duration,
                     Keys = MotionGraphicsTemplateLibrary.ScaleKeys(template,values.Duration,1)
                 };
+                previewRaster.Clear();
                 previewLayers = layers;
                 lastCompositionFrame = -1;
                 clock.Restart();
@@ -910,6 +912,7 @@ public partial class MainWindow
         window.Closed += (_, _) =>
         {
             timer.Stop();
+            previewRaster.Dispose();
             if (ReferenceEquals(_motionTemplateWindow, window))
                 _motionTemplateWindow = null;
             var currentPreview = preview.Source as Bitmap;
@@ -918,7 +921,16 @@ public partial class MainWindow
             foreach (var image in thumbnails.Values) image.Dispose();
             thumbnails.Clear();
         };
-        timer.Tick += (_, _) => Animate();
+        timer.Tick += (_, _) =>
+        {
+            try { Animate(); }
+            catch (Exception ex)
+            {
+                activePreview = null;
+                previewLayers = null;
+                feedback.Text = "Composition preview stopped: " + ex.Message;
+            }
+        };
         SelectTemplate(selectedId);
         RefreshCards();
         timer.Start();

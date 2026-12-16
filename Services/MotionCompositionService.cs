@@ -145,6 +145,8 @@ internal static class MotionCompositionService
     {
         GraphicOverlayService.Validate(graphic);
         var composition = graphic.Composition ?? throw new InvalidOperationException("Missing composition.");
+        if (!double.IsFinite(requiredEnd) || requiredEnd <= 0 || requiredEnd > 86400)
+            throw new InvalidDataException("Invalid composition source interval.");
         var layers = PlanValidated(graphic with { Composition = null }, composition.Settings,
             composition.SourceDuration, settings.FrameRate.Value, composition.ExitDuration);
         var clips = new List<RenderClip>();
@@ -166,6 +168,32 @@ internal static class MotionCompositionService
         return new RenderSequence(clips.ToArray(), Math.Max(requiredEnd, layers.Max(l => l.Start + l.Duration)),
             settings, ColourSettings: new ColourManagementSettings(),
             TransparentComposition: true);
+    }
+
+    // Detached read-only parameter collections are required by timeline
+    // snapshots and clipboard operations, not merely record equality.
+    internal static TitleGraphic Detach(TitleGraphic title) => title with
+    {
+        Shapes = title.Shapes is null ? null : Array.AsReadOnly(title.Shapes.ToArray()),
+        Composition = title.Composition is { } c ? c with
+        {
+            Settings = c.Settings with { Overrides = c.Settings.Overrides is { } values
+                ? Array.AsReadOnly(values.ToArray()) : null }
+        } : null
+    };
+
+    internal static bool SameArtwork(TitleGraphic a, TitleGraphic b)
+    {
+        if ((a with { Shapes = null, Composition = null }) !=
+            (b with { Shapes = null, Composition = null }) ||
+            !Same(a.Shapes, b.Shapes)) return false;
+        if (a.Composition is not { } ac || b.Composition is not { } bc)
+            return a.Composition is null && b.Composition is null;
+        return ac.SourceDuration == bc.SourceDuration && ac.ExitDuration == bc.ExitDuration &&
+            (ac.Settings with { Overrides = null }) == (bc.Settings with { Overrides = null }) &&
+            Same(ac.Settings.Overrides, bc.Settings.Overrides);
+        static bool Same<T>(IEnumerable<T>? a, IEnumerable<T>? b) =>
+            a is null ? b is null : b is not null && a.SequenceEqual(b);
     }
 
     internal static ClipKeyframe[] Keys(MotionCompositionLayer layer)

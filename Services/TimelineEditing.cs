@@ -486,7 +486,7 @@ internal sealed record TimelineClipState(
             RotationDegrees = RotationDegrees, Zoom = Zoom,
             PositionX = PositionX, PositionY = PositionY, VolumeDb = VolumeDb,
             Fit = Fit,
-            Title = Title is null ? null : Title with { Shapes = Title.Shapes?.ToArray() },
+            Title = Title is null ? null : MotionCompositionService.Detach(Title),
             CaptionSpeaker = CaptionSpeaker, CaptionGroupId = CaptionGroupId,
             CaptionPreset = CaptionPreset,
             Stabilization = Stabilization, VideoKey = VideoKey,

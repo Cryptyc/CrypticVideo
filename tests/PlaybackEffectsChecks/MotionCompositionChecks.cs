@@ -73,6 +73,23 @@ internal static class MotionCompositionChecks
         var filter = TimelineRenderService.BuildFilterGraph(snapshot, output, includeAudio: false);
         Require(filter.Contains("black@0") && filter.Contains("format=bgra[n0_vout]"),
             "grouped composition output is not transparent");
+        var mutable = new[] { new MotionLayerOverride(0, X: 10) };
+        parent.Title = artwork with { Composition = new MotionComposition(
+            new LayeredMotionSettings(MotionTextUnit.Word, Overrides: mutable), 4, .2) };
+        var saved = TimelineClipState.Capture(parent);
+        mutable[0] = mutable[0] with { X = 50 };
+        Require(saved.Restore().Title!.Composition!.Settings.Overrides!.Single().X == 10,
+            "undo snapshot shares mutable composition data");
+        Require(TimelineClipState.Capture(parent).Title!.Composition!.Settings.Overrides!.Single().X == 50,
+            "changed composition was not detected");
+        var nativeRejected = false;
+        try { NativeHdrNestedPlan.Flatten(snapshot); }
+        catch (NotSupportedException) { nativeRejected = true; }
+        Require(nativeRejected, "native HDR flattened transparent composition");
+        var animated = MotionCompositionService.Plan(new TitleGraphic(Text: "TEST"),
+            new LayeredMotionSettings(Preset: MotionEntrancePreset.Pop, Exit: MotionExitPreset.Shrink), 4, 30, .3);
+        Require(MotionCompositionService.Keys(animated.Single()).Count(k => k.Property == ClipKeyframeProperty.Zoom) == 4,
+            "entrance/exit key generation");
         Console.WriteLine("PASS advanced motion composition contracts");
     }
 }

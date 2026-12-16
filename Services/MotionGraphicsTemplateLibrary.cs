@@ -276,7 +276,8 @@ internal static class MotionGraphicsTemplateLibrary
             "style-" + style.Name.ToUpperInvariant(),
             style.Name, "Saved Styles",
             "Existing saved title style. Apply or add motion with the inspector.",
-            style.Graphic, 5, 0, 0, 1, 0,
+            style.Graphic with { Composition = null, TextUnit = MotionTextUnit.Whole,
+                TextUnitIndex = -1, SuppressPanel = false, SuppressText = false }, 5, 0, 0, 1, 0,
             Array.Empty<ClipKeyframe>(), .25, .25)).ToArray();
 
     public static List<MotionGraphicsTemplate> LoadCustom()
@@ -347,7 +348,7 @@ internal static class MotionGraphicsTemplateLibrary
             string.IsNullOrWhiteSpace(category) || category.Trim().Length > 48)
             throw new InvalidOperationException(
                 "Select a title between 0.5 and 120 seconds, and enter a name and category.");
-        var duration = clip.Duration;
+        var duration = clip.Title.Composition?.SourceDuration ?? clip.Duration;
         var keys = clip.Keyframes.Where(k => k.Property is
             ClipKeyframeProperty.PositionX or ClipKeyframeProperty.PositionY or
             ClipKeyframeProperty.Rotation or ClipKeyframeProperty.Zoom)
@@ -358,8 +359,8 @@ internal static class MotionGraphicsTemplateLibrary
             clip.Title with { Shapes = clip.Title.Shapes?.ToArray(), Composition = null },
             duration, clip.PositionX, clip.PositionY, clip.Zoom,
             clip.RotationDegrees, keys,
-            Math.Min(clip.VideoFadeIn, duration / 2),
-            Math.Min(clip.VideoFadeOut, duration / 2),
+            clip.Title.Composition is null ? Math.Min(clip.VideoFadeIn, duration / 2) : 0,
+            clip.Title.Composition?.ExitDuration ?? Math.Min(clip.VideoFadeOut, duration / 2),
             Transition: clip.VideoTransition,
             TransitionSoftness: clip.VideoTransitionSoftness,
             TransitionEasing: clip.VideoTransitionEasing,

@@ -109,8 +109,37 @@ internal static class GraphicOverlayService
 
     // Small, bounded browser preview; production materialises the very
     // same plan as independent PNG-backed timeline clips.
+    internal sealed class CompositionPreviewCache : IDisposable
+    {
+        private readonly Dictionary<TitleGraphic, SKImage> _images = new();
+        private (int Width, int Height) _canvas;
+
+        internal SKImage Get(TitleGraphic title, int cw, int ch, int width, int height)
+        {
+            if (_canvas != (cw, ch)) { Clear(); _canvas = (cw, ch); }
+            if (_images.TryGetValue(title, out var image)) return image;
+            if (_images.Count >= MotionCompositionService.MaxLayers) Clear();
+            using var surface = SKSurface.Create(new SKImageInfo(width, height,
+                SKColorType.Rgba8888, SKAlphaType.Premul)) ??
+                throw new InvalidOperationException("Cannot allocate motion preview artwork.");
+            surface.Canvas.Scale(width / (float)cw, height / (float)ch);
+            PaintTitle(surface.Canvas, title, cw, ch);
+            image = surface.Snapshot();
+            _images.Add(title, image);
+            return image;
+        }
+
+        public void Clear()
+        {
+            foreach (var image in _images.Values) image.Dispose();
+            _images.Clear();
+        }
+        public void Dispose() => Clear();
+    }
+
     internal static byte[] RenderCompositionThumbnail(
-        IReadOnlyList<MotionCompositionLayer> layers, double time, SequenceSettings settings)
+        IReadOnlyList<MotionCompositionLayer> layers, double time, SequenceSettings settings,
+        CompositionPreviewCache? cache = null)
     {
         var (cw, ch) = TitleCanvas(settings);
         var scale = Math.Min(400f / cw, 225f / ch);
@@ -147,7 +176,9 @@ internal static class GraphicOverlayService
                 var zoom = (float)Value(ClipKeyframeProperty.Zoom, place.Zoom);
                 canvas.Scale(zoom, zoom);
                 canvas.Translate(-cw / 2f, -ch / 2f);
-                PaintTitle(canvas, layer.Graphic, cw, ch, clear: false);
+                if (cache is null) PaintTitle(canvas, layer.Graphic, cw, ch, clear: false);
+                else canvas.DrawImage(cache.Get(layer.Graphic, cw, ch, width, height),
+                    new SKRect(0, 0, cw, ch));
             }
             finally { canvas.Restore(); }
         }

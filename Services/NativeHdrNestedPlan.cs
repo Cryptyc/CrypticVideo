@@ -18,7 +18,8 @@ internal static class NativeHdrNestedPlan
             if(video.Length!=1 || video[0].NestedSequence is not { } child)
                 throw new NotSupportedException("Nested HDR compositing requires an isolated native subgraph.");
             var clip=video[0];
-            if(sequence.VideoPrerollFrames!=0 || child.VideoPrerollFrames!=0 ||
+            if(sequence.TransparentComposition || child.TransparentComposition ||
+                sequence.VideoPrerollFrames!=0 || child.VideoPrerollFrames!=0 ||
                 !Equals(sequence.Settings,child.Settings) || !Equals(sequence.ColourSettings,child.ColourSettings) ||
                 Math.Abs(clip.Start)>1e-8 || Math.Abs(clip.SourceIn)>1e-8 ||
                 Math.Abs(clip.Duration-sequence.DurationSeconds)>1e-8 ||

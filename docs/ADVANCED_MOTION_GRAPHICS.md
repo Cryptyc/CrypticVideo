@@ -24,7 +24,9 @@ compositor. No claim of new GPU vector/text rasterisation or native HDR parity.
 Limits: 12 internal layers, 120 seconds authored duration, no layered captions.
 Current text segmentation is grapheme-aware but complex shaping, kerning,
 ligature and bidi parity is unqualified. Advanced per-layer masks, arbitrary
-curve editing, cache/performance and native D3D graphics remain outstanding.
+curve editing, native D3D graphics and full performance qualification remain outstanding.
+The browser caches a small raster for each layer during animation and disposes
+all images on template changes or close.
 The software browser thumbnail is an approximation of frame rendering.
 
 Windows validation: run PlaybackEffectsChecks; verify transparency over moving

@@ -37,6 +37,9 @@ internal static class TitleStyleLibrary
 
     internal static void Save(string name, TitleGraphic graphic)
     {
+        // Styles are appearance only; motion recipes live in the motion library.
+        graphic = graphic with { Composition = null, TextUnit = MotionTextUnit.Whole,
+            TextUnitIndex = -1, SuppressPanel = false, SuppressText = false };
         name = name.Trim();
         if (name.Length is < 1 or > 48 || !Valid(graphic))
             throw new ArgumentException("Enter a valid style name (1-48 characters).");

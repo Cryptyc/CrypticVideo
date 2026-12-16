@@ -40,10 +40,8 @@ internal sealed class TimelinePayloadCache
     {
         var current = c.Title;
         if (current is null) { _title=null; return null; }
-        if (_title is not null && (current with { Shapes=null }) == (_title with { Shapes=null }) &&
-            Same(current.Shapes,_title.Shapes)) return _title;
-        _title = current with { Shapes = current.Shapes is null ? null :
-            Array.AsReadOnly(current.Shapes.ToArray()) };
+        if (_title is not null && MotionCompositionService.SameArtwork(current, _title)) return _title;
+        _title = MotionCompositionService.Detach(current);
         return _title;
     }
     public void SeedTitle(TitleGraphic? title) => _title = title;
