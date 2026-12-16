@@ -279,7 +279,7 @@ internal sealed class KeyframeCurveEditor : Control
     protected override void OnPointerMoved(PointerEventArgs e)
     {
         base.OnPointerMoved(e);
-        if (EditedClip is null || _dragging is null) return;
+        if (EditedClip is null || _dragging is null || !IsEnabled) return;
         var position = e.GetPosition(this);
         var original = _dragging;
         ClipKeyframe moved;

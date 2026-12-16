@@ -33,6 +33,39 @@ internal sealed class KeyframePanel : UserControl
     private readonly ComboBox _easingPicker;
     private readonly TextBlock _list;
     private bool _syncingEasing;
+    private TimelineClip? _gestureClip;
+    private ClipKeyframe[]? _acceptedKeys;
+
+    private void BeginLinkedGesture()
+    {
+        _gestureClip = _host.SelectedClip;
+        _acceptedKeys = _gestureClip?.Keyframes.ToArray();
+        _host.BeginEdit();
+    }
+
+    private void LinkedGestureChanged()
+    {
+        if (_gestureClip is not { } clip || _acceptedKeys is not { } before) return;
+        if (_host.SelectedClip != clip || _host.Project.LockedTracks[clip.TrackIndex] ||
+            !LinkedAnimationEditing.TryMirror(_host.Project,clip,before))
+        {
+            clip.Keyframes.Clear();
+            clip.Keyframes.AddRange(before);
+            _host.SetStatus("Animation edit rejected: linked key collision, locked track or incompatible clip bounds.");
+            _curve.InvalidateVisual();
+            _dope.InvalidateVisual();
+            return;
+        }
+        _acceptedKeys = clip.Keyframes.ToArray();
+        _host.ClipChangedLive(clip);
+    }
+
+    private void EndLinkedGesture()
+    {
+        _gestureClip = null;
+        _acceptedKeys = null;
+        _host.CommitEdit();
+    }
 
     public KeyframePanel(IClipEditHost host)
     {
@@ -77,12 +110,12 @@ internal sealed class KeyframePanel : UserControl
         buttons.Children.Add(_next);
         panel.Children.Add(buttons);
 
-        _curve.EditStarting += _host.BeginEdit;
+        _curve.EditStarting += BeginLinkedGesture;
+        _curve.EditCompleted += EndLinkedGesture;
         _curve.Edited += () =>
         {
-            if (_host.SelectedClip is { } clip) _host.ClipChangedLive(clip);
+            LinkedGestureChanged();
         };
-        _curve.EditCompleted += _host.CommitEdit;
         _curve.SeekRequested += _host.SeekTo;
         var graphMode = new ComboBox
         {
@@ -120,13 +153,12 @@ internal sealed class KeyframePanel : UserControl
             "↑/↓ nudges values 1% (Shift: 10%). Ctrl+A selects all; Delete removes."));
         _dope = new KeyframeDopeSheet();
         _dope.ActiveProperty = ActiveProperty;
-        _dope.EditStarting += _host.BeginEdit;
+        _dope.EditStarting += BeginLinkedGesture;
         _dope.Edited += () =>
         {
-            if (_host.SelectedClip is { } clip)
-                _host.ClipChangedLive(clip);
+            LinkedGestureChanged();
         };
-        _dope.EditCompleted += _host.CommitEdit;
+        _dope.EditCompleted += EndLinkedGesture;
         _dope.SeekRequested += _host.SeekTo;
         _dope.ActivePropertyRequested += property => ActiveProperty = property;
         _selectionCount = new TextBlock
@@ -236,6 +268,61 @@ internal sealed class KeyframePanel : UserControl
         };
         panel.Children.Add(presets);
         panel.Children.Add(applyPreset);
+        var customName = new TextBox { Watermark = "Animation preset name" };
+        var customPicker = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
+        List<UserAnimationPreset> custom = new();
+        void ReloadPresets()
+        {
+            custom = UserAnimationPresets.Load();
+            customPicker.ItemsSource = custom.Select(p => p.Name).ToArray();
+            customPicker.SelectedIndex = custom.Count > 0 ? 0 : -1;
+        }
+        ReloadPresets();
+        var saveCustom = new Button { Content = "Save clip animation as preset" };
+        saveCustom.Click += (_,_) =>
+        {
+            if (_host.SelectedClip is not { } clip) return;
+            try
+            {
+                var preset = UserAnimationPresets.Capture(clip,customName.Text ?? "");
+                UserAnimationPresets.Save(custom.Where(p => !p.Name.Equals(preset.Name,StringComparison.OrdinalIgnoreCase)).Append(preset).ToList());
+                ReloadPresets();
+                _host.SetStatus("Saved animation preset.");
+            }
+            catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException)
+            { _host.SetStatus(ex.Message); }
+        };
+        var applyCustom = new Button { Content = "Apply saved preset to empty lanes" };
+        applyCustom.Click += (_,_) =>
+        {
+            if (_host.SelectedClip is not { } clip || _host.Project.LockedTracks[clip.TrackIndex] ||
+                customPicker.SelectedIndex < 0 || customPicker.SelectedIndex >= custom.Count) return;
+            var keys = UserAnimationPresets.Fit(custom[customPicker.SelectedIndex],clip,_host.Project.FrameRate);
+            if (keys.Count == 0) { _host.SetStatus("Preset cannot fit empty compatible lanes."); return; }
+            BeginLinkedGesture();
+            clip.Keyframes.AddRange(keys);
+            clip.Keyframes.Sort((a,b) => a.Time.CompareTo(b.Time));
+            LinkedGestureChanged();
+            EndLinkedGesture();
+            _host.ClipChanged(clip);
+        };
+        var deleteCustom = new Button { Content = "Delete saved preset" };
+        deleteCustom.Click += (_,_) =>
+        {
+            if (customPicker.SelectedIndex < 0 || customPicker.SelectedIndex >= custom.Count) return;
+            try
+            {
+                UserAnimationPresets.Save(custom.Where((p,i) => i != customPicker.SelectedIndex).ToList());
+                ReloadPresets();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+            { _host.SetStatus(ex.Message); }
+        };
+        panel.Children.Add(customName);
+        panel.Children.Add(saveCustom);
+        panel.Children.Add(customPicker);
+        panel.Children.Add(applyCustom);
+        panel.Children.Add(deleteCustom);
 
         _list = new TextBlock
         {
@@ -310,6 +397,7 @@ internal sealed class KeyframePanel : UserControl
             clip.IsAdjustmentLayer ==
                 (ActiveProperty == ClipKeyframeProperty.AdjustmentStrength) &&
             WithLinkedVolume(clip, ActiveProperty).All(item =>
+                !_host.Project.LockedTracks[item.TrackIndex] &&
                 _curveClipboard.CanPaste(item, ActiveProperty,
                     EffectSlider.ClipTime(_host.Project, item), _host.Project.FrameRate));
     }
@@ -329,7 +417,9 @@ internal sealed class KeyframePanel : UserControl
         var targets = WithLinkedVolume(clip, property).ToArray();
         // Validate every linked clip before touching any curve. A shorter
         // companion audio clip must never be left half-pasted.
-        if (targets.Any(item => !_curveClipboard.CanPaste(item, property,
+        if (targets.Any(item => _host.Project.LockedTracks[item.TrackIndex] ||
+                _host.Project.PlayheadSeconds < item.Start || _host.Project.PlayheadSeconds > item.Start+item.Duration ||
+                !_curveClipboard.CanPaste(item, property,
                 EffectSlider.ClipTime(_host.Project, item), _host.Project.FrameRate)))
         {
             _host.SetStatus("Curve cannot be pasted here: incompatible properties " +
@@ -368,10 +458,11 @@ internal sealed class KeyframePanel : UserControl
         }
         var time = EffectSlider.ClipTime(project, clip);
         var value = clip.EffectValue(property, time);
-        _host.BeginEdit();
-        foreach (var item in WithLinkedVolume(clip, property))
-            item.SetKeyframe(property, time, value);
-        _host.CommitEdit();
+        if (_host.Project.LockedTracks[clip.TrackIndex]) return;
+        BeginLinkedGesture();
+        clip.SetKeyframe(property,time,value);
+        LinkedGestureChanged();
+        EndLinkedGesture();
         _host.ClipChanged(clip);
         _host.SetStatus($"Added {property} keyframe at {time:0.00}s in {clip.Name}.");
     }
@@ -382,11 +473,11 @@ internal sealed class KeyframePanel : UserControl
         if (clip is null) return;
         var property = ActiveProperty;
         var time = EffectSlider.ClipTime(_host.Project, clip);
-        _host.BeginEdit();
-        var changed = false;
-        foreach (var item in WithLinkedVolume(clip, property))
-            changed |= item.RemoveKeyframe(property, time);
-        _host.CommitEdit();
+        if (_host.Project.LockedTracks[clip.TrackIndex]) return;
+        BeginLinkedGesture();
+        var changed = clip.RemoveKeyframe(property,time);
+        if (changed) LinkedGestureChanged();
+        EndLinkedGesture();
         if (changed) _host.ClipChanged(clip);
         _host.SetStatus(changed ? "Keyframe removed." : "No keyframe at this playhead position.");
     }
@@ -399,9 +490,10 @@ internal sealed class KeyframePanel : UserControl
         var time = EffectSlider.ClipTime(_host.Project, clip);
         var frames = clip.Keyframes.Where(k => k.Property == property)
             .OrderBy(k => k.Time).ToArray();
+        var tolerance = .5 / Math.Max(1,_host.Project.FrameRate);
         var target = direction < 0
-            ? frames.LastOrDefault(k => k.Time < time - .015)
-            : frames.FirstOrDefault(k => k.Time > time + .015);
+            ? frames.LastOrDefault(k => k.Time < time - tolerance)
+            : frames.FirstOrDefault(k => k.Time > time + tolerance);
         if (target is not null) _host.SeekTo(clip.Start + target.Time);
     }
 
@@ -431,10 +523,12 @@ internal sealed class KeyframePanel : UserControl
         if (clip is null || keyframe is null || _host.Project.LockedTracks[clip.TrackIndex]) return;
         var easing = (KeyframeEasing)_easingPicker.SelectedIndex;
         if (keyframe.Easing == easing) return;
-        _host.BeginEdit();
+        BeginLinkedGesture();
         clip.Keyframes.Remove(keyframe);
         clip.Keyframes.Add(keyframe with { Easing = easing });
-        _host.CommitEdit();
+        clip.Keyframes.Sort((a,b) => a.Time.CompareTo(b.Time));
+        LinkedGestureChanged();
+        EndLinkedGesture();
         _host.ClipChanged(clip);
     }
 

@@ -243,6 +243,11 @@ internal sealed class EffectSlider : UserControl
                 clip.Keyframes.Any(k => k.Property == p);
             var time = ClipTime(host.Project, clip);
 
+            var volumeTargets = title == "Volume" ? LinkedAnimationEditing.Targets(host.Project,clip) : new[] {clip};
+            if (volumeTargets.Any(c => host.Project.LockedTracks[c.TrackIndex] ||
+                (animated && (host.Project.PlayheadSeconds < c.Start || host.Project.PlayheadSeconds > c.Start+c.Duration)))) return;
+            var previous = clip.Keyframes.ToArray();
+
             // Always deliver explicit user commands to the clip, including
             // Reset at a value the model already holds. A second Reset must
             // be able to invalidate an out-of-date preview, not be dropped
@@ -258,14 +263,16 @@ internal sealed class EffectSlider : UserControl
             else
                 write(clip, value);
 
-            if (title == "Volume" && !string.IsNullOrEmpty(clip.LinkGroupId))
+            if (title == "Volume")
             {
-                foreach (var linked in TimelineEditing.WithLinkedClips(host.Project, new[] { clip.Id }))
+                if (animated && !LinkedAnimationEditing.TryMirror(host.Project,clip,previous))
                 {
-                    if (linked.Id == clip.Id) continue;
-                    if (animated) linked.SetKeyframe(ClipKeyframeProperty.VolumeDb, time, value);
-                    else linked.VolumeDb = value;
+                    clip.Keyframes.Clear(); clip.Keyframes.AddRange(previous);
+                    host.SetStatus("Linked volume key edit rejected.");
+                    host.ClipChanged(clip);
+                    return;
                 }
+                if (!animated) foreach (var linked in volumeTargets) linked.VolumeDb = value;
             }
             host.MarkDirty();
             host.ClipChanged(clip);

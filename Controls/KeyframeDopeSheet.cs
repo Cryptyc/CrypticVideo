@@ -65,8 +65,8 @@ internal sealed class KeyframeDopeSheet : Control
     {
         if (_clipId != clip?.Id)
         {
+            EndDrag();
             _selected.Clear();
-            _drag = null;
             _clipId = clip?.Id;
             SelectionChanged?.Invoke();
         }
@@ -105,7 +105,7 @@ internal sealed class KeyframeDopeSheet : Control
 
     public int RemoveSelected()
     {
-        if (EditedClip is not { } clip || _selected.Count == 0) return 0;
+        if (EditedClip is not { } clip || !IsEnabled || _selected.Count == 0) return 0;
         EditStarting?.Invoke();
         var removed = InspectorKeyframeWorkflow.Remove(clip, _selected);
         _selected.Clear();
@@ -261,7 +261,7 @@ internal sealed class KeyframeDopeSheet : Control
     protected override void OnPointerMoved(PointerEventArgs e)
     {
         base.OnPointerMoved(e);
-        if (_drag is null || EditedClip is not { } clip) return;
+        if (_drag is null || EditedClip is not { } clip || _selected.Count == 0 || !IsEnabled) return;
         var width = Math.Max(1, Bounds.Width - LabelWidth - RightMargin);
         var delta = (long)Math.Round((e.GetPosition(this).X - _dragX) /
             width * clip.Duration * FrameRate);
@@ -310,7 +310,7 @@ internal sealed class KeyframeDopeSheet : Control
     /// snapshot operation. No other lanes or interpolators are touched.</summary>
     private void NudgeSelection(int frames, double valuePercent)
     {
-        if (EditedClip is not { } clip || _selected.Count == 0) return;
+        if (EditedClip is not { } clip || !IsEnabled || _selected.Count == 0) return;
         EditStarting?.Invoke();
         var changed = frames != 0
             ? InspectorKeyframeWorkflow.Translate(clip, _selected,

@@ -25,10 +25,21 @@ internal sealed class KeyframeMotionPath : Control
     public event Action? EditCompleted;
     public event Action<double>? SeekRequested;
 
-    public KeyframeMotionPath() { Height = MinHeight = 184; ClipToBounds = true; }
-    private Rect Plot => new(12, 12, Math.Max(1, Bounds.Width - 24), Math.Max(1, Bounds.Height - 24));
-    private Point Map(double x, double y) => new(Plot.X + (x + 960) / 1920 * Plot.Width,
-        Plot.Y + (y + 540) / 1080 * Plot.Height);
+    public KeyframeMotionPath(bool viewer = false)
+    {
+        IsViewer = viewer;
+        if (!viewer) Height = MinHeight = 184;
+        ClipToBounds = true;
+    }
+    public bool IsViewer { get; }
+    public double CanvasAspect { get; set; } = 16d/9;
+    public double PositionWidth { get; set; } = 1920;
+    public double PositionHeight { get; set; } = 1080;
+    public void FinishGesture() => End();
+    private Rect Plot => IsViewer ? ViewerCanvas.Area(Bounds.Size, CanvasAspect)
+        : new(12, 12, Math.Max(1, Bounds.Width - 24), Math.Max(1, Bounds.Height - 24));
+    private Point Map(double x, double y) => new(Plot.Center.X + x / PositionWidth * Plot.Width,
+        Plot.Center.Y + y / PositionHeight * Plot.Height);
     public void Show(TimelineClip? clip, double playhead)
     {
         if (!ReferenceEquals(clip, _clip)) End();
@@ -48,12 +59,18 @@ internal sealed class KeyframeMotionPath : Control
     public override void Render(DrawingContext context)
     {
         base.Render(context);
-        context.DrawRectangle(_background, new Pen(_grid), Plot);
-        context.DrawLine(new Pen(_grid), Map(-960, 0), Map(960, 0));
-        context.DrawLine(new Pen(_grid), Map(0, -540), Map(0, 540));
+        if (Plot.Width < 1 || Plot.Height < 1) return;
+        if (!IsViewer)
+        {
+            context.DrawRectangle(_background, new Pen(_grid), Plot);
+            context.DrawLine(new Pen(_grid), Map(-960, 0), Map(960, 0));
+            context.DrawLine(new Pen(_grid), Map(0, -540), Map(0, 540));
+        }
+        using var clipArea = context.PushClip(Plot);
         if (_clip is not { IsAudio: false, IsAdjustmentLayer: false } clip) return;
         var xs = Keys(clip, ClipKeyframeProperty.PositionX);
         var ys = Keys(clip, ClipKeyframeProperty.PositionY);
+        if (xs.Length == 0 && ys.Length == 0) return;
         var previous = At(clip, xs, ys, 0);
         // Include all key times; short segments must not vanish between samples.
         var times = Enumerable.Range(1, 128).Select(i => clip.Duration * i / 128)
@@ -79,6 +96,7 @@ internal sealed class KeyframeMotionPath : Control
         var xs = Keys(clip, ClipKeyframeProperty.PositionX);
         var ys = Keys(clip, ClipKeyframeProperty.PositionY);
         var p = e.GetPosition(this);
+        if (!Plot.Contains(p)) return;
         double Distance(double t)
         {
             var q = At(clip, xs, ys, t);
@@ -100,8 +118,9 @@ internal sealed class KeyframeMotionPath : Control
         base.OnPointerMoved(e);
         if (_dragTime is not double t || _dragClip is not { } clip) return;
         var p = e.GetPosition(this);
-        var x = Math.Clamp((p.X - Plot.X) / Plot.Width, 0, 1) * 1920 - 960;
-        var y = Math.Clamp((p.Y - Plot.Y) / Plot.Height, 0, 1) * 1080 - 540;
+        if (Plot.Width < 1 || Plot.Height < 1) return;
+        var x = ClipKeyframeMath.ClampValue(ClipKeyframeProperty.PositionX, (p.X-Plot.Center.X)/Plot.Width*PositionWidth);
+        var y = ClipKeyframeMath.ClampValue(ClipKeyframeProperty.PositionY, (p.Y-Plot.Center.Y)/Plot.Height*PositionHeight);
         var kx = clip.Keyframes.FindIndex(k => k.Property == ClipKeyframeProperty.PositionX && Math.Abs(k.Time - t) < 1e-8);
         var ky = clip.Keyframes.FindIndex(k => k.Property == ClipKeyframeProperty.PositionY && Math.Abs(k.Time - t) < 1e-8);
         if (kx < 0 || ky < 0) return;
