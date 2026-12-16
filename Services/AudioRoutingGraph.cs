@@ -56,6 +56,7 @@ internal static class AudioRoutingGraph
     // sum at unity for identical stereo channels; no synthesized LFE.
     internal static string SpeakerFilter(MixerSpeakerPosition speaker, SurroundPanSettings? pan = null)
     {
+        if (speaker == MixerSpeakerPosition.Source51) return "aformat=channel_layouts=5.1";
         if (speaker == MixerSpeakerPosition.Pan51)
         {
             var gains = SurroundGains(pan ?? new SurroundPanSettings());
@@ -152,14 +153,15 @@ internal static class AudioRoutingGraph
         foreach (var (track, raw) in rawTracks.OrderBy(x => x.Key))
         {
             var route = Route(track);
+            var native = surround && !tapping && NativeSurroundRouting.IsTrack(sequence, track);
             var pre = $"[routePre{track}]";
             output.Append(raw + $"apad=pad_dur={seconds},atrim=duration={seconds},asetpts=PTS-STARTPTS," +
-                ChannelFilter(route.ChannelMapping) + "," +
+                (native ? "aformat=channel_layouts=5.1" : ChannelFilter(route.ChannelMapping)) + "," +
                 AudioMixerFilterBuilder.TrackInserts(Strip(track)) + pre + ";");
             pre = SplitSends(track, pre, true);
             var post = $"[routePost{track}]";
             output.Append(pre + AudioMixerFilterBuilder.TrackFader(Strip(track),
-                sequence.AudioAutomationStart) + post + ";");
+                sequence.AudioAutomationStart, native ? 6 : 2) + post + ";");
             programme[track] = post;
         }
 
@@ -176,7 +178,7 @@ internal static class AudioRoutingGraph
                 output.Append(programme[detector] +
                     $"asplit=2[routeDetectorProgramme{detector}][routeDetectorTap{detector}];");
                 output.Append($"[routeDetectorTap{detector}]apad=pad_dur={seconds}," +
-                    $"atrim=duration={seconds},asetpts=PTS-STARTPTS[routeDetector{detector}];");
+                    $"atrim=duration={seconds},asetpts=PTS-STARTPTS,aformat=channel_layouts=stereo[routeDetector{detector}];");
                 output.Append(programme[target] + $"[routeDetector{detector}]" +
                     AudioMixerFilterBuilder.DuckingFilter(Strip(target)) + $"[routeDucked{target}];");
                 programme[detector] = $"[routeDetectorProgramme{detector}]";

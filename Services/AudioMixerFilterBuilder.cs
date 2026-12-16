@@ -72,7 +72,7 @@ internal static class AudioMixerFilterBuilder
         return filters.Count == 0 ? "anull" : string.Join(",", filters);
     }
 
-    internal static string TrackFader(AudioTrackSettings strip, double sequenceOffset = 0)
+    internal static string TrackFader(AudioTrackSettings strip, double sequenceOffset = 0, int channels = 2)
     {
         var filters = new List<string>();
         if (strip.GainAutomation is { Count: > 0 } gain)
@@ -80,7 +80,7 @@ internal static class AudioMixerFilterBuilder
             // volume:eval=frame steps once per decoder block. Evaluate each
             // sample instead, matching managed preview's timeline envelope.
             var expression = "pow(10\\,(" + Envelope(gain, sequenceOffset) + ")/20)";
-            filters.Add("aeval=exprs='val(0)*" + expression + "|val(1)*" + expression + "'");
+            filters.Add("aeval=exprs='" + string.Join("|", Enumerable.Range(0, channels).Select(c => $"val({c})*" + expression)) + "'" + (channels == 6 ? ":channel_layout=5.1" : ""));
         }
         else if (strip.GainDb != 0)
             filters.Add($"volume={Linear(strip.GainDb)}");
@@ -91,16 +91,23 @@ internal static class AudioMixerFilterBuilder
             // supports t (sample time in seconds) and allows true live
             // left/right pan curves with no additional decoder.
             var expression = Envelope(pan, sequenceOffset);
-            filters.Add("aeval=exprs='val(0)*cos(max(0\\,(" + expression +
-                "))*PI/2)|val(1)*cos(max(0\\,-(" + expression +
-                "))*PI/2)'");
+            string Pan(int c)
+            {
+                if (channels == 6 && c is 2 or 3) return $"val({c})";
+                var right = c is 1 or 5;
+                return $"val({c})*cos(max(0\\," + (right ? "-" : "") + "(" + expression + "))*PI/2)";
+            }
+            filters.Add("aeval=exprs='" + string.Join("|", Enumerable.Range(0, channels).Select(Pan)) +
+                "'" + (channels == 6 ? ":channel_layout=5.1" : ""));
         }
         else if (strip.Pan != 0)
         {
             // Stereo balance: centre preserves both source channels.
             var left = strip.Pan > 0 ? Math.Cos(strip.Pan * Math.PI / 2) : 1;
             var right = strip.Pan < 0 ? Math.Cos(-strip.Pan * Math.PI / 2) : 1;
-            filters.Add($"pan=stereo|c0={N(left)}*c0|c1={N(right)}*c1");
+            filters.Add(channels == 6
+                ? $"pan=5.1|FL={N(left)}*FL|FR={N(right)}*FR|FC=FC|LFE=LFE|BL={N(left)}*BL|BR={N(right)}*BR"
+                : $"pan=stereo|c0={N(left)}*c0|c1={N(right)}*c1");
         }
 
         filters.Add("anull");

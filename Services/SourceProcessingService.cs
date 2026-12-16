@@ -60,10 +60,10 @@ internal static class SourceProcessingService
     public static string AudioEffects(IEnumerable<StackEffect>? effects) =>
         StackEffectFilterBuilder.Audio(effects);
 
-    public static string AudioAfterTiming(IEnumerable<StackEffect>? effects)
+    public static string AudioAfterTiming(IEnumerable<StackEffect>? effects, string? normalization = null)
     {
         var filters = AudioEffects(effects);
-        return AudioNormalization + (filters.Length == 0 ? "" : "anull" + filters + ",");
+        return (normalization ?? AudioNormalization) + (filters.Length == 0 ? "" : "anull" + filters + ",");
     }
 
     public static string AudioAnalysisPrefix(SourceMediaSettings settings) =>

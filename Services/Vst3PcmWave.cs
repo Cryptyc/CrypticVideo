@@ -16,12 +16,15 @@ internal static class Vst3PcmWave
         return checked((long)Math.Round(duration * Rate));
     }
 
-    internal static long WriteHeader(Stream stream, long frames)
+    internal static long WriteHeader(Stream stream, long frames, int channels = 2)
     {
         if (frames < 0) throw new ArgumentOutOfRangeException(nameof(frames));
-        var bytes = checked(frames * FrameBytes);
-        var rf64 = bytes > uint.MaxValue - (RiffHeaderBytes - 8);
-        var header = rf64 ? Rf64HeaderBytes : RiffHeaderBytes;
+        if (channels is not (2 or 6)) throw new ArgumentOutOfRangeException(nameof(channels));
+        var frameBytes = channels * 4;
+        var bytes = checked(frames * frameBytes);
+        var extra = channels == 6 ? 24 : 0;
+        var rf64 = bytes > uint.MaxValue - (RiffHeaderBytes + extra - 8);
+        var header = (rf64 ? Rf64HeaderBytes : RiffHeaderBytes) + extra;
         using var writer = new BinaryWriter(stream, Encoding.ASCII, leaveOpen: true);
         void Tag(string value) => writer.Write(Encoding.ASCII.GetBytes(value));
         Tag(rf64 ? "RF64" : "RIFF");
@@ -34,11 +37,16 @@ internal static class Vst3PcmWave
             writer.Write((ulong)bytes); writer.Write((ulong)frames);
             writer.Write(0u); // no additional large chunks
         }
-        Tag("fmt "); writer.Write(16u);
-        writer.Write((ushort)3); // IEEE float
-        writer.Write((ushort)2); writer.Write((uint)Rate);
-        writer.Write((uint)(Rate * FrameBytes)); writer.Write((ushort)FrameBytes);
+        Tag("fmt "); writer.Write(channels == 6 ? 40u : 16u);
+        writer.Write((ushort)(channels == 6 ? 0xfffe : 3)); // extensible or IEEE float
+        writer.Write((ushort)channels); writer.Write((uint)Rate);
+        writer.Write((uint)(Rate * frameBytes)); writer.Write((ushort)frameBytes);
         writer.Write((ushort)32);
+        if (channels == 6)
+        {
+            writer.Write((ushort)22); writer.Write((ushort)32); writer.Write(0x3fu);
+            writer.Write(new Guid("00000003-0000-0010-8000-00aa00389b71").ToByteArray());
+        }
         Tag("fact"); writer.Write(4u);
         writer.Write(frames > uint.MaxValue ? uint.MaxValue : (uint)frames);
         Tag("data"); writer.Write(rf64 ? uint.MaxValue : (uint)bytes);
@@ -46,8 +54,10 @@ internal static class Vst3PcmWave
         return header;
     }
 
-    internal static long ReadHeader(Stream stream)
+    internal static long ReadHeader(Stream stream, int expectedChannels = 2)
     {
+        if (expectedChannels is not (2 or 6)) throw new ArgumentOutOfRangeException(nameof(expectedChannels));
+        var frameBytes = expectedChannels * 4;
         using var reader = new BinaryReader(stream, Encoding.ASCII, leaveOpen: true);
         string Tag() => Encoding.ASCII.GetString(reader.ReadBytes(4));
         var type = Tag();
@@ -69,10 +79,10 @@ internal static class Vst3PcmWave
                 var bytes = type == "RF64" && size == uint.MaxValue
                     ? largeData ?? throw new InvalidDataException("Missing RF64 ds64 data size.")
                     : size;
-                if (!formatted || bytes < 0 || bytes % FrameBytes != 0 ||
-                    bytes > limit - start || (largeFrames.HasValue && largeFrames.Value != bytes / FrameBytes))
+                if (!formatted || bytes < 0 || bytes % frameBytes != 0 ||
+                    bytes > limit - start || (largeFrames.HasValue && largeFrames.Value != bytes / frameBytes))
                     throw new InvalidDataException("Invalid VST3 WAV sample data.");
-                return bytes / FrameBytes;
+                return bytes / frameBytes;
             }
             if (size > limit - start) throw new InvalidDataException("Truncated VST3 WAV chunk.");
             if (tag == "ds64" && type == "RF64" && size >= 28)
@@ -89,19 +99,24 @@ internal static class Vst3PcmWave
                 var format = reader.ReadUInt16(); var channels = reader.ReadUInt16();
                 var rate = reader.ReadUInt32(); var byteRate = reader.ReadUInt32();
                 var align = reader.ReadUInt16(); var bits = reader.ReadUInt16();
-                formatted = format == 3 && channels == 2 && rate == Rate &&
-                    byteRate == Rate * FrameBytes && align == FrameBytes && bits == 32;
+                var validFormat = format == 3 && expectedChannels == 2;
+                if (format == 0xfffe && expectedChannels == 6 && size >= 40)
+                    validFormat = reader.ReadUInt16() == 22 && reader.ReadUInt16() == 32 &&
+                        reader.ReadUInt32() == 0x3f && new Guid(reader.ReadBytes(16)) ==
+                        new Guid("00000003-0000-0010-8000-00aa00389b71");
+                formatted = validFormat && channels == expectedChannels && rate == Rate &&
+                    byteRate == Rate * frameBytes && align == frameBytes && bits == 32;
             }
             stream.Position = checked(start + size + (size & 1));
         }
         throw new InvalidDataException("Missing VST3 float WAV sample data.");
     }
 
-    internal static void Validate(string path, long expectedFrames)
+    internal static void Validate(string path, long expectedFrames, int channels = 2)
     {
         using var stream = File.OpenRead(path);
-        if (ReadHeader(stream) != expectedFrames ||
-            stream.Length - stream.Position != checked(expectedFrames * FrameBytes))
+        if (ReadHeader(stream, channels) != expectedFrames ||
+            stream.Length - stream.Position != checked(expectedFrames * channels * 4))
             throw new InvalidDataException("VST3 intermediate sample count differs from its scheduled length.");
     }
 }

@@ -34,7 +34,7 @@ internal sealed record RenderClip(
     string ClipId = "", string SourceGeneration = "", bool StableVideoClock = false,
     double MaskTimelineDuration = 0, double MaskSourceAspect = 0,
     [property: System.Text.Json.Serialization.JsonIgnore] ClipIntermediateReference? PreviewIntermediate = null,
-    bool PreparedOpticalReverse = false)
+    bool PreparedOpticalReverse = false, string SourceAudioLayout = "")
 {
     public ClipTimeRemap TimeRemap => Remap ?? new();
     public double FullMaskDuration => MaskTimelineDuration>0 ? MaskTimelineDuration : MaskLocalStart+Duration;
@@ -332,6 +332,7 @@ internal static class TimelineRenderService
                     Vst3Effects: RenderSnapshotReuse.DetachVst(clip.Vst3Effects),
                     SourceCorrection: !clip.IsAudio && asset?.SourceSettings.Correction is { IsNeutral: false } correction ? correction : null,
                     SourceAudioMapping: asset?.SourceSettings.AudioMapping ?? SourceAudioMapping.Original,
+                    SourceAudioLayout: asset?.AudioChannelLayout ?? "",
                     SourceEffects: RenderSnapshotReuse.DetachStack(asset?.SourceSettings.Effects),
                     ClipId: clip.Id, SourceGeneration: asset?.SourceGeneration ?? "",
                     StableVideoClock: RequiresStableSourceClock(asset, sequence.Settings.FrameRate,
@@ -428,6 +429,7 @@ internal static class TimelineRenderService
             settings.AudioBitrateKbps is < 64 or > 320)
             throw new ArgumentException("Video bitrate must be 0.5–120 Mbps and audio 64–320 kbps.");
         if (!Enum.IsDefined(settings.AudioLayout)) throw new ArgumentException("Invalid audio channel layout.");
+        if (settings.AudioLayout == AudioDeliveryLayout.Surround51) NativeSurroundRouting.Validate(sequence);
         if (settings.AudioLayout == AudioDeliveryLayout.Surround51 &&
             Vst3EffectRules.Active(sequence.MasterAudio?.Vst3Effects).Count != 0)
             throw new ArgumentException("5.1 output requires stereo-only master VST3 inserts to be bypassed. Submix inserts remain supported.");
@@ -845,6 +847,9 @@ internal static class TimelineRenderService
             audio = audio.Where(item =>
                 !Strip(item.clip.TrackIndex).Mute &&
                 (!anySolo || Strip(item.clip.TrackIndex).Solo)).ToArray();
+            var surround = settings.AudioLayout == AudioDeliveryLayout.Surround51 &&
+                sequence.RoutingTap is null && !sequence.RoutingTrackTap.HasValue;
+            if (surround) NativeSurroundRouting.Validate(sequence);
             for (var n = 0; n < audio.Length; n++)
             {
                 var (clip, index) = audio[n];
@@ -853,7 +858,9 @@ internal static class TimelineRenderService
                 output.Append(SourceProcessingService.AudioMapping(clip.SourceAudioMapping));
                 output.Append(TimeRemapFilterBuilder.Audio(clip,
                     sequence.FramesPerSecond));
-                output.Append(SourceProcessingService.AudioAfterTiming(clip.SourceEffects));
+                output.Append(surround && NativeSurroundRouting.IsTrack(sequence, clip.TrackIndex)
+                    ? SourceProcessingService.AudioAfterTiming(clip.SourceEffects, NativeSurroundRouting.Normalize(clip.SourceAudioLayout))
+                    : SourceProcessingService.AudioAfterTiming(clip.SourceEffects));
                 var gain = ClipEffectFilterBuilder.VolumeExpression(clip.Effects, clip.Keyframes);
                 output.Append($"volume={gain}:eval=frame");
                 output.Append(StackEffectFilterBuilder.Audio(clip.Effects.EffectStack));
@@ -878,8 +885,6 @@ internal static class TimelineRenderService
             }
 
             var buses = new List<string>();
-            var surround = settings.AudioLayout == AudioDeliveryLayout.Surround51 &&
-                sequence.RoutingTap is null && !sequence.RoutingTrackTap.HasValue;
             var tapping = sequence.RoutingTap is not null || sequence.RoutingTrackTap.HasValue;
             var routed = AudioRoutingGraph.ActiveHere(sequence) || surround || tapping;
             var rawTracks = new Dictionary<int, string>();
@@ -1003,7 +1008,7 @@ internal static class TimelineRenderService
         // may fail, in which case export stops instead of silently losing
         // the user's effects or replacing an existing output file.
         await using var vst3 = await Vst3AudioPreparation.PrepareAsync(
-            sequence, token, progress);
+            sequence, token, progress, surround: settings.AudioLayout == AudioDeliveryLayout.Surround51);
         sequence = vst3.Sequence;
         if (settings.CaptionDelivery != SubtitleDeliveryMode.BurnIn)
             sequence = CaptionDeliveryService.WithoutBurnedCaptions(sequence);

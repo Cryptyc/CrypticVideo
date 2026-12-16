@@ -2655,6 +2655,26 @@ Check("continuous restoration is identified before preview slicing", () =>
     Expect(!DialogueCleanupFilterBuilder.RequiresContinuousHistory(new DialogueCleanupSettings(LoudnessMatchGainDb: 3)), "stateless gain bounced");
 });
 
+Check("native 5.1 route preserves source layout and six-channel gain", () =>
+{
+    var clip = new RenderClip("native", "fixture.wav", 0, 0, 1, 0,
+        new ClipEffects(), true, true, "", Array.Empty<ClipKeyframe>(),
+        VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0, SourceAudioLayout: "5.1(side)");
+    var strip = new AudioTrackSettings(Routing: new TrackAudioRouting(MasterSpeaker: MixerSpeakerPosition.Source51),
+        GainAutomation: new[] { new AudioAutomationPoint(0, 0), new AudioAutomationPoint(1, -6) });
+    var sequence = new RenderSequence(new[] { clip }, 1, SequenceSettings.Default,
+        new[] { strip }, new MasterAudioSettings(LimiterEnabled: false));
+    var graph = TimelinePreviewGraph.AudioFilter(sequence, true);
+    Expect(graph.Contains("SL-BL|SR-BR") && graph.Contains("val(5)*") &&
+        graph.Contains("aformat=channel_layouts=5.1"), "native channel graph downmixed or lost gain");
+    Expect(!TimelinePreviewGraph.AudioFilter(sequence).Contains("SL-BL"), "stereo mode unexpectedly used surround graph");
+    using var stream = new MemoryStream();
+    var header = Vst3PcmWave.WriteHeader(stream, 2, 6);
+    stream.Write(new byte[48]);
+    stream.Position = 0;
+    Expect(Vst3PcmWave.ReadHeader(stream, 6) == 2 && stream.Position == header, "six-channel extensible WAV invalid");
+});
+
 Check("5.1 object panning has constant bed power and explicit LFE", () =>
 {
     foreach (var x in new[] { -1d, -.5, 0, .5, 1 })

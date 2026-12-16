@@ -88,7 +88,7 @@ public partial class MainWindow
                 throw new InvalidOperationException("Install the updated VST3 worker before starting playback.");
             return true;
         }
-        var key = VstPreviewKey(sequence);
+        var key = VstPreviewKey(sequence) + (_surroundMonitoring ? ":51" : ":stereo");
         if (_vstPreparedAudio is { } prepared && _vstPreparedKey == key)
         {
             // Undo may restore the cached graph while a different bounce
@@ -114,18 +114,18 @@ public partial class MainWindow
         SetStatus("Preparing continuous restoration / VST3 audio stems for playback. " +
             "The original project and video frames remain unchanged…");
         _ = PrepareVstAudioPreviewAsync(sequence, key, revision, sequenceId,
-            cancel, cancel.Token);
+            cancel, cancel.Token, _surroundMonitoring);
         return false;
     }
 
     private async Task PrepareVstAudioPreviewAsync(RenderSequence source,
         string key, long revision, string sequenceId, CancellationTokenSource owner,
-        CancellationToken token)
+        CancellationToken token, bool surround)
     {
         Vst3PreparedAudio? prepared = null;
         try
         {
-            prepared = await Vst3AudioPreparation.PrepareAsync(source, token, prepareRestoration: true);
+            prepared = await Vst3AudioPreparation.PrepareAsync(source, token, prepareRestoration: true, surround: surround);
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
                 if (_closing || token.IsCancellationRequested ||

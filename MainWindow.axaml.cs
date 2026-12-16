@@ -2504,6 +2504,7 @@ public partial class MainWindow : Window
             // Keep the snapshot from BEFORE VST3 stems replace its audio, so
             // CanKeepPlaybackAudio still sees that plug-ins are involved.
             var captured = sequence;
+            if (_surroundMonitoring) NativeSurroundRouting.Validate(sequence);
             if (_surroundMonitoring && Vst3EffectRules.Active(sequence.MasterAudio?.Vst3Effects).Count != 0)
             {
                 PausePlayback();

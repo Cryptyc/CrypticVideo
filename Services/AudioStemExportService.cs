@@ -58,6 +58,7 @@ internal static class AudioStemExportService
             source.DurationSeconds <= 0 || source.DurationSeconds > 86400)
             throw new ArgumentException("Invalid audio delivery length or layout.");
         if (!Directory.Exists(parent)) throw new DirectoryNotFoundException(parent);
+        if (layout == AudioDeliveryLayout.Surround51) NativeSurroundRouting.Validate(source);
         var master = source.MasterAudio ?? new MasterAudioSettings();
         if (layout == AudioDeliveryLayout.Surround51 && Vst3EffectRules.Active(master.Vst3Effects).Count > 0)
             throw new InvalidOperationException("Bypass stereo-only master VST3 inserts for 5.1 delivery.");
@@ -75,7 +76,7 @@ internal static class AudioStemExportService
             await using var prepared = await Vst3AudioPreparation.PrepareAsync(source with
             {
                 MasterAudio = master with { Vst3Effects = null }
-            }, token, progress);
+            }, token, progress, surround: layout == AudioDeliveryLayout.Surround51);
             var mix = prepared.Sequence;
             for (int i = 0; i < plan.Count; i++)
             {
