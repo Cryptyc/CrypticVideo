@@ -77,6 +77,20 @@ internal static class MotionCompositionChecks
             var bytes = await Render(hdr, 1, profile);
             Require(!bytes.AsSpan().SequenceEqual(new byte[bytes.Length]), "empty HDR frame");
         }
+        var artwork = new TitleGraphic(Text: "", Shapes: new[] {
+            new MotionShape(Width: 900, Height: 500, Fill: "#80FF0000", StrokeWidth: 0),
+            new MotionShape(Width: 500, Height: 300, Fill: "#800000FF", StrokeWidth: 0)
+        }, Composition: new MotionComposition(new LayeredMotionSettings(Stagger: 0,
+            Entrance: .1, Preset: MotionEntrancePreset.Fade, Exit: MotionExitPreset.None), 2, 0));
+        using (var exactTimeout = new CancellationTokenSource(TimeSpan.FromMinutes(2)))
+        {
+            var exact = await MotionFullResolutionPreview.RenderAsync(artwork,
+                sequence.Settings with { Width = width, Height = height }, 1, exactTimeout.Token, ffmpeg);
+            using var png = SKBitmap.Decode(exact);
+            Require(png is not null && png.Width == width && png.Height == height &&
+                png.GetPixel(0, 0).Alpha == 0 && png.GetPixel(width / 2, height / 2).Alpha is >= 190 and <= 193,
+                "exact browser inspection lost full-size transparent composition");
+        }
         Console.WriteLine($"Motion graphics software pixel checks: {timer.Elapsed.TotalMilliseconds:0} ms");
         if (!native) return;
         Require(NativeGpuDecoder.IsInstalled, "Windows rebuilt native runtime is required");

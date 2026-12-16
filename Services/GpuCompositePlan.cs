@@ -231,6 +231,8 @@ internal sealed class GpuCompositePlan
     internal GpuCompositePlan ResizeHdrMonitor(int width,int height)
     {
         if(NativeHdrProfile==VideoColourSpace.Rec709)throw new NotSupportedException("HDR resize requires native HDR.");
+        if (HasResidentMotion && Math.Abs(width / (double)height - 16d / 9d) > .001)
+            throw new NotSupportedException("Resident motion resize requires a matching canvas.");
         var settings=Graph.Snapshot.Settings;
         var layers=Layers.Select(l=>l.IsAdjustment?l:l with {
             DeliveryGeometry=GpuDeliveryGeometry.Create(settings,width,height,l.SourceWidth,l.SourceHeight,l.Clip.Fit)
@@ -690,6 +692,7 @@ internal sealed class GpuCompositePlan
         var width = deliveryCanvas ? (deliveryWidth == 0 ? sequence.Settings.Width : deliveryWidth) : 960;
         var height = deliveryCanvas ? (deliveryHeight == 0 ? sequence.Settings.Height : deliveryHeight) : 540;
         var surrogate = NativeMotionResidentPlan.Root(sequence, width, height);
+        media = NativeMotionResidentPlan.WithArtworkMedia(sequence, media);
         var root = Build(surrogate, media, nativeHdr: nativeHdr, exactFramePlayback: exactFramePlayback,
             deliveryCanvas: deliveryCanvas, deliveryWidth: width, deliveryHeight: height);
         var groups = sequence.Clips.Where(c => c.NestedSequence?.TransparentComposition == true)

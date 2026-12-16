@@ -284,6 +284,8 @@ public partial class MainWindow
             Content = "Refresh animated preview", Classes = { "ghost" }
         };
         detailPanel.Children.Add(previewButton);
+        var exactPreviewButton = new Button { Content = "Inspect full-resolution composition frame", Classes = { "ghost" } };
+        detailPanel.Children.Add(exactPreviewButton);
         var applyRow = new StackPanel
         {
             Orientation = Orientation.Horizontal, Spacing = 7
@@ -409,10 +411,12 @@ public partial class MainWindow
         MotionGraphicsTemplate? activePreview = null;
         MotionCompositionLayer[]? previewLayers = null;
         long lastCompositionFrame = -1;
+        CancellationTokenSource? exactRequest = null;
+        bool exactPaused = false;
 
         void Animate()
         {
-            if (activePreview is not { } template || _motionTemplateWindow != window)
+            if (exactPaused || activePreview is not { } template || _motionTemplateWindow != window)
                 return;
             var time = clock.Elapsed.TotalSeconds % template.Duration;
             if (previewLayers is { } layers)
@@ -460,6 +464,8 @@ public partial class MainWindow
 
         void RefreshPreview()
         {
+            exactRequest?.Cancel();
+            exactPaused = false;
             var template = SelectedTemplate();
             if (template is null) return;
             try
@@ -653,6 +659,47 @@ public partial class MainWindow
         category.SelectionChanged += (_, _) => RefreshCards();
         favouritesOnly.IsCheckedChanged += (_, _) => RefreshCards();
         previewButton.Click += (_, _) => RefreshPreview();
+        exactPreviewButton.Click += async (_, _) =>
+        {
+            if (!SameProject() || activePreview is not { Composition: { } composition } template ||
+                previewLayers is null) { feedback.Text = "Select a layered graphics template first."; return; }
+            exactRequest?.Cancel();
+            using var request = new CancellationTokenSource();
+            exactRequest = request;
+            exactPaused = true;
+            exactPreviewButton.IsEnabled = false;
+            var time = clock.Elapsed.TotalSeconds % template.Duration;
+            var settings = project.ActiveSequence.Settings;
+            feedback.Text = "Rendering exact composition frame…";
+            try
+            {
+                var graphic = template.Graphic with { Composition = new MotionComposition(composition,
+                    template.Duration, template.FadeOut) };
+                var png = await MotionFullResolutionPreview.RenderAsync(graphic, settings, time, request.Token);
+                if (request.IsCancellationRequested || !ReferenceEquals(exactRequest, request) ||
+                    _motionTemplateWindow != window || !SameProject()) return;
+                using var bytes = new MemoryStream(png);
+                var bitmap = new Bitmap(bytes);
+                var old = preview.Source as Bitmap;
+                preview.Source = bitmap;
+                old?.Dispose();
+                preview.RenderTransform = new TransformGroup();
+                preview.Opacity = 1;
+                playbackLabel.Text = $"Exact {settings.Width}×{settings.Height} frame · {time:0.00}s";
+                feedback.Text = "Refresh animated preview to resume playback.";
+            }
+            catch (OperationCanceledException) when (request.IsCancellationRequested) { }
+            catch (Exception ex)
+            {
+                if (!request.IsCancellationRequested && _motionTemplateWindow == window)
+                { exactPaused = false; feedback.Text = ex.Message; }
+            }
+            finally
+            {
+                if (ReferenceEquals(exactRequest, request)) exactRequest = null;
+                if (_motionTemplateWindow == window) exactPreviewButton.IsEnabled = true;
+            }
+        };
         strength.ValueChanged += (_, _) =>
         {
             strengthLabel.Text = $"Motion strength · {strength.Value:0}%";
@@ -912,6 +959,7 @@ public partial class MainWindow
         window.Closed += (_, _) =>
         {
             timer.Stop();
+            exactRequest?.Cancel();
             previewRaster.Dispose();
             if (ReferenceEquals(_motionTemplateWindow, window))
                 _motionTemplateWindow = null;

@@ -26,6 +26,7 @@ internal sealed class MotionCompositionEditorWindow : Window
     private int _dragLayer;
     private double _dragWidth;
     private bool _closed;
+    private CancellationTokenSource? _exactRequest;
 
     public MotionCompositionEditorWindow(TitleGraphic title, SequenceSettings settings, double time)
     {
@@ -49,7 +50,9 @@ internal sealed class MotionCompositionEditorWindow : Window
         var apply = new Button { Content = "Apply composition" };
         var cancel = new Button { Content = "Cancel" };
         var reset = new Button { Content = "Reset selected position" };
+        var inspect = new Button { Content = "Full-resolution frame" };
         controls.Children.Add(apply); controls.Children.Add(cancel); controls.Children.Add(reset);
+        controls.Children.Add(inspect);
         _status = new TextBlock { TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
         controls.Children.Add(_status);
         Grid.SetRow(controls, 2); Grid.SetColumnSpan(controls, 2); root.Children.Add(controls);
@@ -62,6 +65,7 @@ internal sealed class MotionCompositionEditorWindow : Window
             var p = _plan[_layers.SelectedIndex].Placement;
             Move(_layers.SelectedIndex, p, -p.X, -p.Y);
         };
+        inspect.Click += async (_, _) => await InspectAsync(inspect);
         apply.Click += (_, _) => Close(MotionCompositionService.Detach(_draft));
         cancel.Click += (_, _) => Close(null);
         _image.PointerPressed += (_, e) =>
@@ -87,7 +91,7 @@ internal sealed class MotionCompositionEditorWindow : Window
         _image.PointerCaptureLost += (_, _) => _dragStart = null;
         Closed += (_, _) =>
         {
-            _closed = true; _cache.Dispose(); (_image.Source as Bitmap)?.Dispose(); _image.Source = null;
+            _closed = true; _exactRequest?.Cancel(); _cache.Dispose(); (_image.Source as Bitmap)?.Dispose(); _image.Source = null;
         };
         Draw();
     }
@@ -127,6 +131,7 @@ internal sealed class MotionCompositionEditorWindow : Window
     private void Draw()
     {
         if (_closed) return;
+        _exactRequest?.Cancel();
         try
         {
             using var bytes = new MemoryStream(GraphicOverlayService.RenderCompositionThumbnail(_plan,
@@ -137,6 +142,38 @@ internal sealed class MotionCompositionEditorWindow : Window
             UpdateStatus();
         }
         catch (Exception ex) { _status.Text = ex.Message; }
+    }
+
+    private async Task InspectAsync(Button button)
+    {
+        if (_closed) return;
+        _exactRequest?.Cancel();
+        using var request = new CancellationTokenSource();
+        _exactRequest = request;
+        button.IsEnabled = false;
+        _status.Text = "Rendering exact composition frame…";
+        try
+        {
+            var png = await MotionFullResolutionPreview.RenderAsync(_draft, _settings, _time.Value, request.Token);
+            if (_closed || request.IsCancellationRequested || !ReferenceEquals(_exactRequest, request)) return;
+            using var bytes = new MemoryStream(png);
+            var bitmap = new Bitmap(bytes);
+            var old = _image.Source as Bitmap;
+            _image.Source = bitmap;
+            old?.Dispose();
+            _status.Text = $"Exact {_settings.Width}×{_settings.Height} composition frame · scrub to resume";
+        }
+        catch (OperationCanceledException) when (request.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            if (!_closed && ReferenceEquals(_exactRequest, request) && !request.IsCancellationRequested)
+                _status.Text = ex.Message;
+        }
+        finally
+        {
+            if (ReferenceEquals(_exactRequest, request)) _exactRequest = null;
+            if (!_closed) button.IsEnabled = true;
+        }
     }
 
     private void UpdateStatus()

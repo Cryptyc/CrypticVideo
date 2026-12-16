@@ -69,6 +69,34 @@ internal static class NativeMotionResidentPlan
         return scene with { Clips = root.ToArray() };
     }
 
+    // Generated artwork does not belong to the media bin. Read its actual
+    // immutable PNG header for live native HDR/delivery geometry rather than
+    // inventing metadata or launching a probe process on the UI thread.
+    internal static IReadOnlyList<MediaAsset> WithArtworkMedia(RenderSequence scene,
+        IReadOnlyList<MediaAsset> media)
+    {
+        var result = media.ToList();
+        var known = media.Select(m => m.FilePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var leaf in scene.Clips.Where(c => c.NestedSequence?.TransparentComposition == true)
+            .SelectMany(c => c.NestedSequence!.Clips))
+        {
+            if (!known.Add(leaf.SourcePath)) continue;
+            if (!GpuCompositePlan.SupportsHdrStill(leaf))
+                throw new NotSupportedException("Resident motion artwork is not an 8-bit PNG.");
+            using var file = File.OpenRead(leaf.SourcePath);
+            Span<byte> header = stackalloc byte[24];
+            file.ReadExactly(header);
+            var width = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(header[16..20]);
+            var height = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(header[20..24]);
+            if (width is < 2 or > 8192 || height is < 2 or > 8192)
+                throw new NotSupportedException("Resident motion artwork exceeds the native raster bounds.");
+            result.Add(new MediaAsset { FilePath = leaf.SourcePath, HasVideo = true,
+                Width = width, Height = height, VideoCodec = "png", PixelFormat = "rgba",
+                ColourInfo = new MediaColourInfo(Detected: SourceColourOverride.Rec709, FullRange: true, Rgb: true) });
+        }
+        return result;
+    }
+
     // Independent parity sampling/probe list. The actual root and child
     // stages are constructed separately by GpuCompositePlan.
     internal static RenderSequence Admission(RenderSequence scene, int width, int height)
