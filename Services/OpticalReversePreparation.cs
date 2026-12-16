@@ -165,6 +165,20 @@ internal sealed class OpticalReversePreparation : IAsyncDisposable
             throw new InvalidDataException("Cannot certify optical reverse chunk frame count.");
         return frames;
     }
+    // Layout-only conversions: no chroma resampling or bit-depth reduction.
+    // RGB/alpha and unsupported transfer/range conversions still fail closed.
+    internal static string PlanarStorageFormat(string format)=>format switch
+    {
+        "nv12" or "nv21"=>"yuv420p",
+        "nv16" or "yuyv422" or "uyvy422" or "yvyu422"=>"yuv422p",
+        "p010le"=>"yuv420p10le","p016le"=>"yuv420p16le",
+        "p210le"=>"yuv422p10le","p216le"=>"yuv422p16le",
+        "p410le"=>"yuv444p10le","p416le"=>"yuv444p16le",
+        "yuv420p" or "yuv422p" or "yuv444p" or "yuv420p10le" or "yuv422p10le" or "yuv444p10le" or
+        "yuv420p12le" or "yuv422p12le" or "yuv444p12le" or "yuv420p16le" or "yuv422p16le" or "yuv444p16le"
+            =>format,
+        _=>throw new NotSupportedException("Bounded optical flow cannot preserve this source pixel format.")
+    };
     private async Task<RenderClip> PrepareClipAsync(RenderClip clip,SequenceFrameRate rate,bool preview,CancellationToken token)
     {
         string source=preview && !NeedsHighPrecision(clip) && !string.IsNullOrEmpty(clip.PreviewVideoPath)?clip.PreviewVideoPath!:clip.SourcePath;
@@ -176,14 +190,7 @@ internal sealed class OpticalReversePreparation : IAsyncDisposable
         if(precision && media.RotationDegrees!=0)throw new NotSupportedException("Precision flow needs unrotated source planes.");
         // These are the planar formats shared by the interpolation filters
         // and FFV1. Fail closed instead of silently discarding precision/alpha.
-        string pixels=media.PixelFormat switch
-        {
-            "nv12"=>"yuv420p","p010le"=>"yuv420p10le",
-            "yuv420p" or "yuv422p" or "yuv444p" or "yuv420p10le" or "yuv422p10le" or "yuv444p10le" or
-            "yuv420p12le" or "yuv422p12le" or "yuv444p12le" or "yuv420p16le" or "yuv422p16le" or "yuv444p16le"
-                =>media.PixelFormat,
-            _=>throw new NotSupportedException("Bounded optical reverse cannot preserve this source pixel format.")
-        };
+        string pixels=PlanarStorageFormat(media.PixelFormat);
         if(clip.ColourInfo is { BitDepth:>8 } && !pixels.EndsWith("le",StringComparison.Ordinal))
             throw new NotSupportedException("Optical reverse proxy does not preserve source precision.");
         int chunk=ChunkFrames(media.Width,media.Height,pixels.EndsWith("le",StringComparison.Ordinal)?8:4);
@@ -225,7 +232,7 @@ internal sealed class OpticalReversePreparation : IAsyncDisposable
         else
         {
             var script=Path.Combine(folder,"forward.filter");
-            await File.WriteAllTextAsync(script,TimeRemapFilterBuilder.OpticalReverseChronological(clip,rate,seek).TrimEnd(','),token).ConfigureAwait(false);
+            await File.WriteAllTextAsync(script,"format="+pixels+","+TimeRemapFilterBuilder.OpticalReverseChronological(clip,rate,seek).TrimEnd(','),token).ConfigureAwait(false);
             forward=Tool("ffmpeg","-v","error","-nostdin","-threads","2","-filter_threads","2",
                 "-ss",N(seek),"-t",N(span),"-i",source,"-map","0:v:0","-an","-/filter:v",script);
         }
@@ -286,7 +293,8 @@ internal sealed class OpticalReversePreparation : IAsyncDisposable
         // to another preparation. Keep the reservation and allow a retry.
         if(_folder is not null)
         {
-            try {if(Directory.Exists(_folder))Directory.Delete(_folder,true);}
+            try {Directory.Delete(_folder,true);}
+            catch(DirectoryNotFoundException) { }
             catch(Exception ex) when(ex is IOException or UnauthorizedAccessException)
             {
                 DiagnosticsLog.LogIgnored("Optical reverse temporary cleanup",ex);
