@@ -8,6 +8,18 @@ internal static class AudioReferencePolicy
     internal const int MaxInputs = 32;
     internal const long MaxEstimatedDelayBytes = 128L * 1024 * 1024;
 
+    internal static string BuildGraph(RenderSequence audio, bool surround)
+    {
+        var graph = TimelinePreviewGraph.AudioFilter(audio, surround);
+        if (!graph.EndsWith("[aout]", StringComparison.Ordinal))
+            throw new InvalidDataException("Export-reference graph has no final PCM output.");
+        var frames = Vst3PcmWave.Frames(audio.DurationSeconds)
+            .ToString(System.Globalization.CultureInfo.InvariantCulture);
+        // Preserve the exact rounded sample timeline even at fractional fps.
+        return graph[..^6] + "[referenceRaw];[referenceRaw]apad=whole_len=" + frames +
+            ",atrim=end_sample=" + frames + ",asetpts=PTS-STARTPTS[aout]";
+    }
+
     internal static bool CanRender(RenderSequence sequence)
     {
         var audio = TimelinePreviewGraph.ForAudio(sequence);

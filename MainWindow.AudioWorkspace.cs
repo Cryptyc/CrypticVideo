@@ -316,7 +316,7 @@ public partial class MainWindow
             Foreground = Brush.Parse("#AFC1D8"),
             TextWrapping = TextWrapping.Wrap, FontSize = 10
         });
-        body.Children.Add(SectionTitle("24-BAND AUDIO SPECTRUM"));
+        body.Children.Add(SectionTitle("24-BAND FRONT-PAIR AUDIO SPECTRUM"));
         _audioSpectrum = new AudioSpectrumView();
         body.Children.Add(_audioSpectrum);
         body.Children.Add(SectionTitle("POST-MASTER LOUDNESS"));

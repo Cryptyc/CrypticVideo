@@ -884,8 +884,9 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                     // Avoid opening silent/muted/unlinked video inputs
                     // and unused track media in the audio subprocess.
                     var audioWindow = TimelinePreviewGraph.ForAudio(window);
-                    script = await WriteScriptAsync(
-                        TimelinePreviewGraph.AudioFilter(audioWindow, surround), token);
+                    script = await WriteScriptAsync(exportReference
+                        ? AudioReferencePolicy.BuildGraph(audioWindow, surround)
+                        : TimelinePreviewGraph.AudioFilter(audioWindow, surround), token);
                     process = StartProcess(audioWindow, script, video: false,
                         hardware: false, maxFrames: 0, floatAudio: floatAudio, audioChannels: pcm.WaveFormat.Channels);
                     if (!RememberAudio(process, generation)) return;

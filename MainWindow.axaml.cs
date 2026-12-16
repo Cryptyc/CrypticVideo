@@ -1838,7 +1838,7 @@ public partial class MainWindow : Window
     {
         // GPU-first audio continuity is managed by TryApplyGpuLiveEdit.
         // VST3 stems remain snapshot-scoped and cannot use this fast path.
-        if (_surroundMonitoring || _activeGpuFirstPlayback || _professionalTrimPlaybackEnd.HasValue ||
+        if (_surroundMonitoring || _exportReferenceMonitoring || _activeGpuFirstPlayback || _professionalTrimPlaybackEnd.HasValue ||
             !_compositePlayer.IsPlaying || _activePlaybackSequence is not { } playing)
             return false;
         try

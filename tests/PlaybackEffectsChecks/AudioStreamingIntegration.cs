@@ -77,6 +77,44 @@ internal static class AudioStreamingIntegration
         Check(hits.SetEquals(expected), "Timeline impulse positions differ: " + string.Join(",", hits));
     }
 
+    private static async Task CheckFullReferenceAsync(string path, CancellationToken token)
+    {
+        var sequence = Sequence(new[] { Clip(path, 0, "reference") }, 1);
+        var strips = sequence.AudioTracks!.ToArray();
+        strips[3] = strips[3] with { GainAutomation = new[] {
+            new AudioAutomationPoint(0, 0), new AudioAutomationPoint(.5, -6) } };
+        sequence = sequence with { AudioTracks = strips };
+        var audio = TimelinePreviewGraph.ForAudio(sequence);
+        var script = Path.Combine(Path.GetTempPath(), "cryptic-reference-integration-" +
+            Guid.NewGuid().ToString("N") + ".txt");
+        try
+        {
+            await File.WriteAllTextAsync(script, AudioReferencePolicy.BuildGraph(audio, false), token);
+            using var process = FfmpegTimelinePreviewPlayer.StartProcess(audio, script,
+                video: false, hardware: false, maxFrames: 0);
+            using var cancellation = token.Register(() => ChildProcess.Kill(process));
+            var errors = process.StandardError.ReadToEndAsync(token);
+            using var stream = new MemoryStream();
+            await process.StandardOutput.BaseStream.CopyToAsync(stream, token);
+            await process.WaitForExitAsync(token);
+            Check(process.ExitCode == 0, "Full reference graph failed: " + await errors);
+            Check(stream.Length == Rate * 4, "Full reference graph changed scheduled sample count");
+            var expected = stream.ToArray();
+            var buffer = Buffer(); var ready = Ready();
+            var producer = Vst3RealtimePreview.ProduceReferenceAsync(sequence, 0, 1,
+                buffer, ready, false, token);
+            var staged = await DrainAsync(buffer, producer, Rate, token);
+            Check(await ready.Task, "Staged comparison failed to prime");
+            for (var i = 0; i < expected.Length; i += 2)
+            {
+                var a = BinaryPrimitives.ReadInt16LittleEndian(expected.AsSpan(i, 2));
+                var b = BinaryPrimitives.ReadInt16LittleEndian(staged.AsSpan(i, 2));
+                Check(Math.Abs((int)a - b) <= 2, "Staged/reference automation sample differs at " + i / 4);
+            }
+        }
+        finally { Vst3HostClient.SafeDelete(script); }
+    }
+
     public static async Task RunAsync()
     {
         var path = Fixture();
@@ -95,6 +133,8 @@ internal static class AudioStreamingIntegration
             var result = await DrainAsync(pcm, producer, 61 * Rate, token);
             Check(await ready.Task, "Long reference graph never primed");
             Impulses(result, starts.Select(s => (int)Math.Round(s * Rate) + Impulse).ToArray());
+
+            await CheckFullReferenceAsync(path, token);
 
             var effect = new Vst3EffectInstance("variable", "fake.vst3", new string('0', 32), "variable");
             var sequence = Sequence(new[] { Clip(path, 0, "dynamic") with
