@@ -223,21 +223,15 @@ public partial class MainWindow
                   _project.PlayheadSeconds < clip.Start + clip.Duration))
                 return;
             var localTime = ClipRelativeTime(clip);
-            void Apply(ClipKeyframeProperty property, double value) =>
-                ClipTransformEditing.Set(clip, property, localTime, value);
-            switch (action)
+            var accepted=action switch
             {
-                case ViewerTransformAction.Move:
-                    Apply(ClipKeyframeProperty.PositionX, values.PositionX);
-                    Apply(ClipKeyframeProperty.PositionY, values.PositionY);
-                    break;
-                case ViewerTransformAction.Scale:
-                    Apply(ClipKeyframeProperty.Zoom, values.Zoom);
-                    break;
-                case ViewerTransformAction.Rotate:
-                    Apply(ClipKeyframeProperty.Rotation, values.Rotation);
-                    break;
-            }
+                ViewerTransformAction.Move=>ClipTransformEditing.SetMany(clip,localTime,
+                    (ClipKeyframeProperty.PositionX,values.PositionX),(ClipKeyframeProperty.PositionY,values.PositionY)),
+                ViewerTransformAction.Scale=>ClipTransformEditing.Set(clip,ClipKeyframeProperty.Zoom,localTime,values.Zoom),
+                ViewerTransformAction.Rotate=>ClipTransformEditing.Set(clip,ClipKeyframeProperty.Rotation,localTime,values.Rotation),
+                _=>false
+            };
+            if(!accepted){SetStatus("Transform edit rejected: animation key limit or invalid values.");return;}
             MarkLiveTimelineDirty();
             _inspector?.Keyframes.InvalidateCurve();
             QueueEffectRefresh(clip);
@@ -295,11 +289,10 @@ public partial class MainWindow
         if (!CanEditViewerTransform(clip)) return;
         var time = ClipRelativeTime(clip!);
         BeginEdit();
-        ClipTransformEditing.Set(clip!, ClipKeyframeProperty.Rotation, time, 0);
-        ClipTransformEditing.Set(clip!, ClipKeyframeProperty.Zoom, time, 1);
-        ClipTransformEditing.Set(clip!, ClipKeyframeProperty.PositionX, time, 0);
-        ClipTransformEditing.Set(clip!, ClipKeyframeProperty.PositionY, time, 0);
+        var accepted=ClipTransformEditing.SetMany(clip!,time,(ClipKeyframeProperty.Rotation,0),
+            (ClipKeyframeProperty.Zoom,1),(ClipKeyframeProperty.PositionX,0),(ClipKeyframeProperty.PositionY,0));
         CommitEdit();
+        if(!accepted){SetStatus("Transform reset rejected: animation key limit.");return;}
         QueueEffectRefresh(clip!);
         UpdateInspector();
         SetStatus("Reset selected clip transform at playhead (undoable).");

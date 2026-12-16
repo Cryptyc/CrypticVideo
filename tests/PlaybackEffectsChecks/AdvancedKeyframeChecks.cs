@@ -305,6 +305,25 @@ internal static class AdvancedKeyframeChecks
             else if(ch==')')depth--;
         }
         Require(depth==0&&maxDepth<30,"dense curve expression exceeds bounded parser depth");
+        var aliasSource=new TimelineClip{Duration=2,LinkGroupId="alias"};
+        var aliasTarget=new TimelineClip{Start=.0000004,Duration=2,LinkGroupId="alias",IsAudio=true,TrackIndex=1};
+        linkedProject.Clips.Add(aliasSource);linkedProject.Clips.Add(aliasTarget);
+        aliasSource.Keyframes.AddRange(new[]{microA,microB});
+        var aliased=microB with {Time=microB.Time-aliasTarget.Start};
+        aliasTarget.Keyframes.Add(aliased);
+        aliasSource.RemoveKeyframe(microA.Property,microA.Time);
+        Require(!LinkedAnimationEditing.TryMirror(linkedProject,aliasSource,new[]{microA,microB}) &&
+            aliasTarget.Keyframes.SequenceEqual(new[]{aliased}),"ambiguous offset deletion changed companion");
+        var almostHold=new[]{new ClipKeyframe(property,0,-100,KeyframeEasing.Hold),
+            new ClipKeyframe(property,1+5e-10,100),new ClipKeyframe(property,2,100)};
+        Require(ClipKeyframeMath.EvaluateSorted(0,almostHold,1)==-100,"hold changed before exact key timestamp");
+        var full=new TimelineClip{Duration=10,PositionY=15};
+        full.Keyframes.AddRange(Enumerable.Range(0,2046).Select(k=>new ClipKeyframe(property,k/1000d,k%100)));
+        full.Keyframes.Add(new ClipKeyframe(ClipKeyframeProperty.PositionY,0,10));
+        var fullBefore=full.Keyframes.ToArray();
+        Require(!ClipTransformEditing.SetMany(full,5,(property,20),(ClipKeyframeProperty.PositionY,30)) &&
+            full.Keyframes.SequenceEqual(fullBefore)&&full.PositionY==15,
+            "multi-axis transform partially committed at key limit");
         Console.WriteLine("PASS advanced keyframe animation contracts");
     }
 }

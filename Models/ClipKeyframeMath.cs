@@ -279,12 +279,13 @@ internal static class ClipKeyframeMath
     // Plan before mutation so linked clips can each subdivide their own
     // curve at a common sequence timestamp, even after independent trims.
     internal static ClipKeyframe[]? PlanKeyEdit(TimelineClip clip,ClipKeyframeProperty property,
-        double time,double? requested=null,KeyframeEasing? easing=null)
+        double time,double? requested=null,KeyframeEasing? easing=null,IReadOnlyList<ClipKeyframe>? original=null)
     {
         if(!double.IsFinite(time)||time<0||time>clip.Duration ||
             (requested.HasValue&&!double.IsFinite(requested.Value)))return null;
-        var keys=clip.Keyframes.Where(k=>k.Property==property).OrderBy(k=>k.Time).ToArray();
-        var next=clip.Keyframes.ToList();
+        original??=clip.Keyframes;
+        var keys=original.Where(k=>k.Property==property).OrderBy(k=>k.Time).ToArray();
+        var next=original.ToList();
         var existing=keys.FirstOrDefault(k=>SameKey(k,property,time));
         if(existing is not null)
         {
@@ -386,9 +387,9 @@ internal static class ClipKeyframeMath
         }
         var before = points[lo - 1];
         var after = points[lo];
-        if (time >= after.Time - 1e-9) return after.Value;
+        if (time >= after.Time) return after.Value;
         var duration = after.Time - before.Time;
-        return duration <= 1e-9 ? after.Value :
+        return duration <= 0 ? after.Value :
             Segment(before, after, (time - before.Time) / duration);
     }
 

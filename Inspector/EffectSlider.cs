@@ -262,9 +262,16 @@ internal sealed class EffectSlider : UserControl
             else if (property is ClipKeyframeProperty.Rotation or
                 ClipKeyframeProperty.Zoom or ClipKeyframeProperty.PositionX or
                 ClipKeyframeProperty.PositionY)
-                ClipTransformEditing.Set(clip, property.Value, time, value);
+            {
+                if(!ClipTransformEditing.Set(clip,property.Value,time,value))
+                {host.SetStatus("Transform key edit rejected.");host.ClipChanged(clip);return;}
+            }
             else if (animated && property is { } key)
-                clip.SetKeyframe(key, time, value);
+            {
+                var plan=ClipKeyframeMath.PlanKeyEdit(clip,key,time,value);
+                if(plan is null){host.SetStatus("Animation key edit rejected.");host.ClipChanged(clip);return;}
+                ClipKeyframeMath.ApplyKeyPlan(clip,plan);
+            }
             else
                 write(clip, value);
 

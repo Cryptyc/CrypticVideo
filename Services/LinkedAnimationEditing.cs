@@ -24,7 +24,14 @@ internal static class LinkedAnimationEditing
         {
             if (project.LockedTracks[target.TrackIndex]) return false;
             var keys = target.Keyframes.ToList();
-            double Map(double t) => t + clip.Start - target.Start;
+            double Map(double t) => t + (clip.Start - target.Start);
+            long Slot(ClipKeyframe k)=>ClipKeyframeMath.TimeSlot(Math.Clamp(Map(k.Time),0,target.Duration));
+            bool Overlaps(ClipKeyframe k)=>Map(k.Time)>=-1e-6&&Map(k.Time)<=target.Duration+1e-6;
+            // Distinct primary slots can alias when shifted by a fractional
+            // microsecond. Never delete or replace an ambiguous companion.
+            var touched=removed.Concat(added).Where(Overlaps).Select(Slot).ToHashSet();
+            if(old.Where(Overlaps).GroupBy(Slot).Any(g=>g.Count()>1&&touched.Contains(g.Key)) ||
+                current.Where(Overlaps).GroupBy(Slot).Any(g=>g.Count()>1&&touched.Contains(g.Key)))return false;
             bool SameTime(ClipKeyframe key,double time) =>
                 ClipKeyframeMath.SameKey(key,ClipKeyframeProperty.VolumeDb,Math.Clamp(time,0,target.Duration));
             foreach (var key in removed)
