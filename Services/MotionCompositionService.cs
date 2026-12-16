@@ -5,12 +5,34 @@ namespace CrypticVideo.Services;
 
 // Inert, portable recipe. The normal timeline graph remains authoritative;
 // no executable expressions, font files, or GPU-specific project state.
-internal sealed record LayeredMotionSettings(
+public sealed record LayeredMotionSettings(
     MotionTextUnit Unit = MotionTextUnit.Whole, double Stagger = .12,
-    double Entrance = .35, double Travel = 80);
+    double Entrance = .35, double Travel = 80,
+    MotionEntrancePreset Preset = MotionEntrancePreset.Slide,
+    MotionExitPreset Exit = MotionExitPreset.Fade,
+    KeyframeEasing Easing = KeyframeEasing.EaseOut,
+    IReadOnlyList<MotionLayerOverride>? Overrides = null);
+
+public enum MotionEntrancePreset { Slide, Fade, Pop, Spin }
+public enum MotionExitPreset { Fade, Slide, Shrink, None }
+
+public sealed record MotionLayerOverride(int Index, double X = 0, double Y = 0,
+    double Zoom = 1, double Rotation = 0, double Opacity = 1, bool Visible = true);
+
+// The source clock survives trim/split via TimelineClip.SourceIn.
+// No renderer-specific assets are persisted.
+public sealed record MotionComposition(LayeredMotionSettings Settings,
+    double SourceDuration, double ExitDuration);
 
 internal sealed record MotionCompositionLayer(string Name, TitleGraphic Graphic,
-    double Start, double Duration, double Entrance, double Travel, double FadeOut);
+    double Start, double Duration, double Entrance, double Travel, double FadeOut,
+    MotionEntrancePreset Preset = MotionEntrancePreset.Slide,
+    MotionExitPreset Exit = MotionExitPreset.Fade,
+    KeyframeEasing Easing = KeyframeEasing.EaseOut,
+    MotionLayerOverride? Override = null)
+{
+    public MotionLayerOverride Placement => Override ?? new(0);
+}
 
 internal static class MotionCompositionService
 {
@@ -54,7 +76,24 @@ internal static class MotionCompositionService
         LayeredMotionSettings settings, double duration, double fps, double fadeOut)
     {
         GraphicOverlayService.Validate(graphic);
-        if (!Enum.IsDefined(settings.Unit) ||
+        return PlanValidated(graphic, settings, duration, fps, fadeOut);
+    }
+
+    internal static MotionCompositionLayer[] PlanValidated(TitleGraphic graphic,
+        LayeredMotionSettings settings, double duration, double fps, double fadeOut)
+    {
+        if (settings is null || !Enum.IsDefined(settings.Unit) ||
+            !Enum.IsDefined(settings.Preset) || !Enum.IsDefined(settings.Exit) ||
+            !Enum.IsDefined(settings.Easing) || settings.Easing == KeyframeEasing.Bezier ||
+            settings.Easing == KeyframeEasing.Hold ||
+            (settings.Overrides is { } overrides && (overrides.Count > MaxLayers ||
+                overrides.Any(o => o is null || o.Index < 0 || o.Index >= MaxLayers ||
+                    !double.IsFinite(o.X) || Math.Abs(o.X) > 960 ||
+                    !double.IsFinite(o.Y) || Math.Abs(o.Y) > 540 ||
+                    !double.IsFinite(o.Zoom) || o.Zoom is < .25 or > 4 ||
+                    !double.IsFinite(o.Rotation) || Math.Abs(o.Rotation) > 180 ||
+                    !double.IsFinite(o.Opacity) || o.Opacity is < 0 or > 1) ||
+                overrides.Select(o => o.Index).Distinct().Count() != overrides.Count)) ||
             !double.IsFinite(settings.Stagger) || settings.Stagger is < 0 or > 2 ||
             !double.IsFinite(settings.Entrance) || settings.Entrance is < .05 or > 3 ||
             !double.IsFinite(settings.Travel) || Math.Abs(settings.Travel) > 540 ||
@@ -65,7 +104,7 @@ internal static class MotionCompositionService
             graphic.SuppressText || graphic.SuppressPanel || graphic.HighlightWordIndex != -1)
             throw new InvalidDataException("Invalid layered composition. Use an ordinary non-caption title.");
         var art = new List<(string Name, TitleGraphic Graphic)>();
-        var empty = graphic with { Shapes = null, SuppressPanel = true };
+        var empty = graphic with { Shapes = null, SuppressPanel = true, Composition = null };
         foreach (var shape in graphic.Shapes ?? Array.Empty<MotionShape>())
             art.Add(("Shape " + (art.Count + 1),
                 empty with { Shapes = new[] { shape }, SuppressText = true }));
@@ -84,7 +123,7 @@ internal static class MotionCompositionService
         long Frames(double seconds) => (long)Math.Round(seconds * fps, MidpointRounding.AwayFromZero);
         var total = Frames(duration);
         var entry = Math.Max(1, Frames(settings.Entrance));
-        var exit = Math.Max(0, Frames(fadeOut));
+        var exit = settings.Exit == MotionExitPreset.None ? 0 : Math.Max(0, Frames(fadeOut));
         var layers = new List<MotionCompositionLayer>(art.Count);
         for (var i = 0; i < art.Count; i++)
         {
@@ -92,9 +131,72 @@ internal static class MotionCompositionService
             if (total - first < entry + exit + 1)
                 throw new InvalidDataException("Increase duration or reduce stagger, entrance or exit time.");
             layers.Add(new(art[i].Name, art[i].Graphic, first / fps, (total - first) / fps,
-                entry / fps, settings.Travel, exit / fps));
+                entry / fps, settings.Travel, exit / fps, settings.Preset, settings.Exit,
+                settings.Easing, settings.Overrides?.FirstOrDefault(o => o.Index == i)));
         }
         return layers.ToArray();
+    }
+
+    // Render-only child: the parent remains one normal title with one set
+    // of clip-wide effects, masks, opacity and transforms. Source paths are
+    // content-addressed stills; a frame never creates a new raster file.
+    internal static RenderSequence Capture(TitleGraphic graphic, SequenceSettings settings,
+        double requiredEnd, string clipId)
+    {
+        GraphicOverlayService.Validate(graphic);
+        var composition = graphic.Composition ?? throw new InvalidOperationException("Missing composition.");
+        var layers = PlanValidated(graphic with { Composition = null }, composition.Settings,
+            composition.SourceDuration, settings.FrameRate.Value, composition.ExitDuration);
+        var clips = new List<RenderClip>();
+        for (var i = 0; i < layers.Length; i++)
+        {
+            var layer = layers[i];
+            var place = layer.Placement;
+            if (!place.Visible || place.Opacity <= 0) continue;
+            clips.Add(new RenderClip(layer.Name, GraphicOverlayService.GetOrCreateTitle(layer.Graphic, settings),
+                layers.Length - 1 - i, layer.Start, layer.Duration, 0,
+                new ClipEffects(PositionX: place.X, PositionY: place.Y, Zoom: place.Zoom,
+                    RotationDegrees: place.Rotation, Opacity: place.Opacity),
+                false, false, "", Keys(layer), VideoTransitionKind.Dissolve,
+                layer.Entrance, layer.FadeOut, AudioTransitionKind.None, 0, 0,
+                IsStillImage: true, TransitionFullDuration: layer.Duration,
+                ClipId: clipId + "/motion/" + i,
+                MaskSourceAspect: settings.AspectRatio));
+        }
+        return new RenderSequence(clips.ToArray(), Math.Max(requiredEnd, layers.Max(l => l.Start + l.Duration)),
+            settings, ColourSettings: new ColourManagementSettings(),
+            TransparentComposition: true);
+    }
+
+    internal static ClipKeyframe[] Keys(MotionCompositionLayer layer)
+    {
+        var place = layer.Placement;
+        var values = new List<ClipKeyframe>();
+        void Lane(ClipKeyframeProperty property, double basis, double? from, double? to)
+        {
+            if (from is null && to is null) return;
+            var range = ClipKeyframeMath.Range(property);
+            double Bound(double v) => Math.Clamp(v, range.Min, range.Max);
+            if (from is not null)
+            {
+                values.Add(new(property, 0, Bound(from.Value), layer.Easing));
+                values.Add(new(property, layer.Entrance, basis));
+            }
+            if (to is not null && layer.FadeOut > 0)
+            {
+                values.Add(new(property, layer.Duration - layer.FadeOut, basis, KeyframeEasing.EaseIn));
+                values.Add(new(property, layer.Duration, Bound(to.Value)));
+            }
+        }
+        Lane(ClipKeyframeProperty.PositionY, place.Y,
+            layer.Preset == MotionEntrancePreset.Slide ? place.Y + layer.Travel : null,
+            layer.Exit == MotionExitPreset.Slide ? place.Y - layer.Travel : null);
+        Lane(ClipKeyframeProperty.Zoom, place.Zoom,
+            layer.Preset == MotionEntrancePreset.Pop ? place.Zoom * .65 : null,
+            layer.Exit == MotionExitPreset.Shrink ? place.Zoom * .65 : null);
+        Lane(ClipKeyframeProperty.Rotation, place.Rotation,
+            layer.Preset == MotionEntrancePreset.Spin ? place.Rotation - 45 : null, null);
+        return values.OrderBy(k => k.Time).ToArray();
     }
 
     // Build every clip and validate every destination before touching the
@@ -122,12 +224,13 @@ internal static class MotionCompositionService
             {
                 Name = layer.Name, TrackIndex = track, Start = start,
                 Duration = layer.Duration, Title = layer.Graphic,
-                PositionY = layer.Travel, VideoTransition = VideoTransitionKind.Dissolve,
+                PositionX = layer.Placement.X, PositionY = layer.Placement.Y,
+                Zoom = layer.Placement.Zoom, RotationDegrees = layer.Placement.Rotation,
+                Opacity = layer.Placement.Visible ? layer.Placement.Opacity : 0,
+                VideoTransition = VideoTransitionKind.Dissolve,
                 VideoFadeIn = layer.Entrance, VideoFadeOut = layer.FadeOut
             };
-            clip.Keyframes.Add(new ClipKeyframe(ClipKeyframeProperty.PositionY,
-                0, layer.Travel, KeyframeEasing.EaseOut));
-            clip.Keyframes.Add(new ClipKeyframe(ClipKeyframeProperty.PositionY, layer.Entrance, 0));
+            clip.Keyframes.AddRange(Keys(layer));
             clips.Add(clip);
         }
         foreach (var clip in clips) project.Clips.Add(clip);

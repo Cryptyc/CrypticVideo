@@ -44,10 +44,12 @@ internal static class GraphicOverlayService
     {
         Validate(title);
         var (width, height) = TitleCanvas(settings);
+        if (title.Composition is not null)
+            throw new InvalidOperationException("Animated compositions must use their render sequence, not a still.");
         // Keep historic cache keys for the original 16:9 raster.
         var recipe = (width == CanvasWidth && height == CanvasHeight
             ? "titles-1920x1080-v3|" : $"titles-{width}x{height}-v3|") +
-            JsonSerializer.Serialize(title);
+            JsonSerializer.Serialize(title with { Composition = null });
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(recipe)))
             .ToLowerInvariant();
         var path = Path.Combine(CacheDirectory, key + ".png");
@@ -125,14 +127,26 @@ internal static class GraphicOverlayService
             var local = time - layer.Start;
             if (local < 0 || local >= layer.Duration) continue;
             var progress = Math.Clamp(local / layer.Entrance, 0, 1);
+            var place = layer.Placement;
+            if (!place.Visible || place.Opacity <= 0) continue;
             var alpha = Math.Min(progress, layer.FadeOut > 0
                 ? Math.Clamp((layer.Duration - local) / layer.FadeOut, 0, 1) : 1);
-            using var paint = new SKPaint { Color = SKColors.White.WithAlpha((byte)Math.Round(alpha * 255)) };
+            using var paint = new SKPaint { Color = SKColors.White.WithAlpha((byte)Math.Round(alpha * place.Opacity * 255)) };
             canvas.SaveLayer(paint);
             try
             {
-                canvas.Translate(0, (float)(layer.Travel *
-                    (1 - ClipKeyframeMath.Ease(progress, KeyframeEasing.EaseOut)) * ch / CanvasHeight));
+                var keys = MotionCompositionService.Keys(layer);
+                double Value(ClipKeyframeProperty property, double basis) =>
+                    ClipKeyframeMath.EvaluateSorted(basis, keys.Where(k => k.Property == property).ToArray(), local);
+                var space = settings.FitWithin(FfmpegMediaService.PreviewWidth, FfmpegMediaService.PreviewHeight);
+                var positionScale = cw / (double)space.Width;
+                canvas.Translate((float)(Value(ClipKeyframeProperty.PositionX, place.X) * positionScale),
+                    (float)(Value(ClipKeyframeProperty.PositionY, place.Y) * positionScale));
+                canvas.Translate(cw / 2f, ch / 2f);
+                canvas.RotateDegrees((float)Value(ClipKeyframeProperty.Rotation, place.Rotation));
+                var zoom = (float)Value(ClipKeyframeProperty.Zoom, place.Zoom);
+                canvas.Scale(zoom, zoom);
+                canvas.Translate(-cw / 2f, -ch / 2f);
                 PaintTitle(canvas, layer.Graphic, cw, ch, clear: false);
             }
             finally { canvas.Restore(); }
@@ -195,6 +209,14 @@ internal static class GraphicOverlayService
             (title.SuppressText && title.TextUnit != MotionTextUnit.Whole) ||
             (title.Layout == TitleLayout.Caption && (title.TextUnit != MotionTextUnit.Whole || title.SuppressText || title.SuppressPanel)))
             throw new InvalidDataException("Invalid independent title layer.");
+
+        if (title.Composition is { } composition)
+        {
+            if (title.SuppressText || title.SuppressPanel || title.TextUnit != MotionTextUnit.Whole)
+                throw new InvalidDataException("A composition must own its full artwork.");
+            MotionCompositionService.PlanValidated(title with { Composition = null },
+                composition.Settings, composition.SourceDuration, 30, composition.ExitDuration);
+        }
 
         if (title.Shapes is { } shapes)
         {

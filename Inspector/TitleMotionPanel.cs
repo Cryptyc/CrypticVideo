@@ -23,6 +23,8 @@ internal sealed class TitleMotionPanel : UserControl
     private readonly ComboBox _savedStyles;
     private readonly TextBox _styleName;
     private bool _stylesLoaded;
+    private readonly StackPanel _compositionEditors;
+    private TitleGraphic? _compositionTitle;
     private TitleGraphic? _displayedShapesTitle;
 
     public TitleMotionPanel(IClipEditHost host, TitleEditor editor)
@@ -124,6 +126,9 @@ internal sealed class TitleMotionPanel : UserControl
         stylesRow.Children.Add(delete);
         panel.Children.Add(stylesRow);
 
+        panel.Children.Add(InspectorUi.SectionTitle("GROUPED MOTION COMPOSITION"));
+        _compositionEditors = new StackPanel { Spacing = 5 };
+        panel.Children.Add(_compositionEditors);
         panel.Children.Add(InspectorUi.SectionTitle("SHAPE LAYERS"));
         var addRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5 };
         foreach (var (name, kind) in new[]
@@ -158,10 +163,68 @@ internal sealed class TitleMotionPanel : UserControl
         _alignment.SelectedIndex = (int)(title?.Alignment ?? TitleTextAlignment.Center);
         _tracking.Value = title?.Tracking ?? 0;
         RefreshShapeEditors(title);
+        RefreshCompositionEditors(title);
         RefreshSavedStyles();
     }
 
     private void Edit(Func<TitleGraphic, TitleGraphic> update) => _editor.Edit(update);
+
+    private void RefreshCompositionEditors(TitleGraphic? title)
+    {
+        if (ReferenceEquals(title, _compositionTitle)) return;
+        _compositionTitle = title;
+        _compositionEditors.Children.Clear();
+        if (title?.Composition is not { } composition)
+        {
+            _compositionEditors.Children.Add(new TextBlock { Text = "Insert a grouped template to edit its internal layers.",
+                TextWrapping = TextWrapping.Wrap, FontSize = 11 });
+            return;
+        }
+        var settings = composition.Settings;
+        var layers = MotionCompositionService.Plan(title with { Composition = null }, settings,
+            composition.SourceDuration, _host.Project.FrameRate, composition.ExitDuration);
+        _compositionEditors.Children.Add(new TextBlock { Text = $"{layers.Length} internal layers · one timeline clip" });
+        void Update(Func<LayeredMotionSettings, LayeredMotionSettings> edit) =>
+            Edit(t => t.Composition is { } c ? t with { Composition = c with { Settings = edit(c.Settings) } } : t);
+        void Number(string label, double value, double min, double max, Action<double> change)
+        {
+            var field = new TextBox { Text = value.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) };
+            _compositionEditors.Children.Add(new TextBlock { Text = label, FontSize = 11 });
+            _compositionEditors.Children.Add(field);
+            field.LostFocus += (_, _) =>
+            {
+                if (!double.TryParse(field.Text, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out var v) || !double.IsFinite(v) || v < min || v > max)
+                { _host.SetStatus("Invalid " + label); return; }
+                if (Math.Abs(v - value) > 1e-9) change(v);
+            };
+        }
+        Number("Layer stagger (s)", settings.Stagger, 0, 2, v => Update(s => s with { Stagger = v }));
+        Number("Entrance (s)", settings.Entrance, .05, 3, v => Update(s => s with { Entrance = v }));
+        Number("Entrance travel (px)", settings.Travel, -540, 540, v => Update(s => s with { Travel = v }));
+        Number("Exit duration (s)", composition.ExitDuration, 0, 3,
+            v => Edit(t => t.Composition is { } c ? t with { Composition = c with { ExitDuration = v } } : t));
+        foreach (var (layer, index) in layers.Select((l, i) => (l, i)))
+        {
+            var placement = layer.Placement;
+            _compositionEditors.Children.Add(new TextBlock { Text = layer.Name, FontWeight = FontWeight.SemiBold });
+            void Set(Func<MotionLayerOverride, MotionLayerOverride> edit) => Update(s =>
+            {
+                var current = s.Overrides?.FirstOrDefault(o => o.Index == index) ?? new MotionLayerOverride(index);
+                var values = (s.Overrides ?? Array.Empty<MotionLayerOverride>())
+                    .Where(o => o.Index != index).Append(edit(current)).OrderBy(o => o.Index).ToArray();
+                return s with { Overrides = values };
+            });
+            var visible = new CheckBox { Content = "Visible", IsChecked = placement.Visible };
+            visible.IsCheckedChanged += (_, _) => Set(o => o with { Visible = visible.IsChecked == true });
+            _compositionEditors.Children.Add(visible);
+            Number("X", placement.X, -960, 960, v => Set(o => o with { X = v }));
+            Number("Y", placement.Y, -540, 540, v => Set(o => o with { Y = v }));
+            Number("Zoom", placement.Zoom, .25, 4, v => Set(o => o with { Zoom = v }));
+            Number("Rotation", placement.Rotation, -180, 180, v => Set(o => o with { Rotation = v }));
+            Number("Opacity", placement.Opacity, 0, 1, v => Set(o => o with { Opacity = v }));
+        }
+    }
 
     private void RefreshSavedStyles()
     {

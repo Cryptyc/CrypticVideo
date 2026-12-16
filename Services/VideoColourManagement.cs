@@ -48,7 +48,7 @@ internal static class VideoColourManagement
         // The nested child graph has already been composited into this
         // project's working profile: never interpret its output as a
         // separately tagged source or apply tone mapping twice.
-        if (clip.NestedSequence is not null) return "";
+        if (clip.NestedSequence is { TransparentComposition: false }) return "";
         var profile = clip.ColourInfo?.Profile ?? VideoColourSpace.Rec709;
         var working = settings.WorkingSpace;
         if (profile == VideoColourSpace.Rec709 && working == VideoColourSpace.Rec709)

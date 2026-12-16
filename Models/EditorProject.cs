@@ -275,7 +275,8 @@ public sealed record TitleGraphic(
     MotionTextUnit TextUnit = MotionTextUnit.Whole,
     int TextUnitIndex = -1,
     bool SuppressText = false,
-    bool SuppressPanel = false);
+    bool SuppressPanel = false,
+    MotionComposition? Composition = null);
 
 public enum ClipKeyframeProperty
 {

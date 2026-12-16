@@ -28,7 +28,7 @@ internal static class MotionGraphicsTemplateLibrary
     public const int MaxCustom = 100;
     private const long MaxFileBytes = 512 * 1024;
     private const int MaxMotionKeys = 160;
-    private const int PackageVersion = 3;
+    private const int PackageVersion = 4;
     private static readonly JsonSerializerOptions Json = new()
     {
         WriteIndented = true,
@@ -70,6 +70,7 @@ internal static class MotionGraphicsTemplateLibrary
         try
         {
             GraphicOverlayService.Validate(template.Graphic);
+            if (template.Graphic.Composition is not null) return false;
             if (template.Composition is not null)
             {
                 if (template.MotionOnly) return false;
@@ -173,10 +174,10 @@ internal static class MotionGraphicsTemplateLibrary
         return new[]
         {
             BuiltIn("layered-broadcast", "Layered Broadcast", "Lower Thirds",
-                "Separate accent, panel and text enter in sequence; requires three clear video tracks.",
+                "Separate accent, panel and text enter in sequence; in a single editable composition.",
                 lower, "slide-left") with { Composition = new LayeredMotionSettings() },
             BuiltIn("word-rise", "Word Rise", "Overlays",
-                "Two independently animated words on separate tracks.",
+                "Two independently animated words in a single composition.",
                 white with { Text = "CREATE MORE", FontSize = 110 }, "slide-up")
                 with { Composition = new LayeredMotionSettings(MotionTextUnit.Word) },
             BuiltIn("letter-rise", "Letter Rise", "Overlays",
@@ -354,14 +355,15 @@ internal static class MotionGraphicsTemplateLibrary
         var preset = new MotionGraphicsTemplate(
             Guid.NewGuid().ToString("N"), name.Trim(), category.Trim(),
             "Reusable title and motion captured from an edited timeline clip.",
-            clip.Title with { Shapes = clip.Title.Shapes?.ToArray() },
+            clip.Title with { Shapes = clip.Title.Shapes?.ToArray(), Composition = null },
             duration, clip.PositionX, clip.PositionY, clip.Zoom,
             clip.RotationDegrees, keys,
             Math.Min(clip.VideoFadeIn, duration / 2),
             Math.Min(clip.VideoFadeOut, duration / 2),
             Transition: clip.VideoTransition,
             TransitionSoftness: clip.VideoTransitionSoftness,
-            TransitionEasing: clip.VideoTransitionEasing);
+            TransitionEasing: clip.VideoTransitionEasing,
+            Composition: clip.Title.Composition?.Settings);
         if (!Valid(preset))
             throw new InvalidDataException(
                 "This title contains unsupported or out-of-range template values.");
@@ -377,7 +379,7 @@ internal static class MotionGraphicsTemplateLibrary
             File.ReadAllText(path), Json);
         if (document is null || document.Version is < 1 or > PackageVersion || !Valid(document.Template))
             throw new InvalidDataException(
-                "Unsupported or invalid .crypticmotion template (supported versions 1–3).");
+                "Unsupported or invalid .crypticmotion template (supported versions 1–4).");
         return document.Template with
         {
             Id = Guid.NewGuid().ToString("N"),

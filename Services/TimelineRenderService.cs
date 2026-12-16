@@ -60,7 +60,8 @@ internal sealed record RenderSequence(IReadOnlyList<RenderClip> Clips,
     int? OriginalAudioStripCount = null,
     [property: System.Text.Json.Serialization.JsonIgnore] bool RoutingTapPostFader = false,
     [property: System.Text.Json.Serialization.JsonIgnore] int? RoutingTrackTap = null,
-    IReadOnlyDictionary<string, int>? PreparedBusTracks = null)
+    IReadOnlyDictionary<string, int>? PreparedBusTracks = null,
+    bool TransparentComposition = false)
 {
     public SequenceFrameRate FrameRate => Settings.FrameRate;
     /// <summary>Decimal rate for arithmetic; pass <see cref="FrameRate"/> to FFmpeg.</summary>
@@ -238,8 +239,18 @@ internal static class TimelineRenderService
                     if (clip.TimeRemap.Enabled)
                         throw new InvalidOperationException(
                             "Time remapping requires moving footage, not a title.");
-                    source = GraphicOverlayService.GetOrCreateTitle(title, sequence.Settings);
-                    still = true;
+                    if (title.Composition is not null)
+                    {
+                        nested = MotionCompositionService.Capture(title, sequence.Settings,
+                            clip.SourceIn + clip.Duration, clip.Id);
+                        source = "";
+                        still = false;
+                    }
+                    else
+                    {
+                        source = GraphicOverlayService.GetOrCreateTitle(title, sequence.Settings);
+                        still = true;
+                    }
                     hasAudio = false;
                 }
                 else
@@ -322,7 +333,9 @@ internal static class TimelineRenderService
                     StableVideoClock: RequiresStableSourceClock(asset, sequence.Settings.FrameRate,
                         clip.IsAudio, still, clip.IsAdjustmentLayer, clip.TimeRemap.Enabled, nested),
                      MaskSourceAspect: nested?.Settings.AspectRatio??MaskGeometry.SourceAspect(asset,sequence.Settings.AspectRatio),
-                    ColourInfo: asset?.ColourInfo ??
+                    ColourInfo: nested?.TransparentComposition == true
+                        ? new MediaColourInfo(Detected: SourceColourOverride.Rec709, FullRange: true, Rgb: true)
+                        : asset?.ColourInfo ??
                         (nested is not null ? new MediaColourInfo(
                             Detected: project.ColourSettings.WorkingSpace switch
                             {
@@ -552,8 +565,11 @@ internal static class TimelineRenderService
         bool cudaCompositing = false, bool letterbox = true, bool transparent = false)
     {
         if (transparent && (!includeVideo || includeAudio || cudaCompositing || hardwareVideo ||
-            sequence.Clips.Count != 1 || sequence.Clips[0].IsAdjustmentLayer ||
-            sequence.Clips[0].NestedSequence is not null || sequence.Clips[0].BlendMode != ClipBlendMode.Normal ||
+            (sequence.TransparentComposition
+                ? VideoColourManagement.Hdr(sequence.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709) ||
+                    sequence.Clips.Any(c => c.IsAudio || c.IsAdjustmentLayer || c.NestedSequence is not null)
+                : sequence.Clips.Count != 1 || sequence.Clips[0].IsAdjustmentLayer ||
+                    sequence.Clips[0].NestedSequence is not null || sequence.Clips[0].BlendMode != ClipBlendMode.Normal) ||
             settings.OutputColour != (sequence.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709) ||
             (settings.SdrPreview && VideoColourManagement.Hdr(settings.OutputColour))))
             throw new NotSupportedException("Transparent intermediate requires one independent clip in the original working transfer.");

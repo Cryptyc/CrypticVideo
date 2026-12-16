@@ -51,6 +51,28 @@ internal static class MotionCompositionChecks
         catch (InvalidOperationException) { Require(project.Clips.Count == layers.Length, "partial overlap insertion"); }
         Require(MotionGraphicsTemplateLibrary.BuiltIns().Where(t => t.Composition is not null)
             .All(MotionGraphicsTemplateLibrary.Valid), "built-in layered template rejected");
+        var grouped = new EditorProject();
+        var artwork = new TitleGraphic(Text: "ONE TWO", Composition:
+            new MotionComposition(new LayeredMotionSettings(MotionTextUnit.Word,
+                Overrides: new[] { new MotionLayerOverride(1, X: 30, Opacity: .5) }), 4, .2));
+        GraphicOverlayService.Validate(artwork);
+        var parent = grouped.AddTitle(artwork, 0, 0);
+        parent.Duration = 4;
+        parent.Opacity = .8;
+        var reopenedTitle = JsonSerializer.Deserialize<TitleGraphic>(JsonSerializer.Serialize(artwork))!;
+        Require(reopenedTitle.Composition?.Settings.Overrides?.Single().X == 30, "layer overrides lost");
+        var snapshot = TimelineRenderService.Capture(grouped);
+        var child = snapshot.Clips.Single().NestedSequence!;
+        Require(child.TransparentComposition && child.Clips.Count == 2 &&
+            child.Clips[1].Effects.PositionX == 30 && child.Clips[1].Effects.Opacity == .5,
+            "single clip composition did not expand to independent render layers");
+        Require(snapshot.Clips.Single().Effects.Opacity == .8, "group opacity lost");
+        var window = TimelinePreviewGraph.Slice(snapshot, 1, .5);
+        Require(window.Clips.Single().NestedSequence!.TransparentComposition, "preview lost alpha contract");
+        var output = new ExportSettings("composition-test.mp4", "mpeg4", 960, 540, 1000);
+        var filter = TimelineRenderService.BuildFilterGraph(snapshot, output, includeAudio: false);
+        Require(filter.Contains("black@0") && filter.Contains("format=bgra[n0_vout]"),
+            "grouped composition output is not transparent");
         Console.WriteLine("PASS advanced motion composition contracts");
     }
 }

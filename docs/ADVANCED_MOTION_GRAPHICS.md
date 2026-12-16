@@ -1,34 +1,33 @@
-# PR 13 — Advanced motion graphics (initial layered implementation)
+# PR 13 — Advanced motion graphics
 
-The motion-template browser now has an opt-in layered composition mode. Choose
-whole text, words or grapheme clusters, layer stagger, entrance duration and
-vertical travel. Select the **topmost** of the contiguous empty, visible and
-unlocked video tracks needed by the preview, and insert at the playhead. Shapes,
-lower-third panel and text become ordinary independent timeline clips, with
-frame-aligned editable position keys and fades. The existing single-title mode
-is unchanged. Add video tracks before opening the browser if needed.
+Choose a layered template in the motion browser. By default it inserts one
+ordinary title clip containing an inert composition recipe. Select the optional
+separate-track checkbox to expand into independent timeline clips instead.
+The grouped inspector exposes shared typography, shapes, stagger, timing,
+travel, exit duration and per-layer visibility, position, zoom, rotation and
+opacity. Entrance presets: slide, fade, pop and spin. Exit presets: fade, slide,
+shrink and none. Editing a grouped title changes all of its logical text units.
+The existing clip-wide effects, masks, transforms, opacity, and undo transaction
+remain authoritative. The composition is a source with its own clock: left
+trims/splits use SourceIn; right extensions beyond the authored duration are
+transparent. Template format v4 imports v1–v3.
 
-Three starter templates demonstrate layered lower thirds, words and short
-grapheme animation. Save customised templates to retain their composition
-recipe; portable .crypticmotion v3 accepts older v1/v2 recipes. The layer clips
-are ordinary editable title records; the project saves them and the existing
-undo transaction inserts all layers together. Reapply a whole composition by
-inserting it, not by applying it to a single selected title.
+The capture stage expands the grouped clip into a render-only child with a
+transparent SDR RGBA canvas. The child uses cached PNG artwork and regular
+keyframes; the parent is composited after its own effects. For HDR projects
+the SDR graphic is converted by the existing RGB source colour pipeline
+at the parent boundary. Software graph is the authoritative grouped path;
+hardware graph paths must reject unsupported nested alpha compositions and
+fall back. Existing independent PNG layers remain eligible for the native
+compositor. No claim of new GPU vector/text rasterisation or native HDR parity.
 
-The browser uses a bounded small software preview of the layer plan. Timeline
-rendering uses the existing transparent PNG source and native GPU compositor
-where the existing admission criteria permit it; there is no new native text
-rasteriser, vector shader, or HDR qualification in this change. A composition
-has at most twelve layers and surrounding video can reduce native capacity.
-More stages use existing software fallback. Layered captions are rejected
-to avoid duplicate subtitle cues. Complex shaping/kerning across separately
-rendered text units is not yet qualified. Each generated layer retains the full
-source text for layout; changing text on a single layer does not propagate to
-its siblings. A live grouped composition inspector and shared parameters,
-arbitrary per-layer curves, exit animation, masks and native vector/text
-rasterisation remain follow-up work.
+Limits: 12 internal layers, 120 seconds authored duration, no layered captions.
+Current text segmentation is grapheme-aware but complex shaping, kerning,
+ligature and bidi parity is unqualified. Advanced per-layer masks, arbitrary
+curve editing, cache/performance and native D3D graphics remain outstanding.
+The software browser thumbnail is an approximation of frame rendering.
 
-Run the existing PlaybackEffectsChecks harness on Windows for model contracts,
-then compare browser/timeline, GPU/software, save/reopen, undo and delivery
-with ordinary and portrait sequences. No CI or workflows were added. Managed
-compilation and hardware validation are not performed by this change.
+Windows validation: run PlaybackEffectsChecks; verify transparency over moving
+video, save/load and undo, trim/split/extend, portrait, 29.97/59.94 fps, HDR PQ
+and HLG, native rejection and fallback, and preview/export pixel parity.
+Compilation and Windows hardware testing were not performed. No CI added.

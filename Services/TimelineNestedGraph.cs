@@ -70,6 +70,10 @@ internal static class TimelineNestedGraph
         bool includeVideo, bool includeAudio, bool padAudio, bool hardwareVideo,
         bool cudaCompositing = false)
     {
+        bool HasComposition(RenderSequence value) => value.TransparentComposition ||
+            value.Clips.Any(c => c.NestedSequence is { } child && HasComposition(child));
+        if ((hardwareVideo || cudaCompositing) && HasComposition(sequence))
+            throw new NotSupportedException("Grouped graphics require the alpha-capable software composition path.");
         var nextInput = 0;
         var root = Plan(sequence, "", ref nextInput);
         var parts = new List<string>();
@@ -113,7 +117,8 @@ internal static class TimelineNestedGraph
             : settings;
         var local = TimelineRenderService.BuildPlainFilterGraph(sequence,
             localSettings, includeVideo, includeAudio, padAudio, hardwareVideo,
-            cudaCompositing, letterbox: node.Prefix.Length == 0);
+            cudaCompositing, letterbox: node.Prefix.Length == 0,
+            transparent: sequence.TransparentComposition && includeVideo);
         // All internally-generated graph labels are private to this
         // sequence, except the root [vout] / [aout] pads used by callers.
         if (node.Prefix.Length > 0)
