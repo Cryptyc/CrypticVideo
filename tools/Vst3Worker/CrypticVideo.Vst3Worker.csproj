@@ -9,7 +9,8 @@
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="NAudio.Vst3" Version="3.3.0" />
+    <Compile Remove="vendor/**/*.cs" />
+    <ProjectReference Include="vendor/NAudio.Vst3/NAudio.Vst3.csproj" />
     <PackageReference Include="NAudio" Version="3.3.0" />
     <Compile Include="../../Models/Vst3Effects.cs" Link="Models/Vst3Effects.cs" />
     <Compile Include="../../Services/Vst3StreamingProtocol.cs" Link="Services/Vst3StreamingProtocol.cs" />
