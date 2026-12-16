@@ -646,7 +646,9 @@ public sealed unsafe class Vst3Plugin : IDisposable
         var bus0In = numIn > 0 ? inArrs[0] : 0;
         var bus0Out = numOut > 0 ? outArrs[0] : 0;
         if (_requestedChannels == 6 &&
-            (_processor.GetBusArrangement(BusDirection.Input, 0, ref bus0In) != TResultCodes.Ok ||
+            (_component.GetBusCount(MediaType.Audio, BusDirection.Input) != numIn ||
+             _component.GetBusCount(MediaType.Audio, BusDirection.Output) != numOut ||
+             _processor.GetBusArrangement(BusDirection.Input, 0, ref bus0In) != TResultCodes.Ok ||
              _processor.GetBusArrangement(BusDirection.Output, 0, ref bus0Out) != TResultCodes.Ok ||
              bus0In != requested || bus0Out != requested))
             throw new InvalidOperationException($"Class '{ClassInfo.Name}' did not negotiate the requested discrete 5.1 layout.");
@@ -1311,7 +1313,9 @@ public sealed unsafe class Vst3Plugin : IDisposable
         if (_requestedChannels == 6)
         {
             ulong input = 0, output = 0;
-            if (_processor.GetBusArrangement(BusDirection.Input, 0, ref input) != TResultCodes.Ok ||
+            if (_component!.GetBusCount(MediaType.Audio, BusDirection.Input) != _inputBusCount ||
+                _component.GetBusCount(MediaType.Audio, BusDirection.Output) != _outputBusCount ||
+                _processor.GetBusArrangement(BusDirection.Input, 0, ref input) != TResultCodes.Ok ||
                 _processor.GetBusArrangement(BusDirection.Output, 0, ref output) != TResultCodes.Ok ||
                 input != _inputArrangement || output != _outputArrangement)
                 throw new InvalidOperationException("Plug-in changed its negotiated 5.1 bus layout during processing.");

@@ -138,3 +138,7 @@ offline preparation. Windows/vendor testing is required.
 The offline worker shares the streaming host's startup latency negotiation,
 per-stage automation clock and adaptive delay mapping. Large missing wet
 ranges fail explicitly; export never silently shifts its programme clock.
+
+## PR 151 surround host update
+
+Rebuild the isolated worker after updating PR 151. Its vendored NAudio.Vst3 host negotiates an exact six-channel main bus for 5.1 master or Source51 inserts. The existing stereo streaming wire remains unchanged; 5.1 inserts use prepared float RIFF/RF64 stems. Auxiliary buses remain disabled. An incompatible plug-in is rejected rather than downmixed or bypassed. Large unrecoverable latency gaps can use a labelled, bounded dry bridge for ordinary preview only; strict export/reference preparation fails. This update supersedes stereo-only limitations elsewhere in this document for the offline host. See ADVANCED_AUDIO_ENGINE.md for full scope and acceptance gates.

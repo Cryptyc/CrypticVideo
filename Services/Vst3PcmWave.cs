@@ -3,7 +3,7 @@ using System.Text;
 namespace CrypticVideo.Services;
 
 /// <summary>Shared editor/worker intermediate container. Fixed 48 kHz stereo
-/// float samples, 64-bit frame counts, RIFF for small files and RF64/ds64
+/// or explicitly masked 5.1 float samples, 64-bit frame counts, RIFF for small files and RF64/ds64
 /// for large files. No NAudio 32-bit RIFF length or whole-file allocation.</summary>
 internal static class Vst3PcmWave
 {
@@ -14,6 +14,14 @@ internal static class Vst3PcmWave
         if (!double.IsFinite(duration) || duration < 0)
             throw new ArgumentOutOfRangeException(nameof(duration));
         return checked((long)Math.Round(duration * Rate));
+    }
+
+    internal static void CheckFreeSpace(string output, long frames, int channels)
+    {
+        var required = checked(frames * channels * 4 + 4096);
+        var drive = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(output))!);
+        if (drive.AvailableFreeSpace < required + 256L * 1024 * 1024)
+            throw new IOException("Not enough temporary disk space for continuous audio preparation (256 MiB reserve).");
     }
 
     internal static long WriteHeader(Stream stream, long frames, int channels = 2)

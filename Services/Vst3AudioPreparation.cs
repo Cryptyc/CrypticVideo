@@ -5,8 +5,8 @@ namespace CrypticVideo.Services;
 
 /// <summary>
 /// VST3 stage plan: clip chain → built-in track filters → track chain →
-/// ducking and master filters → master chain. All audio is 48kHz stereo
-/// floating-point PCM, and processing is performed in a disposable worker
+/// ducking and master filters → master chain. Intermediates are 48kHz stereo
+/// or discrete 5.1 float PCM, and native processing uses a disposable worker
 /// process, never in the Avalonia editor. An edited audio snapshot can be
 /// previewed/exported with the same prepared stems. Video is NOT re-encoded
 /// during plugin preparation.
@@ -370,6 +370,7 @@ internal static class Vst3AudioPreparation
         try
         {
             var frames = Vst3PcmWave.Frames(slice.DurationSeconds);
+            Vst3PcmWave.CheckFreeSpace(output, frames, surround ? 6 : 2);
             var graph = TimelinePreviewGraph.AudioFilter(slice, surround);
             if (!graph.EndsWith("[aout]", StringComparison.Ordinal))
                 throw new InvalidDataException("VST3 audio graph has no final output.");

@@ -130,6 +130,7 @@ internal static class Vst3HostClient
     {
         var expectedFrames = Vst3PcmWave.Frames(duration);
         Vst3PcmWave.Validate(input, expectedFrames, channels);
+        Vst3PcmWave.CheckFreeSpace(output, expectedFrames, channels);
         var active = Vst3EffectRules.Active(chain);
         if (active.Count == 0)
             throw new ArgumentException("No enabled VST3 effects");

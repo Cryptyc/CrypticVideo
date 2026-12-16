@@ -14,9 +14,12 @@ internal static class NativeSurroundRouting
     internal static bool HasTracks(RenderSequence sequence) =>
         sequence.AudioTracks?.Any(s => s.Routing?.MasterSpeaker == MixerSpeakerPosition.Source51) == true;
 
+    private static bool HasNestedTracks(RenderSequence sequence) => HasTracks(sequence) ||
+        sequence.Clips.Any(c => c.NestedSequence is { } child && HasNestedTracks(child));
+
     internal static string Normalize(string layout) => layout switch
     {
-        "5.1" => "aresample=48000,aformat=channel_layouts=5.1,",
+        "5.1" => "aresample=48000,channelmap=map=FL-FL|FR-FR|FC-FC|LFE-LFE|BL-BL|BR-BR:channel_layout=5.1,",
         "5.1(side)" => "aresample=48000,channelmap=map=FL-FL|FR-FR|FC-FC|LFE-LFE|SL-BL|SR-BR:channel_layout=5.1,",
         _ => throw new InvalidOperationException("Source51 requires a probed 5.1 or 5.1(side) source.")
     };
@@ -29,7 +32,7 @@ internal static class NativeSurroundRouting
         {
             if (!IsTrack(sequence, clip.TrackIndex))
             {
-                if (clip.NestedSequence is { } child && HasTracks(child))
+                if (clip.NestedSequence is { } child && HasNestedTracks(child))
                     throw new InvalidOperationException("Nested sequences currently deliver stereo; render the nested 5.1 master to a native source before nesting.");
                 continue;
             }
