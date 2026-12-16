@@ -20,13 +20,43 @@ public enum MotionLayerMaskKind { Rectangle, Ellipse }
 
 // Normalized source coordinates; a mask moves with the layer's transform.
 public sealed record MotionLayerMask(MotionLayerMaskKind Kind = MotionLayerMaskKind.Rectangle,
-    double X = .25, double Y = .25, double Width = .5, double Height = .5, bool Invert = false)
+    double X = .25, double Y = .25, double Width = .5, double Height = .5, bool Invert = false,
+    double Feather = 0, IReadOnlyList<MaskTrackPoint>? CenterKeys = null)
 {
     public static bool Valid(MotionLayerMask? mask) => mask is null ||
         Enum.IsDefined(mask.Kind) && double.IsFinite(mask.X) && double.IsFinite(mask.Y) &&
         double.IsFinite(mask.Width) && double.IsFinite(mask.Height) &&
         mask.X >= 0 && mask.Y >= 0 && mask.Width > 0 && mask.Height > 0 &&
-        mask.X + mask.Width <= 1.000000001 && mask.Y + mask.Height <= 1.000000001;
+        mask.X + mask.Width <= 1.000000001 && mask.Y + mask.Height <= 1.000000001 &&
+        double.IsFinite(mask.Feather) && mask.Feather is >= 0 and <= .25 &&
+        (mask.CenterKeys is null || mask.CenterKeys.Count <= 48 &&
+            mask.CenterKeys.All(k => k is not null && double.IsFinite(k.Time) && k.Time is >= 0 and <= 1 &&
+                double.IsFinite(k.X) && k.X is >= 0 and <= 1 &&
+                double.IsFinite(k.Y) && k.Y is >= 0 and <= 1) &&
+            mask.CenterKeys.Zip(mask.CenterKeys.Skip(1)).All(p => p.First.Time < p.Second.Time)) &&
+        (!mask.UsesClipMask || mask.Width >= .02 && mask.Height >= .02);
+
+    // Keep tiny legacy hard masks in their original raster representation.
+    // Normal-sized masks use the shared source-space coverage engine.
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal bool UsesClipMask => Feather > 0 || CenterKeys is { Count: > 0 } ||
+        Width >= .02 && Height >= .02;
+
+    internal ClipMask ToClipMask(double duration, string id) => new(id,
+        Kind == MotionLayerMaskKind.Ellipse ? ClipMaskShape.Ellipse : ClipMaskShape.Rectangle,
+        "Motion layer mask", Inverted: Invert, CenterX: X + Width / 2, CenterY: Y + Height / 2,
+        Width: Width, Height: Height, Feather: Feather,
+        Track: CenterKeys?.Select(k => k with { Time = k.Time * duration }).ToArray());
+
+    internal MotionLayerMask Detach() => this with
+    {
+        CenterKeys = CenterKeys is null ? null : Array.AsReadOnly(CenterKeys.ToArray())
+    };
+    internal static bool Same(MotionLayerMask? a, MotionLayerMask? b) =>
+        a is null ? b is null : b is not null &&
+        (a with { CenterKeys = null }) == (b with { CenterKeys = null }) &&
+        (a.CenterKeys is null ? b.CenterKeys is null : b.CenterKeys is not null &&
+            a.CenterKeys.SequenceEqual(b.CenterKeys));
 }
 
 // Custom key times are normalized (0..1 of the layer's own duration).
@@ -49,6 +79,8 @@ internal sealed record MotionCompositionLayer(string Name, TitleGraphic Graphic,
     MotionLayerOverride? Override = null)
 {
     public MotionLayerOverride Placement => Override ?? new(0);
+    internal ClipMask? DynamicMask(string id) => Placement.Mask is { UsesClipMask: true } mask
+        ? mask.ToClipMask(Duration, id) : null;
 }
 
 internal static class MotionCompositionService
@@ -151,11 +183,13 @@ internal static class MotionCompositionService
                 throw new InvalidDataException("Increase duration or reduce stagger, entrance or exit time.");
             var placement = settings.Overrides?.FirstOrDefault(o => o.Index == i);
             var layer = new MotionCompositionLayer(art[i].Name,
-                art[i].Graphic with { RasterMask = placement?.Mask }, first / fps, (total - first) / fps,
+                art[i].Graphic with { RasterMask = placement?.Mask is { UsesClipMask: false } legacy ? legacy : null }, first / fps, (total - first) / fps,
                 entry / fps, settings.Travel, exit / fps, settings.Preset, settings.Exit,
                 settings.Easing, placement);
             if (!ClipKeyframeMath.ValidKeys(new TimelineClip { Duration = layer.Duration }, Keys(layer)))
                 throw new InvalidDataException("Layer keys are too close together for this duration.");
+            if (layer.DynamicMask("motion-mask") is { } mask && !ClipMask.IsValid(mask, layer.Duration))
+                throw new InvalidDataException("Invalid motion layer mask at this duration.");
             layers.Add(layer);
         }
         return layers.ToArray();
@@ -182,7 +216,8 @@ internal static class MotionCompositionService
             clips.Add(new RenderClip(layer.Name, GraphicOverlayService.GetOrCreateTitle(layer.Graphic, settings),
                 layers.Length - 1 - i, layer.Start, layer.Duration, 0,
                 new ClipEffects(PositionX: place.X, PositionY: place.Y, Zoom: place.Zoom,
-                    RotationDegrees: place.Rotation, Opacity: place.Opacity),
+                    RotationDegrees: place.Rotation, Opacity: place.Opacity,
+                    Masks: layer.DynamicMask(clipId + "/mask/" + i) is { } mask ? new[] { mask } : null),
                 false, false, "", Keys(layer), VideoTransitionKind.Dissolve,
                 layer.Entrance, layer.FadeOut, AudioTransitionKind.None, 0, 0,
                 IsStillImage: true, TransitionFullDuration: layer.Duration,
@@ -199,19 +234,20 @@ internal static class MotionCompositionService
     internal static TitleGraphic Detach(TitleGraphic title) => title with
     {
         Shapes = title.Shapes is null ? null : Array.AsReadOnly(title.Shapes.ToArray()),
+        RasterMask = title.RasterMask?.Detach(),
         Composition = title.Composition is { } c ? c with
         {
             Settings = c.Settings with { Overrides = c.Settings.Overrides is { } values
                 ? Array.AsReadOnly(values.Select(o => o with { Keys = o.Keys is { } keys
-                    ? Array.AsReadOnly(keys.ToArray()) : null }).ToArray()) : null }
+                    ? Array.AsReadOnly(keys.ToArray()) : null, Mask = o.Mask?.Detach() }).ToArray()) : null }
         } : null
     };
 
     internal static bool SameArtwork(TitleGraphic a, TitleGraphic b)
     {
-        if ((a with { Shapes = null, Composition = null }) !=
-            (b with { Shapes = null, Composition = null }) ||
-            !Same(a.Shapes, b.Shapes)) return false;
+        if ((a with { Shapes = null, Composition = null, RasterMask = null }) !=
+            (b with { Shapes = null, Composition = null, RasterMask = null }) ||
+            !Same(a.Shapes, b.Shapes) || !MotionLayerMask.Same(a.RasterMask, b.RasterMask)) return false;
         if (a.Composition is not { } ac || b.Composition is not { } bc)
             return a.Composition is null && b.Composition is null;
         return ac.SourceDuration == bc.SourceDuration && ac.ExitDuration == bc.ExitDuration &&
@@ -219,8 +255,8 @@ internal static class MotionCompositionService
             SameOverrides(ac.Settings.Overrides, bc.Settings.Overrides);
         static bool SameOverrides(IReadOnlyList<MotionLayerOverride>? a, IReadOnlyList<MotionLayerOverride>? b) =>
             a is null ? b is null : b is not null && a.Count == b.Count &&
-                a.Zip(b).All(pair => (pair.First with { Keys = null }) == (pair.Second with { Keys = null }) &&
-                    Same(pair.First.Keys, pair.Second.Keys));
+                a.Zip(b).All(pair => (pair.First with { Keys = null, Mask = null }) == (pair.Second with { Keys = null, Mask = null }) &&
+                    Same(pair.First.Keys, pair.Second.Keys) && MotionLayerMask.Same(pair.First.Mask, pair.Second.Mask));
         static bool Same<T>(IEnumerable<T>? a, IEnumerable<T>? b) =>
             a is null ? b is null : b is not null && a.SequenceEqual(b);
     }
@@ -302,6 +338,7 @@ internal static class MotionCompositionService
                 VideoFadeIn = layer.Entrance, VideoFadeOut = layer.FadeOut
             };
             clip.Keyframes.AddRange(Keys(layer));
+            if (layer.DynamicMask(clip.Id + "/mask") is { } mask) clip.Masks.Add(mask);
             clips.Add(clip);
         }
         foreach (var clip in clips) project.Clips.Add(clip);

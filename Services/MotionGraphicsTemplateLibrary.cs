@@ -28,7 +28,7 @@ internal static class MotionGraphicsTemplateLibrary
     public const int MaxCustom = 100;
     private const long MaxFileBytes = 512 * 1024;
     private const int MaxMotionKeys = 160;
-    private const int PackageVersion = 5;
+    private const int PackageVersion = 6;
     private static readonly JsonSerializerOptions Json = new()
     {
         WriteIndented = true,
@@ -380,7 +380,7 @@ internal static class MotionGraphicsTemplateLibrary
             File.ReadAllText(path), Json);
         if (document is null || document.Version is < 1 or > PackageVersion || !Valid(document.Template))
             throw new InvalidDataException(
-                "Unsupported or invalid .crypticmotion template (supported versions 1–5).");
+                "Unsupported or invalid .crypticmotion template (supported versions 1–6).");
         return document.Template with
         {
             Id = Guid.NewGuid().ToString("N"),

@@ -312,6 +312,33 @@ internal sealed class TitleMotionPanel : UserControl
                 Number("Mask top (0–1)", mask.Y, 0, 1, v => Mask(m => m with { Y = v }));
                 Number("Mask width (0–1)", mask.Width, .001, 1, v => Mask(m => m with { Width = v }));
                 Number("Mask height (0–1)", mask.Height, .001, 1, v => Mask(m => m with { Height = v }));
+                Number("Mask feather (0–0.25)", mask.Feather, 0, .25, v => Mask(m => m with { Feather = v }));
+                var keyTime = new TextBox { Text = "0" };
+                var keyX = new TextBox { Text = (mask.X + mask.Width / 2).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) };
+                var keyY = new TextBox { Text = (mask.Y + mask.Height / 2).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) };
+                _compositionEditors.Children.Add(new TextBlock { Text = "Animated mask centre: time fraction, X, Y (0–1)", TextWrapping = TextWrapping.Wrap });
+                _compositionEditors.Children.Add(keyTime);
+                _compositionEditors.Children.Add(keyX);
+                _compositionEditors.Children.Add(keyY);
+                var addKey = new Button { Content = "Add / replace mask centre key" };
+                addKey.Click += (_, _) =>
+                {
+                    bool Parse(TextBox f, out double v) => double.TryParse(f.Text,
+                        System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out v) &&
+                        double.IsFinite(v) && v is >= 0 and <= 1;
+                    if (!Parse(keyTime, out var time) || !Parse(keyX, out var x) || !Parse(keyY, out var y))
+                    { _host.SetStatus("Mask time and centre coordinates must be 0–1."); return; }
+                    Mask(m => m with { CenterKeys = (m.CenterKeys ?? Array.Empty<MaskTrackPoint>())
+                        .Where(k => Math.Abs(k.Time - time) > 1e-7)
+                        .Append(new MaskTrackPoint(time, x, y)).OrderBy(k => k.Time).ToArray() });
+                };
+                _compositionEditors.Children.Add(addKey);
+                foreach (var key in mask.CenterKeys ?? Array.Empty<MaskTrackPoint>())
+                {
+                    var remove = new Button { Content = $"Remove key {key.Time:0.###} · ({key.X:0.##}, {key.Y:0.##})" };
+                    remove.Click += (_, _) => Mask(m => m with { CenterKeys = m.CenterKeys?.Where(k => k.Time != key.Time).ToArray() });
+                    _compositionEditors.Children.Add(remove);
+                }
                 var invert = new CheckBox { Content = "Invert mask", IsChecked = mask.Invert };
                 invert.IsCheckedChanged += (_, _) => Mask(m => m with { Invert = invert.IsChecked == true });
                 _compositionEditors.Children.Add(invert);

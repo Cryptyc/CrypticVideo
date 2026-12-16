@@ -192,7 +192,7 @@ internal static class MotionCompositionChecks
                     new ClipKeyframe(ClipKeyframeProperty.PositionY, 1, -20, KeyframeEasing.Bezier) })
         });
         var authored = MotionCompositionService.Plan(new TitleGraphic(Text: "TEST"), keyed, 4, 30, .2).Single();
-        Require(authored.Graphic.RasterMask?.Kind == MotionLayerMaskKind.Ellipse &&
+        Require(authored.Graphic.RasterMask is null && authored.DynamicMask("test")?.Shape == ClipMaskShape.Ellipse &&
             authored.Placement.Blend == ClipBlendMode.Screen &&
             MotionCompositionService.Keys(authored).Last().Time == 4, "layer mask/blend/curve lost");
         Require(Math.Abs(ClipKeyframeMath.EvaluateSorted(0, MotionCompositionService.Keys(authored), 2)) < 1e-8,
@@ -219,6 +219,16 @@ internal static class MotionCompositionChecks
         Require(png.AsSpan(37, 4).SequenceEqual("cvGr"u8), "native vector recipe missing from generated artwork");
         using var bitmap = SKBitmap.Decode(source);
         Require(bitmap is not null && bitmap.Width == 1920, "private recipe broke ordinary PNG decoding");
+        var movingMask = new MotionLayerMask(Feather: .05, CenterKeys: new[]
+        {
+            new MaskTrackPoint(0, .25, .5), new MaskTrackPoint(1, .75, .5)
+        });
+        Require(MotionLayerMask.Valid(movingMask), "animated feathered mask rejected");
+        var dynamicMask = movingMask.ToClipMask(4, "test");
+        Require(ClipMask.IsValid(dynamicMask, 4) && Math.Abs(dynamicMask.CenterAt(2).X - .5) < 1e-8,
+            "mask clock did not scale with the layer");
+        Require(!MotionLayerMask.Valid(movingMask with { CenterKeys = new[] { new MaskTrackPoint(1, .5, .5),
+            new MaskTrackPoint(0, .5, .5) } }), "unordered mask keys accepted");
         Console.WriteLine("PASS advanced motion composition contracts");
     }
 }

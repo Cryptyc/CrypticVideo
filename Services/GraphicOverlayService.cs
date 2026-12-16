@@ -183,6 +183,8 @@ internal static class GraphicOverlayService
                 if (cache is null) PaintTitle(canvas, layer.Graphic, cw, ch, clear: false);
                 else canvas.DrawImage(cache.Get(layer.Graphic, cw, ch, width, height),
                     new SKRect(0, 0, cw, ch));
+                if (layer.DynamicMask("preview-mask") is { } mask)
+                    ApplyPreviewMask(canvas, mask, local, layer.Duration, settings, cw, ch, width, height);
             }
             finally { canvas.Restore(); }
         }
@@ -190,6 +192,33 @@ internal static class GraphicOverlayService
         using var encoded = image.Encode(SKEncodedImageFormat.Png, 90) ??
             throw new InvalidOperationException("Could not encode composition preview.");
         return encoded.ToArray();
+    }
+
+    private static void ApplyPreviewMask(SKCanvas canvas, ClipMask mask, double local,
+        double duration, SequenceSettings settings, int cw, int ch, int width, int height)
+    {
+        // Use the actual production coverage formula, including the
+        // layer-local motion clock, rather than a differently feathered clip.
+        var w = Math.Max(2, width);
+        var h = Math.Max(2, height);
+        var raster = new SoftwareMaskRasterizer(new MaskRasterRequest(new[] { mask },
+            local, 8, false, Math.Max(cw, ch), new MaskRasterTiming(w, h, settings.FrameRate, duration)));
+        raster.BeginFrame(0);
+        using var pixels = new SKBitmap(new SKImageInfo(w, h, SKColorType.Rgba8888, SKAlphaType.Premul));
+        var row = new byte[w];
+        var rgba = new byte[w * h * 4];
+        for (var y = 0; y < h; y++)
+        {
+            raster.Row(y, row);
+            for (var x = 0; x < w; x++)
+            {
+                var at = (y * w + x) * 4;
+                rgba[at] = rgba[at + 1] = rgba[at + 2] = rgba[at + 3] = row[x];
+            }
+        }
+        System.Runtime.InteropServices.Marshal.Copy(rgba, 0, pixels.GetPixels(), rgba.Length);
+        using var paint = new SKPaint { BlendMode = SKBlendMode.DstIn };
+        canvas.DrawBitmap(pixels, new SKRect(0, 0, cw, ch), paint);
     }
 
     private static SKBlendMode PreviewBlend(ClipBlendMode mode) => mode switch
@@ -261,7 +290,9 @@ internal static class GraphicOverlayService
             (title.Layout == TitleLayout.Caption && (title.TextUnit != MotionTextUnit.Whole || title.SuppressText || title.SuppressPanel)))
             throw new InvalidDataException("Invalid independent title layer.");
 
-        if (!MotionLayerMask.Valid(title.RasterMask) || title.Composition is not null && title.RasterMask is not null)
+        if (!MotionLayerMask.Valid(title.RasterMask) ||
+            title.RasterMask is { } raster && (raster.Feather != 0 || raster.CenterKeys is { Count: > 0 }) ||
+            title.Composition is not null && title.RasterMask is not null)
             throw new InvalidDataException("Invalid layer mask.");
         if (title.Composition is { } composition)
         {
