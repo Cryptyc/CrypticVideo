@@ -111,20 +111,17 @@ internal sealed class NativeOpticalFlowTracker : IDisposable
             {
                 try
                 {
-                    await ChildProcess.StopAndWaitAsync(_child.Process).ConfigureAwait(false);
-                    await _child.DisposeAsync().ConfigureAwait(false);
+                    await ChildProcess.RetireOwnedAsync(_child,_lease,drain=>
+                        GpuWorkloadAdmission.Shared.TrackActiveRetirement(drain)).ConfigureAwait(false);
                 }
                 catch(Exception ex)
                 {
-                    // A worker which cannot be killed is not safe to replace.
+                    // Quarantine immediately after an unsuccessful bounded
+                    // stop. The reaper still holds the lease until actual exit.
                     GpuWorkloadAdmission.Shared.TrackActiveRetirement(Task.FromException(ex));
                     throw;
                 }
-                finally
-                {
-                    _withdrawal.Unregister();
-                    _lease.Dispose();
-                }
+                finally { _withdrawal.Unregister(); }
             });
             GpuWorkloadAdmission.Shared.TrackActiveRetirement(_retirement,TimeSpan.FromSeconds(20));
             return _retirement;

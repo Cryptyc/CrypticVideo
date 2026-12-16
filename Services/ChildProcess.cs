@@ -283,6 +283,34 @@ internal sealed class ChildProcess : IDisposable, IAsyncDisposable
         throw new TimeoutException("Helper did not terminate after three attempts.");
     }
 
+    // Shared bounded retirement for GPU helpers. On failed exit confirmation
+    // transfer ownership to the reaper before publishing the failure. A
+    // successful stop may release ownership even if handle disposal fails.
+    internal static Task RetireOwnedAsync(ChildProcess child,IDisposable ownership,Action<Task> onDeferred) =>
+        RetireOwnedAsync(()=>StopAndWaitAsync(child.Process),()=>child.DisposeAsync().AsTask(),
+            ownership,()=>ReapOwnedAsync(child,ownership),onDeferred);
+
+    // Separate the ownership transition from OS process operations so that
+    // timeout, successful exit and disposal faults can be tested deterministically.
+    internal static async Task RetireOwnedAsync(Func<Task> stop,Func<Task> dispose,
+        IDisposable ownership,Func<Task> reap,Action<Task> onDeferred)
+    {
+        bool transferred=false;
+        try
+        {
+            try { await stop().ConfigureAwait(false); }
+            catch
+            {
+                var retirement=reap();
+                transferred=true;
+                onDeferred(retirement);
+                throw;
+            }
+            await dispose().ConfigureAwait(false);
+        }
+        finally { if(!transferred)ownership.Dispose(); }
+    }
+
     // For unscheduled helpers whose external admission must survive a
     // failed bounded stop. Never dispose process handles before confirmed exit.
     internal static async Task ReapOwnedAsync(ChildProcess child,IDisposable ownership)

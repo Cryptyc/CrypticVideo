@@ -62,17 +62,21 @@ internal static class SubjectInferenceWorker
             {
                 if(child is not null)
                 {
-                    try { ChildProcess.StopAndWaitAsync(child.Process).GetAwaiter().GetResult(); }
+                    // The common helper owns the lease from here, including
+                    // deferred cleanup. CPU fallback must not race retirement.
+                    transferred=true;
+                    try
+                    {
+                        ChildProcess.RetireOwnedAsync(child,gpu,drain=>{
+                            _retirement=drain;
+                            GpuWorkloadAdmission.Shared.TrackActiveRetirement(drain);
+                        }).GetAwaiter().GetResult();
+                    }
                     catch(Exception ex)
                     {
-                        // Transfer both the process and GPU lease to the reaper.
-                        // Do not fall back to CPU while this worker is alive.
-                        transferred=true;
                         GpuWorkloadAdmission.Shared.TrackActiveRetirement(Task.FromException(ex));
-                        _retirement=ChildProcess.ReapOwnedAsync(child,gpu);
                         throw new RetirementException(ex);
                     }
-                    child.DisposeAsync().AsTask().GetAwaiter().GetResult();
                 }
             }
             finally {if(!transferred)gpu.Dispose();}

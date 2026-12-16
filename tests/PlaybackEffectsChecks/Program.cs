@@ -1793,6 +1793,45 @@ Check("tracking admission is retained until isolated worker retires", () =>
     Expect(admission.NativeGpuAllowed,"confirmed tracking retirement did not release barrier");
 });
 
+Check("owned GPU helper retirement transfers admission after failed stop", () =>
+{
+    var admission=new GpuWorkloadAdmission();
+    var lease=admission.TryAcquireTracking()??throw new InvalidOperationException("tracking lease refused");
+    var exit=new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    Task? deferred=null;
+    bool disposed=false;
+    async Task Reap()
+    {
+        await exit.Task.ConfigureAwait(false);
+        disposed=true;
+        lease.Dispose();
+    }
+    try
+    {
+        try
+        {
+            ChildProcess.RetireOwnedAsync(()=>Task.FromException(new TimeoutException("simulated stop failure")),
+                ()=>{disposed=true;return Task.CompletedTask;},lease,Reap,drain=>deferred=drain)
+                .GetAwaiter().GetResult();
+            throw new InvalidOperationException("failed stop was swallowed");
+        }
+        catch(TimeoutException) { }
+        Expect(deferred is not null && !deferred.IsCompleted && !disposed &&
+            !admission.NativeGpuAllowed && admission.TryAcquireTracking() is null,
+            "failed stop released GPU ownership before worker exit");
+    }
+    finally {exit.TrySetResult(true);deferred?.GetAwaiter().GetResult();lease.Dispose();}
+    Expect(disposed && admission.NativeGpuAllowed,"reaped worker leaked GPU admission");
+
+    var healthy=admission.TryAcquireTracking()??throw new InvalidOperationException("tracking lease refused after reap");
+    bool healthyDisposed=false;
+    ChildProcess.RetireOwnedAsync(()=>Task.CompletedTask,
+        ()=>{healthyDisposed=true;return Task.CompletedTask;},healthy,
+        ()=>throw new InvalidOperationException("healthy worker was reaped"),
+        _=>throw new InvalidOperationException("healthy worker was deferred")).GetAwaiter().GetResult();
+    Expect(healthyDisposed && admission.NativeGpuAllowed,"healthy worker did not release admission");
+});
+
 Check("native GPU export admission preserves software, HDR, professional and fractional-frame delivery", () =>
 {
     var rate = SequenceFrameRate.Fps59_94;
