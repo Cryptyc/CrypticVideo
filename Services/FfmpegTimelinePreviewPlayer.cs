@@ -112,7 +112,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
 
     public int Play(RenderSequence sequence, double start,
         PreviewDecodeMode mode, bool gpuFirst = false, double? endAt = null,
-        bool streamVst3 = false, bool loop = false, INativePreviewSchedule? rolling = null)
+        bool streamVst3 = false, bool loop = false, INativePreviewSchedule? rolling = null,
+        bool surround = false)
     {
         Stop();
         // Keep all original clip geometry for source mapping, transitions
@@ -128,7 +129,9 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             throw new ArgumentOutOfRangeException(nameof(loop), "Trim loop exceeds bounded PCM storage.");
         if (streamVst3 && !Vst3RealtimePreview.CanStream(sequence))
             throw new ArgumentException("Unsupported realtime VST3 graph.", nameof(sequence));
-        var realtimeMix = endAt.HasValue || streamVst3 ? null : RealtimeAudioMix.TryCreate(sequence);
+        if (surround && (streamVst3 || Vst3AudioPreparation.HasEffects(sequence)))
+            throw new ArgumentException("5.1 monitoring does not support active VST3 inserts.", nameof(sequence));
+        var realtimeMix = surround || endAt.HasValue || streamVst3 ? null : RealtimeAudioMix.TryCreate(sequence);
         var vstControls = streamVst3 && !endAt.HasValue ? Vst3LiveControls.TryCreate(sequence) : null;
         Interlocked.Exchange(ref _slowPreviewWindows, 0);
         Interlocked.Exchange(ref _presentationTicks, 0);
@@ -152,7 +155,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
                 // Reserve the whole graph before opening any of its
                 // persistent children. A superseded generation releases
                 // its lease only after producer cleanup.
-                var reference = !streamVst3 && realtimeMix is null &&
+                var reference = !surround && !streamVst3 && realtimeMix is null &&
                     !Vst3AudioPreparation.HasEffects(sequence) && Vst3RealtimePreview.CanStageReference(sequence);
                 using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token);
                 limit.CancelAfter(TimeSpan.FromSeconds(8));
@@ -161,7 +164,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
                 limit.CancelAfter(Timeout.InfiniteTimeSpan);
                 AudioGraphAdmission.ObservePlayback();
                 await PlayContinuouslyAsync(sequence, start, mode,
-                    generation, gpuFirst, cancellation.Token, endAt, realtimeMix, streamVst3, loop, vstControls, admission, rolling);
+                    generation, gpuFirst, cancellation.Token, endAt, realtimeMix, streamVst3, loop, vstControls, admission, rolling, surround);
             }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
             catch (Exception ex)
@@ -362,7 +365,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
 
     internal static Process StartProcess(RenderSequence slice, string filterScript,
         bool video, bool hardware, int maxFrames,
-        bool cudaCompositing = false, bool floatAudio = false)
+        bool cudaCompositing = false, bool floatAudio = false, int audioChannels = 2)
     {
         if (video && (hardware || cudaCompositing))
             GpuWorkloadAdmission.Shared.RequireNativeGpu();
@@ -442,7 +445,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         {
             foreach (var arg in new[]
             {
-                "-vn", "-ar", "48000", "-ac", "2",
+                "-vn", "-ar", "48000", "-ac", audioChannels.ToString(CultureInfo.InvariantCulture),
                 "-acodec", floatAudio ? "pcm_f32le" : "pcm_s16le",
                 "-f", floatAudio ? "f32le" : "s16le", "pipe:1"
             }) info.ArgumentList.Add(arg);

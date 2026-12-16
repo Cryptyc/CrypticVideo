@@ -2596,6 +2596,31 @@ Check("VST3 streaming delay compensation: serial and parallel chains", () =>
     Expect(Vst3RealtimePreview.CanStream(masterOnly), "master-only streaming should preserve ducking");
 });
 
+Check("5.1 PCM monitoring preserves discrete samples and frame count", () =>
+{
+    var format = new NAudio.Wave.WaveFormatExtensible(48000, 16, 6);
+    var buffer = new NAudio.Wave.BufferedWaveProvider(format) { ReadFully = false };
+    var pcm = new byte[4800 * 12];
+    for (var i = 0; i < 4800; i++)
+        for (var c = 0; c < 6; c++)
+            System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(
+                pcm.AsSpan(i * 12 + c * 2, 2), (short)((c + 1) * 1024));
+    buffer.AddSamples(pcm, 0, pcm.Length);
+    var output = new RealtimeAudioOutputProvider(new[] { buffer }, null, 0, .1);
+    AudioMonitorSnapshot? snapshot = null;
+    var meter = new SurroundPeakMeter(output, (_, _) => { }, value => snapshot = value);
+    var read = new byte[pcm.Length];
+    Expect(meter.Read(read, 0, read.Length) == read.Length && read.SequenceEqual(pcm),
+        "5.1 raw monitor changed channel samples");
+    Expect(snapshot?.SurroundPeaks?.Length == 6, "5.1 monitor lost channel peaks");
+    for (var i = 0; i < 6; i++) Near(snapshot!.SurroundPeaks![i], (i + 1) / 32d, "channel order");
+    var loop = new LoopPcmProvider(pcm, format);
+    var repeated = new byte[pcm.Length * 2];
+    loop.Read(repeated, 0, repeated.Length);
+    Expect(repeated.Take(pcm.Length).SequenceEqual(pcm) && repeated.Skip(pcm.Length).SequenceEqual(pcm),
+        "5.1 loop changed sample order");
+});
+
 Check("advanced true peak captures intersample peaks and reset", () =>
 {
     var meter = new AudioTruePeakMeter();

@@ -13,6 +13,8 @@ namespace CrypticVideo;
 public partial class MainWindow
 {
     private bool _audioWorkspaceVisible;
+    private bool _surroundMonitoring;
+    private TextBlock? _surroundMeter;
     private int _selectedAudioTrack = 4;
     private int _automationMode;
     private AudioAutomationCurveView? _audioAutomationCurve;
@@ -78,6 +80,18 @@ public partial class MainWindow
             VerticalScrollBarVisibility =
                 Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled
         });
+        var surround = new CheckBox { Content = "Monitor discrete 5.1 (WASAPI)", IsChecked = _surroundMonitoring };
+        surround.IsCheckedChanged += (_, _) =>
+        {
+            var enabled = surround.IsChecked == true;
+            if (enabled == _surroundMonitoring) return;
+            if (_playingRequested) PausePlayback();
+            _surroundMonitoring = enabled;
+            ResetAudioWorkspaceTelemetry();
+            SetStatus(enabled ? "5.1 monitoring selected. Requires a six-channel Windows endpoint; active VST3 inserts must be bypassed."
+                : "Stereo monitoring selected.");
+        };
+        stack.Children.Add(surround);
         stack.Children.Add(SectionTitle("EXISTING EQ · COMPRESSION · NOISE REDUCTION"));
         stack.Children.Add(new TextBlock
         {
@@ -303,6 +317,8 @@ public partial class MainWindow
         body.Children.Add(_audioPeakHold);
         _audioTruePeak = new TextBlock { Text = "True peak estimate (4×)  —", Foreground = Brush.Parse("#E3EEFC") };
         body.Children.Add(_audioTruePeak);
+        _surroundMeter = new TextBlock { Text = "5.1 channel peaks  —", TextWrapping = TextWrapping.Wrap, Foreground = Brush.Parse("#E3EEFC") };
+        body.Children.Add(_surroundMeter);
         body.Children.Add(new TextBlock
         {
             Text = "K-weighted, gated LUFS from actual output PCM. " +
@@ -550,6 +566,15 @@ public partial class MainWindow
             !_audioWorkspaceVisible || generation != _activePlaybackGeneration)
             return;
 
+        if (snapshot.SurroundPeaks is { Length: 6 } peaks)
+        {
+            ResetAudioWorkspaceTelemetry();
+            if (_surroundMeter is not null)
+                _surroundMeter.Text = string.Join("  ", new[] { "FL", "FR", "FC", "LFE", "BL", "BR" }
+                    .Select((name, i) => name + ": " + (peaks[i] > 0 ? (20 * Math.Log10(peaks[i])).ToString("0.0") : "−∞"))) + " dBFS";
+            if (_audioIntegrated is not null) _audioIntegrated.Text = "5.1 loudness: analyse export";
+            return;
+        }
         _audioSpectrum?.Update(snapshot.Spectrum);
         if (_audioMomentary is not null)
             _audioMomentary.Text = $"Momentary (400 ms)  {snapshot.MomentaryLufs:0.0} LUFS";
@@ -582,6 +607,7 @@ public partial class MainWindow
     private void ResetAudioWorkspaceTelemetry()
     {
         _audioSpectrum?.Reset();
+        if (_surroundMeter is not null) _surroundMeter.Text = "5.1 channel peaks  —";
         if (_audioMomentary is not null)
             _audioMomentary.Text = "Momentary (400 ms)  —";
         if (_audioShort is not null)

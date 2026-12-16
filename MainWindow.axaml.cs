@@ -2502,6 +2502,12 @@ public partial class MainWindow : Window
             // Keep the snapshot from BEFORE VST3 stems replace its audio, so
             // CanKeepPlaybackAudio still sees that plug-ins are involved.
             var captured = sequence;
+            if (_surroundMonitoring && Vst3AudioPreparation.HasEffects(sequence))
+            {
+                PausePlayback();
+                SetStatus("5.1 monitoring requires active VST3 inserts to be bypassed; choose stereo to monitor plug-ins.");
+                return;
+            }
             var streamVst3 = CanStreamVst3Preview(sequence);
             if (!ResolveVst3PreviewAudio(ref sequence, streamVst3)) return;
             var playbackStart = _professionalTrimPlaybackStart ?? _project.PlayheadSeconds;
@@ -2555,7 +2561,7 @@ public partial class MainWindow : Window
             _activePlaybackGeneration = _compositePlayer.Play(sequence,
                 playbackStart, _decodeMode, gpuFirst: _activeGpuFirstPlayback && hybrid is null,
                 endAt: _professionalTrimPlaybackEnd, streamVst3: streamVst3,
-                loop: _professionalTrimPlaybackEnd.HasValue, rolling: hybrid);
+                loop: _professionalTrimPlaybackEnd.HasValue, rolling: hybrid, surround: _surroundMonitoring);
             if (_professionalTrimPlaybackEnd.HasValue)
                 _professionalTrimLoopStarted?.Invoke(_activePlaybackGeneration, qualityStart);
             _activePlaybackRevision = graphRevision;

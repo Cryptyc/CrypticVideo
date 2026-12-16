@@ -11,7 +11,7 @@ internal sealed record AudioMonitorSnapshot(
     double LeftPeak, double RightPeak,
     double MomentaryLufs, double ShortTermLufs,
     double IntegratedLufs, double[] Spectrum,
-    double? LoudnessRangeLu = null, double SessionPeak = 0, double TruePeakEstimate = 0);
+    double? LoudnessRangeLu = null, double SessionPeak = 0, double TruePeakEstimate = 0, double[]? SurroundPeaks = null);
 
 internal sealed class AudioLiveAnalyzer
 {

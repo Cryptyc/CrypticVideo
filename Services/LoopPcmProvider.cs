@@ -9,15 +9,18 @@ internal sealed class LoopPcmProvider : IWaveProvider
     public const double MaximumSeconds = 3.2;
     private readonly byte[] _pcm;
     private int _cursor;
-    public WaveFormat WaveFormat { get; } = new(48000, 16, 2);
+    public WaveFormat WaveFormat { get; }
 
     internal static long Frames(double start, double end) =>
         (long)Math.Round(end * 48000) - (long)Math.Round(start * 48000);
 
-    public LoopPcmProvider(byte[] pcm)
+    public LoopPcmProvider(byte[] pcm, WaveFormat? format = null)
     {
-        if (pcm.Length == 0 || pcm.Length % 4 != 0 ||
-            pcm.Length > MaximumSeconds * 48000 * 4)
+        WaveFormat = format ?? new WaveFormat(48000, 16, 2);
+        var frameBytes = WaveFormat.BlockAlign;
+        if (WaveFormat.SampleRate != 48000 || WaveFormat.BitsPerSample != 16 ||
+            WaveFormat.Channels is not (2 or 6) || pcm.Length == 0 || pcm.Length % frameBytes != 0 ||
+            pcm.Length > MaximumSeconds * 48000 * frameBytes)
             throw new ArgumentException("Invalid bounded PCM loop.", nameof(pcm));
         _pcm = pcm;
     }

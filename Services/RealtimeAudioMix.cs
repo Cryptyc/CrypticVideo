@@ -166,7 +166,7 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
     private double _lastMaster = 1, _fromMaster = 1;
     private long _position, _underruns;
 
-    public WaveFormat WaveFormat { get; } = new(RealtimeAudioMix.Rate, 16, 2);
+    public WaveFormat WaveFormat { get; }
     public long UnderrunFrames => Interlocked.Read(ref _underruns);
 
     public RealtimeAudioOutputProvider(BufferedWaveProvider[] buffers,
@@ -174,6 +174,7 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
     {
         _buffers = buffers;
         _mix = mix;
+        WaveFormat = mix is null ? buffers[0].WaveFormat : new WaveFormat(RealtimeAudioMix.Rate, 16, 2);
         _streamMeters = streamMeters;
         _origin = origin + (mix?.AutomationStart ?? 0);
         _length = Math.Max(0, (long)Math.Round(end * RealtimeAudioMix.Rate) -
@@ -235,12 +236,13 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
         // Output APIs request complete stereo frames. Zero any trailing bytes
         // and the device's final partial buffer, without counting an underrun.
         Array.Clear(buffer, offset, count);
-        var frames = (int)Math.Min(count / 4L, Math.Max(0, _length - (_mix is null ? _position : _delivered)));
+        var frameBytes = WaveFormat.BlockAlign;
+        var frames = (int)Math.Min(count / (long)frameBytes, Math.Max(0, _length - (_mix is null ? _position : _delivered)));
         if (frames == 0) return count;
         if (_mix is null)
         {
-            var bytes = _buffers[0].Read(buffer, offset, frames * 4);
-            if (bytes < frames * 4) Interlocked.Add(ref _underruns, frames - bytes / 4);
+            var bytes = _buffers[0].Read(buffer, offset, frames * frameBytes);
+            if (bytes < frames * frameBytes) Interlocked.Add(ref _underruns, frames - bytes / frameBytes);
             _position += frames;
             return count;
         }
