@@ -257,7 +257,7 @@ internal static class StackEffectRules
                     !double.IsFinite(k.Time) || k.Time < 0 ||
                     k.Time > 24 * 3600 || !double.IsFinite(k.Amount) ||
                     k.Amount < min || k.Amount > max ||
-                    !Enum.IsDefined(k.Easing)) ||
+                    (!Enum.IsDefined(k.Easing) || k.Easing == KeyframeEasing.Bezier)) ||
                 keys.Zip(keys.Skip(1)).Any(pair =>
                     pair.Second.Time - pair.First.Time < 1e-5))
                 return false;
@@ -271,7 +271,7 @@ internal static class StackEffectRules
             if(parameterKeys is not { Count: > 0 })continue;
             if(isAudio || Parameter(effect.Kind,slot) is not { } range || parameterKeys.Count>64 ||
                 parameterKeys.Any(k=>k is null || !double.IsFinite(k.Time) || k.Time<0 || k.Time>24*3600 ||
-                    !double.IsFinite(k.Amount) || k.Amount<range.Min || k.Amount>range.Max || !Enum.IsDefined(k.Easing)) ||
+                    !double.IsFinite(k.Amount) || k.Amount<range.Min || k.Amount>range.Max || (!Enum.IsDefined(k.Easing) || k.Easing == KeyframeEasing.Bezier)) ||
                 parameterKeys.Zip(parameterKeys.Skip(1)).Any(pair=>pair.Second.Time-pair.First.Time<1e-5))return false;
         }
         return effect.Kind == StackEffectKind.ColourLook

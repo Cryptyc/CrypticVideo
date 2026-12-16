@@ -94,14 +94,19 @@ internal static class ClipKeyframeMath
 
     public static double VelocitySorted(IReadOnlyList<ClipKeyframe> points, double time)
     {
-        for (var i = 1; i < points.Count; i++)
+        if (points.Count < 2 || time < points[0].Time || time >= points[^1].Time) return 0;
+        var lo = 1;
+        var hi = points.Count - 1;
+        while (lo < hi)
         {
-            var left = points[i - 1];
-            var right = points[i];
-            if (time < left.Time || time >= right.Time) continue;
-            return SegmentVelocity(left, right, (time - left.Time) / (right.Time - left.Time));
+            var mid = lo + (hi - lo) / 2;
+            if (points[mid].Time <= time) lo = mid + 1;
+            else hi = mid;
         }
-        return 0;
+        var left = points[lo - 1];
+        var right = points[lo];
+        var duration = right.Time - left.Time;
+        return duration <= 1e-9 ? 0 : SegmentVelocity(left, right, (time - left.Time) / duration);
     }
 
     /// <summary>
@@ -123,7 +128,9 @@ internal static class ClipKeyframeMath
         var rate = Math.Max(1, frameRate);
         var duration = Math.Max(0, to - from);
         var selected = new Dictionary<long, ClipKeyframe>();
-        long Frame(double seconds) => (long)Math.Round(seconds * rate);
+        // Preserve original high-frame-rate keys. The legacy crop samples
+        // use the requested frame rate, but identity matches project validation.
+        long Frame(double seconds) => (long)Math.Round(seconds * 240);
         void Insert(ClipKeyframe keyframe) =>
             selected[Frame(keyframe.Time)] = keyframe;
 
@@ -135,7 +142,7 @@ internal static class ClipKeyframeMath
             Insert(point with { Time = point.Time - from });
         var endMode = points.FirstOrDefault(k => Math.Abs(k.Time - to) < 1e-8)?.Easing ??
             KeyframeEasing.Linear;
-        if (!points.Any(k => Math.Abs(k.Time - to) < 1e-8))
+        if (!points.Any(k => k.Time == to && k.Time >= from))
             Insert(new ClipKeyframe(property, duration,
                 Evaluate(initial, points, property, to), endMode));
 
@@ -206,17 +213,23 @@ internal static class ClipKeyframeMath
     {
         if (points.Count == 0) return initial;
         if (time <= points[0].Time) return points[0].Value;
-        for (var i = 1; i < points.Count; i++)
+        if (time >= points[^1].Time) return points[^1].Value;
+        // Binary-search the first key at/after this time. Dense automation
+        // remains cheap for render sampling and graph scrubbing.
+        var lo = 1;
+        var hi = points.Count - 1;
+        while (lo < hi)
         {
-            var before = points[i - 1];
-            var after = points[i];
-            if (time > after.Time) continue;
-            if (time >= after.Time - 1e-9) return after.Value;
-            var duration = after.Time - before.Time;
-            if (duration <= 1e-9) return after.Value;
-            return Segment(before, after, (time - before.Time) / duration);
+            var mid = lo + (hi - lo) / 2;
+            if (points[mid].Time < time) lo = mid + 1;
+            else hi = mid;
         }
-        return points[^1].Value;
+        var before = points[lo - 1];
+        var after = points[lo];
+        if (time >= after.Time - 1e-9) return after.Value;
+        var duration = after.Time - before.Time;
+        return duration <= 1e-9 ? after.Value :
+            Segment(before, after, (time - before.Time) / duration);
     }
 
     public static double Evaluate(ClipEffects original,

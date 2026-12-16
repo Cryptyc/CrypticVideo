@@ -80,16 +80,20 @@ internal static class ClipEffectFilterBuilder
         var points = keyframes.Where(k => k.Property == property)
             .OrderBy(k => k.Time).ToArray();
         if (points.Length == 0) return Number(BaseValue(values, property));
-        var result = Number(points[^1].Value);
+        // Use round-trip precision for the entire curve when it contains custom
+        // controls, including the segment-selection timestamps.
+        var precise = points.Any(k => k.Easing == KeyframeEasing.Bezier);
+        string N(double v) => precise ? v.ToString("G17", CultureInfo.InvariantCulture) : Number(v);
+        var result = N(points[^1].Value);
         for (var i = points.Length - 2; i >= 0; i--)
         {
             var left = points[i];
             var right = points[i + 1];
-            var start = Number(left.Time);
-            var end = Number(right.Time);
-            var a = Number(left.Value);
-            var delta = Number(right.Value - left.Value);
-            var fraction = $"(({clock}-{start})/({end}-{start}))";
+            var start = N(left.Time);
+            var end = N(right.Time);
+            var a = N(left.Value);
+            var delta = N(right.Value - left.Value);
+            var fraction = $"(({clock}-({start}))/(({end})-({start})))";
             var eased = left.Easing switch
             {
                 KeyframeEasing.EaseIn => $"({fraction})*({fraction})",
@@ -104,14 +108,16 @@ internal static class ClipEffectFilterBuilder
             if (left.Easing == KeyframeEasing.Bezier)
             {
                 var (b, c) = ClipKeyframeMath.BezierControls(left, right);
-                string Precise(double value) => value.ToString("G17", CultureInfo.InvariantCulture);
-                var t = $"(({clock}-{Precise(left.Time)})/({Precise(right.Time)}-{Precise(left.Time)}))";
-                var u = $"(1-{t})";
-                interpolated = $"({Precise(left.Value)}*{u}*{u}*{u}+3*{Precise(b)}*{u}*{u}*{t}+3*{Precise(c)}*{u}*{t}*{t}+{Precise(right.Value)}*{t}*{t}*{t})";
+                // Horner form is the same polynomial with less expression
+                // expansion. Parenthesize signed constants for shifted clocks.
+                var p = 3 * (b - left.Value);
+                var q = 3 * (left.Value - 2 * b + c);
+                var r = right.Value - left.Value + 3 * (b - c);
+                interpolated = $"(({a})+{fraction}*(({N(p)})+{fraction}*(({N(q)})+{fraction}*({N(r)}))))";
             }
             result = $"if(lt({clock}\\,{end})\\,{interpolated}\\,{result})";
         }
-        return $"if(lt({clock}\\,{Number(points[0].Time)})\\,{Number(points[0].Value)}\\,{result})";
+        return $"if(lt({clock}\\,{N(points[0].Time)})\\,{N(points[0].Value)}\\,{result})";
     }
 
     public static bool Animated(IEnumerable<ClipKeyframe> frames, ClipKeyframeProperty property) =>

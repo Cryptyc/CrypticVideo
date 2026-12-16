@@ -15,6 +15,7 @@ if (NativeExportWorker.IsMode(args))
     return;
 }
 
+CrypticVideo.Tests.AdvancedKeyframeChecks.Contracts();
 CrypticVideo.Tests.SecondaryColourChecks.Contracts();
 if (args.Length > 0 && args[0] == "--secondary-colour-smoke")
 {

@@ -36,7 +36,8 @@ internal static class AnimationPresets
             case 5: Add(ClipKeyframeProperty.Rotation, clip.RotationDegrees - 12, clip.RotationDegrees); break;
             case 6: Add(ClipKeyframeProperty.AdjustmentStrength, 0, clip.AdjustmentStrength); break;
         }
-        if (keys.Any(k => clip.Keyframes.Any(existing => existing.Property == k.Property)))
+        if (clip.Keyframes.Count + keys.Count > 2048 ||
+            keys.Any(k => clip.Keyframes.Any(existing => existing.Property == k.Property)))
             return Array.Empty<ClipKeyframe>();
         return keys;
     }

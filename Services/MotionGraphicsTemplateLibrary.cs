@@ -57,7 +57,7 @@ internal static class MotionGraphicsTemplateLibrary
             template.FadeIn < 0 || template.FadeOut < 0 ||
             template.FadeIn + template.FadeOut > template.Duration ||
             !Enum.IsDefined(template.Transition) ||
-            !Enum.IsDefined(template.TransitionEasing) ||
+            !Enum.IsDefined(template.TransitionEasing) || template.TransitionEasing == KeyframeEasing.Bezier ||
             !double.IsFinite(template.TransitionSoftness) ||
             template.TransitionSoftness is < 0 or > .25 ||
             template.Graphic is null ||
@@ -80,6 +80,8 @@ internal static class MotionGraphicsTemplateLibrary
             (ClipKeyframeProperty.PositionX or ClipKeyframeProperty.PositionY or
              ClipKeyframeProperty.Zoom or ClipKeyframeProperty.Rotation) ||
             !Enum.IsDefined(key.Easing) ||
+            !double.IsFinite(key.BezierOut) || key.BezierOut is < -1 or > 1 ||
+            !double.IsFinite(key.BezierIn) || key.BezierIn is < -1 or > 1 ||
             !double.IsFinite(key.Time) || key.Time < 0 || key.Time > duration ||
             !double.IsFinite(key.Value)) return false;
         var range = ClipKeyframeMath.Range(key.Property);
@@ -405,7 +407,12 @@ internal static class MotionGraphicsTemplateLibrary
             };
             var value = ClipKeyframeMath.ClampValue(k.Property,
                 basis + (k.Value - basis) * motionStrength);
-            return k with { Time = time, Value = value };
+            return k with
+            {
+                Time = time, Value = value,
+                BezierOut = Math.Clamp(k.BezierOut * motionStrength, -1, 1),
+                BezierIn = Math.Clamp(k.BezierIn * motionStrength, -1, 1)
+            };
         }).GroupBy(k => (k.Property, Frame: (long)Math.Round(k.Time * frameRate)))
             .Select(g => g.Last()).OrderBy(k => k.Time).ToArray();
         if (scaled.Length > MaxMotionKeys)

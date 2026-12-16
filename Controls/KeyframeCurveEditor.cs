@@ -29,7 +29,16 @@ internal sealed class KeyframeCurveEditor : Control
     private (double Min, double Max) DisplayRange => ShowVelocity
         ? (-_velocityLimit, _velocityLimit) : ClipKeyframeMath.Range(Property);
 
-    public TimelineClip? EditedClip { get; set; }
+    private TimelineClip? _editedClip;
+    public TimelineClip? EditedClip
+    {
+        get => _editedClip;
+        set
+        {
+            if (!ReferenceEquals(_editedClip, value)) EndDrag();
+            _editedClip = value;
+        }
+    }
     public ClipKeyframeProperty Property { get; set; }
     public double FrameRate { get; set; } = 30;
     public double PlayheadTime { get; set; }
@@ -128,9 +137,11 @@ internal sealed class KeyframeCurveEditor : Control
             : ClipKeyframeMath.EvaluateSorted(baseline, points, t);
         var previous = ToPoint(0, Sample(0));
         var pen = new Pen(_curve, 2);
-        for (var index = 1; index <= count; index++)
+        var samples = Enumerable.Range(1, count).Select(i => clip.Duration * i / count)
+            .Concat(points.Select(k => k.Time))
+            .Where(t => t > 0 && t <= clip.Duration).Distinct().OrderBy(t => t);
+        foreach (var time in samples)
         {
-            var time = clip.Duration * index / count;
             var next = ToPoint(time, Sample(time));
             context.DrawLine(pen, previous, next);
             previous = next;
