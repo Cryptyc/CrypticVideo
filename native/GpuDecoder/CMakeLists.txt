@@ -20,7 +20,7 @@ target_compile_definitions(CrypticVideoGpuDecode PRIVATE
 # SYSTEM: FFmpeg's own headers (e.g. libavutil/common.h C4244) are third-party
 # code; MSVC compiles them with /external:W0 so only our warnings are reported.
 target_include_directories(CrypticVideoGpuDecode SYSTEM PRIVATE "${FFMPEG_INCLUDE_DIR}")
-target_link_libraries(CrypticVideoGpuDecode PRIVATE d3d11 dxgi d3dcompiler windowscodecs ole32 bcrypt d2d1)
+target_link_libraries(CrypticVideoGpuDecode PRIVATE d3d11 dxgi d3dcompiler windowscodecs ole32 bcrypt d2d1 dxguid)
 set_target_properties(CrypticVideoGpuDecode PROPERTIES
     OUTPUT_NAME "CrypticVideo.GpuDecode"
     WINDOWS_EXPORT_ALL_SYMBOLS OFF)

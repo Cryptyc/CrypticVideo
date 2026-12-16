@@ -1717,7 +1717,7 @@ class Compositor {
                 if(!recipe.empty()) {
                     const auto w=static_cast<UINT>(source.exportWidth?source.exportWidth:_width);
                     const auto h=static_cast<UINT>(source.exportHeight?source.exportHeight:_height);
-                    CheckNewScratchBytes(uint64_t(w)*h*12);
+                    CheckNewScratchBytes(uint64_t(w)*h*24);
                     auto texture=cvgraphics::Render(_device.Get(),_context.Get(),recipe,w,h);
                     ComPtr<ID3D11ShaderResourceView> view;
                     Check(_device->CreateShaderResourceView(texture.Get(),nullptr,&view),
@@ -1725,7 +1725,11 @@ class Compositor {
                     source.texture=std::move(texture);source.view=std::move(view);
                     return;
                 }
-            } catch(...) { /* optional GPU artwork: ordinary PNG remains authoritative */ }
+                if(cvgraphics::Required())throw std::runtime_error("Required vector recipe absent.");
+            } catch(...) {
+                if(cvgraphics::Required())throw;
+                /* optional GPU artwork: ordinary PNG remains authoritative */
+            }
         }
         ComPtr<IWICImagingFactory> factory;
         Check(CoCreateInstance(CLSID_WICImagingFactory,nullptr,

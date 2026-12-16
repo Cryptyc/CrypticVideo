@@ -1,4 +1,6 @@
 using System.Text.Json;
+using System.Diagnostics;
+using SkiaSharp;
 using CrypticVideo.Models;
 using CrypticVideo.Services;
 
@@ -9,6 +11,98 @@ internal static class MotionCompositionChecks
     private static void Require(bool condition, string reason)
     {
         if (!condition) throw new InvalidOperationException("Motion composition: " + reason);
+    }
+
+    private static RenderSequence Fixture()
+    {
+        var project = new EditorProject();
+        var title = new TitleGraphic(Text: "", Shapes: new[]
+        {
+            new MotionShape(Width: 900, Height: 500, Fill: "#80FF0000", StrokeWidth: 0),
+            new MotionShape(Width: 500, Height: 300, Fill: "#800000FF", StrokeWidth: 0)
+        }, Composition: new MotionComposition(new LayeredMotionSettings(Stagger: 0,
+            Entrance: .1, Preset: MotionEntrancePreset.Fade, Exit: MotionExitPreset.None), 2, 0));
+        var clip = project.AddTitle(title, 0, 0);
+        clip.Duration = 2;
+        return TimelineRenderService.Capture(project);
+    }
+
+    internal static async Task PixelsAsync(string ffmpeg, bool native)
+    {
+        var sequence = Fixture();
+        const int width = 960, height = 540;
+        var settings = new ExportSettings("motion-fixture.mp4", "mpeg4", width, height, 1000);
+        var timer = Stopwatch.StartNew();
+        async Task<byte[]> Render(RenderSequence scene, double time, VideoColourSpace profile = VideoColourSpace.Rec709)
+        {
+            // Compare at the real original timeline clock, then check a
+            // window beginning at that clock separately.
+            var graph = TimelineRenderService.BuildFilterGraph(scene, settings with { OutputColour = profile }, includeAudio: false);
+            var info = new ProcessStartInfo(ffmpeg)
+            { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
+            foreach (var arg in new[] { "-v", "error", "-nostdin", "-filter_complex_threads", "2" }) info.ArgumentList.Add(arg);
+            TimelineRenderService.AppendExportInputs(info, scene);
+            foreach (var arg in new[] { "-filter_complex", graph, "-map", "[vout]", "-ss",
+                time.ToString("R", System.Globalization.CultureInfo.InvariantCulture), "-frames:v", "1",
+                "-threads", "1", "-pix_fmt", profile == VideoColourSpace.Rec709 ? "bgra" : "yuv420p10le",
+                "-f", "rawvideo", "-" }) info.ArgumentList.Add(arg);
+            using var child = Process.Start(info) ?? throw new InvalidOperationException("Cannot start FFmpeg.");
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+            using var data = new MemoryStream();
+            var errors = child.StandardError.ReadToEndAsync(timeout.Token);
+            try
+            {
+                await child.StandardOutput.BaseStream.CopyToAsync(data, timeout.Token);
+                await child.WaitForExitAsync(timeout.Token);
+                Require(child.ExitCode == 0, "FFmpeg: " + await errors);
+                Require(data.Length == (long)width * height * (profile == VideoColourSpace.Rec709 ? 4 : 3),
+                    "unexpected SDR/HDR frame bytes");
+                return data.ToArray();
+            }
+            finally { if (!child.HasExited) child.Kill(entireProcessTree: true); }
+        }
+        var reference = await Render(sequence, 1);
+        var center = (height / 2 * width + width / 2) * 4;
+        Require(reference[center] > 100 && reference[center + 2] > 40 && reference[center + 3] == 255,
+            "group alpha/colour compositing lost the overlapping shapes");
+        Require(reference[0] < 8 && reference[1] < 8 && reference[2] < 8, "transparent group produced opaque artwork outside shapes");
+        var sliced = await Render(TimelinePreviewGraph.Slice(sequence, 1, .25), 0);
+        Require(Enumerable.Range(0, 4).All(i => Math.Abs(reference[center + i] - sliced[center + i]) <= 3),
+            "group preview slice changed static pixels");
+        foreach (var profile in new[] { VideoColourSpace.Rec2020Pq, VideoColourSpace.Rec2020Hlg })
+        {
+            var hdr = sequence with { ColourSettings = new ColourManagementSettings(WorkingSpace: profile) };
+            var bytes = await Render(hdr, 1, profile);
+            Require(!bytes.AsSpan().SequenceEqual(new byte[bytes.Length]), "empty HDR frame");
+        }
+        Console.WriteLine($"Motion graphics software pixel checks: {timer.Elapsed.TotalMilliseconds:0} ms");
+        if (!native) return;
+        Require(NativeGpuDecoder.IsInstalled, "Windows rebuilt native runtime is required");
+        var names = new[] { NativeMotionCompositionPlan.OptInVariable,
+            "CRYPTICVIDEO_EXPERIMENTAL_NATIVE_VECTOR_RASTER", "CRYPTICVIDEO_REQUIRE_NATIVE_VECTOR_RASTER" };
+        var old = names.Select(Environment.GetEnvironmentVariable).ToArray();
+        try
+        {
+            foreach (var name in names) Environment.SetEnvironmentVariable(name, "1");
+            timer.Restart();
+            var plan = GpuCompositePlan.Build(sequence, Array.Empty<MediaAsset>());
+            using var renderer = NativeGpuCompositor.Open(plan, width, height);
+            var (times, layers) = plan.Evaluate(1);
+            Require(renderer.Render(times, layers, 0, out _) == NativeGpuCompositor.FrameStatus.Presented,
+                "native vector render did not present");
+            var frame = renderer.CaptureFrame(0, width, height);
+            Require(Enumerable.Range(0, 4).All(i => Math.Abs(reference[center + i] - frame[center + i]) <= 12),
+                "native grouped vector raster differs from software at overlap");
+            double sum = 0;
+            for (var i = 0; i < frame.Length; i++) sum += Math.Abs(frame[i] - reference[i]);
+            var mae = sum / frame.Length;
+            Require(mae < 5, $"native/software full-frame error {mae:0.###}");
+            Console.WriteLine($"Native vector render/open/capture: {timer.Elapsed.TotalMilliseconds:0} ms; mean absolute error {mae:0.###}");
+        }
+        finally
+        {
+            for (var i = 0; i < names.Length; i++) Environment.SetEnvironmentVariable(names[i], old[i]);
+        }
     }
 
     public static void Contracts()
@@ -119,6 +213,12 @@ internal static class MotionCompositionChecks
             flatSnapshot.Clips[0] with { Effects = new ClipEffects(Opacity: .5) } } }, requireOptIn: false); }
         catch (NotSupportedException) { rejected = true; }
         Require(rejected, "non-neutral group admitted to flattened native path");
+        var fixture = Fixture();
+        var source = TimelineNestedGraph.LeafInputs(fixture).First().SourcePath;
+        var png = File.ReadAllBytes(source);
+        Require(png.AsSpan(37, 4).SequenceEqual("cvGr"u8), "native vector recipe missing from generated artwork");
+        using var bitmap = SKBitmap.Decode(source);
+        Require(bitmap is not null && bitmap.Width == 1920, "private recipe broke ordinary PNG decoding");
         Console.WriteLine("PASS advanced motion composition contracts");
     }
 }

@@ -98,16 +98,12 @@ internal static class NativeGpuExportService
         var hdr = VideoColourManagement.Hdr(working);
         if (hdr && (!string.Equals(Environment.GetEnvironmentVariable(HdrOptInVariable), "1", StringComparison.Ordinal) ||
             settings.Codec != ExportVideoCodec.Hevc || settings.OutputColour != working)) return false;
-        if(hdr)
+        try
         {
-            try { sequence=NativeHdrNestedPlan.Flatten(sequence); }
-            catch(NotSupportedException) { return false; }
+            sequence = NativeMotionCompositionPlan.Flatten(sequence, allowHdrSingleLayer: hdr);
+            if (hdr) sequence = NativeHdrNestedPlan.Flatten(sequence);
         }
-        if (!hdr)
-        {
-            try { sequence = NativeMotionCompositionPlan.Flatten(sequence); }
-            catch (NotSupportedException) { return false; }
-        }
+        catch (NotSupportedException) { return false; }
         if (background || !Enum.IsDefined(settings.AudioLayout) || settings.Format != ProfessionalExportFormat.Mp4 ||
             settings.Mode is not (ExportEncoderMode.Automatic or ExportEncoderMode.HardwareOnly) ||
             settings.Codec is not (ExportVideoCodec.H264 or ExportVideoCodec.Hevc or ExportVideoCodec.Av1) ||
@@ -527,7 +523,8 @@ internal static class NativeGpuExportService
         {
             progress?.Report(new RenderProgress(0, "Checking native GPU export sources…"));
             var hdr = VideoColourManagement.Hdr(settings.OutputColour);
-            var videoSequence=hdr?NativeHdrNestedPlan.Flatten(sequence):NativeMotionCompositionPlan.Flatten(sequence);
+            var videoSequence=NativeMotionCompositionPlan.Flatten(sequence, allowHdrSingleLayer: hdr);
+            if (hdr) videoSequence=NativeHdrNestedPlan.Flatten(videoSequence);
             var samples = ParityFrames(videoSequence, settings.Width, settings.Height);
             using var sourceLease = new SourceReadLease(sequence, token);
             // Probe originals rather than using UI media/proxy metadata or

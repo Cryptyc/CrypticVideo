@@ -7,7 +7,9 @@ position, zoom, rotation, blend mode, normalized source-space rectangle/ellipse
 masks (including inversion) and up to 128 normalized transform keyframes per
 layer. The layer curve dialog uses the existing value/velocity Bézier graph.
 Custom lanes replace preset lanes; clear custom curves to restore the preset.
-The inspector contains a scrubbable composition preview. Template package v5
+The inspector contains a scrubbable composition preview and opens a dedicated
+visual editor with layer selection, source-clock scrubbing and on-canvas dragging.
+All canvas edits are private until Apply; cancel leaves the original unchanged. Template package v5
 imports v1–v4. A grouped clip can be trimmed/split through its source clock,
 and normal clip-level effects/masks remain outside the internal composition.
 The browser caches low-resolution layer artwork.
@@ -28,7 +30,8 @@ existing GPU controls) flattens only full-duration neutral SDR groups with
 normal internal blending into at most twelve ordered native stages. Existing
 native export parity checks still compare the original software reference.
 Group effects, masks on the parent, trim windows, non-normal internal blends
-and HDR reject flattening. The optional Direct2D vector rasterizer (CRYPTICVIDEO_EXPERIMENTAL_NATIVE_VECTOR_RASTER=1)
+and multi-layer HDR reject flattening. Single-layer neutral HDR groups may
+enter native delivery under the existing HDR opt-in and reference parity gate. The optional Direct2D vector rasterizer (CRYPTICVIDEO_EXPERIMENTAL_NATIVE_VECTOR_RASTER=1)
 consumes bounded, CRC-checked vector paths embedded in generated PNGs. Shape,
 panel and shaped-glyph paths, outlines and GPU Gaussian shadow blur render
 into same-device D3D11 textures; GPU unpremultiplication produces the straight
@@ -36,7 +39,10 @@ alpha source expected by the compositor. Masked and bitmap-only artwork uses
 the original PNG upload, as does any unsupported driver or recipe. No claim
 of hardware qualification yet. Isolated non-neutral native alpha groups remain open.
 
-Validation: run PlaybackEffectsChecks on Windows, check the complete
+Validation: run PlaybackEffectsChecks on Windows (no CI added). Use
+`--motion-graphics-smoke <ffmpeg.exe> [--native]` for real software SDR/PQ/HLG
+pixels and opt-in required native vector parity plus measured wall times.
+Also check the complete
 application build and native hardware, measure actual GPU/software parity and
 performance, test preview/export, transparent composites, portrait, trim/split,
 undo, custom curves and masks, import/reopen, SDR/HDR PQ/HLG. No CI added.

@@ -21,6 +21,10 @@
 namespace cvgraphics {
 using Microsoft::WRL::ComPtr;
 constexpr uint32_t MaxBytes=2*1024*1024, MaxVerbs=65536, MaxDraws=256;
+inline bool Required() noexcept {
+    wchar_t value[3]{};
+    return GetEnvironmentVariableW(L"CRYPTICVIDEO_REQUIRE_NATIVE_VECTOR_RASTER",value,3)==1 && value[0]==L'1';
+}
 inline bool Enabled() noexcept {
     wchar_t value[3]{};
     return GetEnvironmentVariableW(L"CRYPTICVIDEO_EXPERIMENTAL_NATIVE_VECTOR_RASTER",value,3)==1 && value[0]==L'1';
@@ -147,13 +151,14 @@ inline ComPtr<ID3D11Texture2D> Render(ID3D11Device* device,ID3D11DeviceContext* 
     ComPtr<ID2D1Device> d2device;ComPtr<ID2D1DeviceContext> dc;
     Hr(factory->CreateDevice(dxgi.Get(),&d2device),"Create Direct2D GPU device.");
     Hr(d2device->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE,&dc),"Create Direct2D GPU context.");
-    std::vector<Draw> draws;draws.reserve(count);uint32_t total=0;
+    std::vector<Draw> draws;draws.reserve(count);uint32_t total=0,blurDraws=0;
     for(uint32_t i=0;i<count;++i) {
         Draw draw;const auto argb=reader.Read<uint32_t>();draw.blur=reader.Read<float>();
         auto fill=reader.Read<uint32_t>(),verbs=reader.Read<uint32_t>();
         Require(std::isfinite(draw.blur)&&draw.blur>=0&&draw.blur<=24&&fill<=1&&verbs>0&&
             verbs<=MaxVerbs-total,"Invalid vector draw.");
         total+=verbs;
+        if(draw.blur>0)Require(++blurDraws<=12,"Vector shadow budget exceeded.");
         draw.colour=D2D1::ColorF(argb&0x00ffffffu,float(argb>>24)/255.f);
         Hr(factory->CreatePathGeometry(&draw.geometry),"Create vector geometry.");
         ComPtr<ID2D1GeometrySink> sink;

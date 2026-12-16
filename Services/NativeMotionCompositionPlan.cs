@@ -10,12 +10,12 @@ internal static class NativeMotionCompositionPlan
     internal const string OptInVariable = "CRYPTICVIDEO_EXPERIMENTAL_NATIVE_MOTION_COMPOSITION";
     internal static bool Enabled => Environment.GetEnvironmentVariable(OptInVariable) == "1";
 
-    internal static RenderSequence Flatten(RenderSequence sequence, bool requireOptIn = true)
+    internal static RenderSequence Flatten(RenderSequence sequence, bool requireOptIn = true, bool allowHdrSingleLayer = false)
     {
         if (!sequence.Clips.Any(c => c.NestedSequence?.TransparentComposition == true)) return sequence;
+        var hdr = VideoColourManagement.Hdr(sequence.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709);
         if ((requireOptIn && !Enabled) || sequence.TransparentComposition ||
-            sequence.VideoPrerollFrames != 0 ||
-            (sequence.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709) != VideoColourSpace.Rec709)
+            sequence.VideoPrerollFrames != 0 || hdr && !allowHdrSingleLayer)
             throw new NotSupportedException("Grouped motion graphics use transparent software composition.");
         var stages = new List<(RenderClip Clip, TimelineTrack Track)>();
         TimelineTrack Track(int index) => sequence.Tracks is { } tracks && index >= 0 && index < tracks.Count
@@ -40,6 +40,7 @@ internal static class NativeMotionCompositionPlan
                 parent.PreviewIntermediate is not null || parent.PreviewVideoPath is not null ||
                 parent.SourceIn != 0 || Math.Abs(parent.Duration - child.DurationSeconds) > 1e-8 ||
                 !Equals(sequence.Settings, child.Settings) || child.VideoPrerollFrames != 0 ||
+                (hdr && child.Clips.Count != 1) ||
                 (child.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709) != VideoColourSpace.Rec709 ||
                 child.Clips.Any(c => c.IsAudio || c.HasAudio || !c.IsStillImage ||
                     c.IsAdjustmentLayer || c.NestedSequence is not null || c.BlendMode != ClipBlendMode.Normal))

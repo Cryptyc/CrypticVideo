@@ -195,6 +195,27 @@ internal sealed class TitleMotionPanel : UserControl
             return;
         }
         _compositionEditors.Children.Add(new TextBlock { Text = $"{layers.Length} internal layers · one timeline clip" });
+        var canvasEditor = new Button { Content = "Open visual composition editor…" };
+        canvasEditor.Click += async (_, _) =>
+        {
+            if (_host.SelectedClip is not { } selected || _host.Project.LockedTracks[selected.TrackIndex] ||
+                TopLevel.GetTopLevel(this) is not Window owner) return;
+            try
+            {
+                var window = new MotionCompositionEditorWindow(title, _host.Project.ActiveSequence.Settings,
+                    _host.Project.PlayheadSeconds - selected.Start + selected.SourceIn);
+                var result = await window.ShowDialog<TitleGraphic?>(owner);
+                if (result is null) return;
+                if (!ReferenceEquals(_host.SelectedClip, selected) || !ReferenceEquals(selected.Title, title) ||
+                    _host.Project.LockedTracks[selected.TrackIndex])
+                { _host.SetStatus("Composition changed while the editor was open."); return; }
+                Edit(_ => result);
+                _host.CommitEdit();
+                _host.RefreshInspector();
+            }
+            catch (Exception ex) { _host.SetStatus("Composition editor: " + ex.Message); }
+        };
+        _compositionEditors.Children.Add(canvasEditor);
         var image = new Image { Height = 145, Stretch = Stretch.Uniform };
         var position = new Slider { Minimum = 0, Maximum = composition.SourceDuration,
             Value = Math.Min(composition.SourceDuration, Math.Max(0,

@@ -16,6 +16,17 @@ if (NativeExportWorker.IsMode(args))
 }
 
 CrypticVideo.Tests.MotionCompositionChecks.Contracts();
+if (args.Length > 0 && args[0] == "--motion-graphics-smoke")
+{
+    try
+    {
+        if (args.Length is < 2 or > 3 || args.Length == 3 && args[2] != "--native")
+            throw new ArgumentException("Usage: --motion-graphics-smoke <ffmpeg executable> [--native]");
+        await CrypticVideo.Tests.MotionCompositionChecks.PixelsAsync(args[1], args.Length == 3);
+    }
+    catch (Exception ex) { Console.Error.WriteLine(ex); Environment.ExitCode = 1; }
+    return;
+}
 CrypticVideo.Tests.AdvancedKeyframeChecks.Contracts();
 if (args.Length > 0 && args[0] == "--advanced-keyframe-smoke")
 {
