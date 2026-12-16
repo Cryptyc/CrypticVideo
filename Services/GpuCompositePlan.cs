@@ -183,9 +183,9 @@ internal sealed class GpuCompositePlan
         IReadOnlyList<MediaAsset> media, int width, int height)
     {
         var resident = NativeMotionResidentPlan.Enabled && NativeMotionResidentPlan.HasGroups(sequence);
-        if (resident)
-            throw new NotSupportedException("Resident HDR confidence monitoring is not hardware-qualified; use the colour-managed viewer or validated HDR cache.");
-        sequence=NativeHdrNestedPlan.Flatten(sequence);
+        if (resident && !NativeMotionHdrQualification.Enabled)
+            throw new NotSupportedException("Resident HDR confidence monitoring requires explicit runtime qualification.");
+        if (!resident) sequence=NativeHdrNestedPlan.Flatten(sequence);
         if (!sequence.FrameRate.IsValid || sequence.Clips.Where(c => !c.IsAudio).Any(c =>
             !NativeGpuExportService.IsFrameAligned(c.Start, sequence.FrameRate) ||
             !NativeGpuExportService.IsFrameAligned(c.Duration, sequence.FrameRate) ||
@@ -196,6 +196,11 @@ internal sealed class GpuCompositePlan
             deliveryCanvas: true, deliveryWidth: width, deliveryHeight: height);
         // Offline delivery has independent pixel proof. Live monitoring does
         // not: do not silently display unqualified transfer/effect kernels.
+        if (resident)
+        {
+            NativeMotionHdrQualification.ValidateAdmission(plan,width,height);
+            return plan; // OpenHdrMonitor must prove this exact session before returning.
+        }
         foreach(var layer in plan.Layers)
         {
              if(layer.IsAdjustment || layer.OrderedEffects || layer.Masks.Count!=0 ||
@@ -232,6 +237,8 @@ internal sealed class GpuCompositePlan
         if(NativeHdrProfile==VideoColourSpace.Rec709)throw new NotSupportedException("HDR resize requires native HDR.");
         if (HasResidentMotion && Math.Abs(width / (double)height - 16d / 9d) > .001)
             throw new NotSupportedException("Resident motion resize requires a matching canvas.");
+        if(HasResidentMotion)
+            return BuildHdrMonitor(Graph.Snapshot,Array.Empty<MediaAsset>(),width,height);
         var settings=Graph.Snapshot.Settings;
         var layers=Layers.Select(l=>l.IsAdjustment?l:l with {
             DeliveryGeometry=GpuDeliveryGeometry.Create(settings,width,height,l.SourceWidth,l.SourceHeight,l.Clip.Fit)

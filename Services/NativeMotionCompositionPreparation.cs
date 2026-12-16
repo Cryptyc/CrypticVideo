@@ -24,6 +24,7 @@ internal sealed class NativeMotionCompositionPreparation : IAsyncDisposable
     private static readonly HashSet<string> PendingCleanup = new(StringComparer.OrdinalIgnoreCase);
     private string? _directory;
     private bool _held;
+    private IDisposable? _originalSourceLease, _candidateSourceLease;
     private long _written;
     private int _attempted;
     internal RenderSequence Sequence { get; private set; }
@@ -91,13 +92,13 @@ internal sealed class NativeMotionCompositionPreparation : IAsyncDisposable
                 await lease.DisposeAsync().ConfigureAwait(false);
                 return lease; // keep original software group until cleanup succeeds
             }
-            using var originalSources = new NativeGpuExportService.SourceReadLease(sequence,token);
+            lease._originalSourceLease = new NativeGpuExportService.SourceReadLease(sequence,token);
             var candidate = await lease.Visit(sequence, delivery, progress, token, 0).ConfigureAwait(false);
             if(lease.PreparedGroups>0)
             {
                 try
                 {
-                    using var candidateSources = new NativeGpuExportService.SourceReadLease(candidate,token);
+                    lease._candidateSourceLease = new NativeGpuExportService.SourceReadLease(candidate,token);
                     progress?.Report(new RenderProgress(0,"Checking final parent composition parity…"));
                     await MotionParentParity.ValidateAsync(sequence,candidate,delivery,lease._directory!,token).ConfigureAwait(false);
                     lease.Sequence=candidate;
@@ -113,6 +114,7 @@ internal sealed class NativeMotionCompositionPreparation : IAsyncDisposable
                     await lease.DisposeAsync().ConfigureAwait(false);
                 }
             }
+            if(lease.PreparedGroups==0)await lease.DisposeAsync().ConfigureAwait(false);
             return lease;
         }
         catch { await lease.DisposeAsync().ConfigureAwait(false); throw; }
@@ -231,6 +233,8 @@ internal sealed class NativeMotionCompositionPreparation : IAsyncDisposable
     {
         try
         {
+            Interlocked.Exchange(ref _candidateSourceLease,null)?.Dispose();
+            Interlocked.Exchange(ref _originalSourceLease,null)?.Dispose();
             if (_directory is not null && _held)
                 try { if (Directory.Exists(_directory)) Directory.Delete(_directory, true); }
                 catch (IOException ex) { PendingCleanup.Add(_directory); DiagnosticsLog.LogIgnored("Native motion staging cleanup", ex); }

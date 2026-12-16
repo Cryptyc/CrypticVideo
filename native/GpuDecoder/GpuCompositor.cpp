@@ -3881,8 +3881,9 @@ public:
         return slot>=0 && slot<kPoolSize && pixels &&
             static_cast<int64_t>(capacity)>=static_cast<int64_t>(_width)*_height*pixelBytes;
     }
-    void Capture(int slot,uint8_t* pixels,int capacity,bool retainForPng=false,bool hdrAlpha=false) {
-        if(hdrAlpha ? (!_hdrProfile || !_transparent || retainForPng) : _hdrProfile!=0)
+    void Capture(int slot,uint8_t* pixels,int capacity,bool retainForPng=false,bool hdrAlpha=false,bool hdrSignal=false) {
+        if(hdrSignal ? (!_hdrProfile || !_deliveryMode || _transparent || retainForPng || hdrAlpha) :
+            hdrAlpha ? (!_hdrProfile || !_transparent || retainForPng) : _hdrProfile!=0)
             throw std::runtime_error("Capture format does not match compositor precision.");
         const int pixelBytes=hdrAlpha?8:4;
         if(retainForPng && !_pngEncoder)
@@ -3899,6 +3900,8 @@ public:
         try {
             D3D11_TEXTURE2D_DESC desc{};
             dest.texture->GetDesc(&desc);
+            if(hdrSignal && desc.Format!=DXGI_FORMAT_R10G10B10A2_UNORM)
+                throw std::runtime_error("HDR signal capture requires packed 10-bit RGB.");
             desc.Usage=D3D11_USAGE_STAGING;
             desc.BindFlags=0;
             desc.MiscFlags=0;
@@ -5275,6 +5278,14 @@ __declspec(dllexport) int __cdecl cv_composite_open_hdr_alpha(
     const int* sourceProfiles,int nominalPeak,int sdrWhite,void** result) noexcept {
     if(!rasters || !sourceProfiles || !profile || count!=1) { if(result)*result=nullptr; return -1; }
     return OpenComposite(paths,count,width,height,profile,result,true,rasters,sourceProfiles,nominalPeak,sdrWhite);
+}
+__declspec(dllexport) int __cdecl cv_composite_capture_hdr_signal(
+    void* handle,int slot,uint8_t* pixels,int capacity) noexcept {
+    if(!handle)return -1;
+    auto* c=reinterpret_cast<Compositor*>(handle);
+    try {c->Capture(slot,pixels,capacity,false,false,true);return 0;}
+    catch(const std::exception& e){c->InvalidatePool();c->SetError(e);return -1;}
+    catch(...){c->InvalidatePool();return -1;}
 }
 __declspec(dllexport) int __cdecl cv_composite_capture_hdr_alpha(
     void* handle,int slot,uint8_t* pixels,int capacity) noexcept {
