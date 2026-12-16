@@ -90,6 +90,22 @@ internal static class MotionCompositionChecks
             new LayeredMotionSettings(Preset: MotionEntrancePreset.Pop, Exit: MotionExitPreset.Shrink), 4, 30, .3);
         Require(MotionCompositionService.Keys(animated.Single()).Count(k => k.Property == ClipKeyframeProperty.Zoom) == 4,
             "entrance/exit key generation");
+        var keyed = new LayeredMotionSettings(MotionTextUnit.Whole, Overrides: new[]
+        {
+            new MotionLayerOverride(0, Blend: ClipBlendMode.Screen,
+                Mask: new MotionLayerMask(MotionLayerMaskKind.Ellipse),
+                Keys: new[] { new ClipKeyframe(ClipKeyframeProperty.PositionY, 0, 20),
+                    new ClipKeyframe(ClipKeyframeProperty.PositionY, 1, -20, KeyframeEasing.Bezier) })
+        });
+        var authored = MotionCompositionService.Plan(new TitleGraphic(Text: "TEST"), keyed, 4, 30, .2).Single();
+        Require(authored.Graphic.RasterMask?.Kind == MotionLayerMaskKind.Ellipse &&
+            authored.Placement.Blend == ClipBlendMode.Screen &&
+            MotionCompositionService.Keys(authored).Last().Time == 4, "layer mask/blend/curve lost");
+        Require(Math.Abs(ClipKeyframeMath.EvaluateSorted(0, MotionCompositionService.Keys(authored), 2)) < 1e-8,
+            "normalized custom curve did not replace preset");
+        var blend = BlendFilterBuilder.Composite(ClipBlendMode.Screen, 1, "x=0:y=0:", 960, 540,
+            "30", "4", "eval=frame:format=auto:repeatlast=0:eof_action=pass", transparentBase: true);
+        Require(blend.Contains("maskedmerge") && blend.Contains("[blendbackmask1]"), "transparent backdrop blend correction");
         Console.WriteLine("PASS advanced motion composition contracts");
     }
 }

@@ -48,7 +48,7 @@ internal static class GraphicOverlayService
             throw new InvalidOperationException("Animated compositions must use their render sequence, not a still.");
         // Keep historic cache keys for the original 16:9 raster.
         var recipe = (width == CanvasWidth && height == CanvasHeight
-            ? "titles-1920x1080-v3|" : $"titles-{width}x{height}-v3|") +
+            ? "titles-1920x1080-v4|" : $"titles-{width}x{height}-v4|") +
             JsonSerializer.Serialize(title with { Composition = null });
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(recipe)))
             .ToLowerInvariant();
@@ -160,7 +160,8 @@ internal static class GraphicOverlayService
             if (!place.Visible || place.Opacity <= 0) continue;
             var alpha = Math.Min(progress, layer.FadeOut > 0
                 ? Math.Clamp((layer.Duration - local) / layer.FadeOut, 0, 1) : 1);
-            using var paint = new SKPaint { Color = SKColors.White.WithAlpha((byte)Math.Round(alpha * place.Opacity * 255)) };
+            using var paint = new SKPaint { Color = SKColors.White.WithAlpha((byte)Math.Round(alpha * place.Opacity * 255)),
+                BlendMode = PreviewBlend(place.Blend) };
             canvas.SaveLayer(paint);
             try
             {
@@ -187,6 +188,22 @@ internal static class GraphicOverlayService
             throw new InvalidOperationException("Could not encode composition preview.");
         return encoded.ToArray();
     }
+
+    private static SKBlendMode PreviewBlend(ClipBlendMode mode) => mode switch
+    {
+        ClipBlendMode.Multiply => SKBlendMode.Multiply,
+        ClipBlendMode.Screen => SKBlendMode.Screen,
+        ClipBlendMode.Overlay => SKBlendMode.Overlay,
+        ClipBlendMode.SoftLight => SKBlendMode.SoftLight,
+        ClipBlendMode.HardLight => SKBlendMode.HardLight,
+        ClipBlendMode.Add => SKBlendMode.Plus,
+        ClipBlendMode.Difference => SKBlendMode.Difference,
+        ClipBlendMode.Lighten => SKBlendMode.Lighten,
+        ClipBlendMode.Darken => SKBlendMode.Darken,
+        ClipBlendMode.ColorDodge => SKBlendMode.ColorDodge,
+        ClipBlendMode.ColorBurn => SKBlendMode.ColorBurn,
+        _ => SKBlendMode.SrcOver
+    };
 
     private static void PruneOldCache()
     {
@@ -241,6 +258,8 @@ internal static class GraphicOverlayService
             (title.Layout == TitleLayout.Caption && (title.TextUnit != MotionTextUnit.Whole || title.SuppressText || title.SuppressPanel)))
             throw new InvalidDataException("Invalid independent title layer.");
 
+        if (!MotionLayerMask.Valid(title.RasterMask) || title.Composition is not null && title.RasterMask is not null)
+            throw new InvalidDataException("Invalid layer mask.");
         if (title.Composition is { } composition)
         {
             if (title.SuppressText || title.SuppressPanel || title.TextUnit != MotionTextUnit.Whole)
@@ -292,6 +311,25 @@ internal static class GraphicOverlayService
         int canvasWidth, int canvasHeight, bool clear = true)
     {
         if (clear) canvas.Clear(SKColors.Transparent);
+        canvas.Save();
+        try
+        {
+            if (title.RasterMask is { } mask)
+            {
+                var rect = new SKRect((float)(mask.X * canvasWidth), (float)(mask.Y * canvasHeight),
+                    (float)((mask.X + mask.Width) * canvasWidth), (float)((mask.Y + mask.Height) * canvasHeight));
+                using var path = new SKPath();
+                if (mask.Kind == MotionLayerMaskKind.Ellipse) path.AddOval(rect);
+                else path.AddRect(rect);
+                canvas.ClipPath(path, mask.Invert ? SKClipOperation.Difference : SKClipOperation.Intersect, true);
+            }
+            PaintTitleCore(canvas, title, canvasWidth, canvasHeight);
+        }
+        finally { canvas.Restore(); }
+    }
+
+    private static void PaintTitleCore(SKCanvas canvas, TitleGraphic title, int canvasWidth, int canvasHeight)
+    {
         // Layout constants were authored for 1920x1080. Vertical anchors are
         // measured from the nearest edge; shapes keep their offset from centre.
         using var face = SKTypeface.FromFamilyName(title.FontFamily,

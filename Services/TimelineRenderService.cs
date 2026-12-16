@@ -795,7 +795,8 @@ internal static class TimelineRenderService
                 output.Append(BlendFilterBuilder.Composite(clip.BlendMode, layer,
                     placeX + placeY, canvasWidth, canvasHeight,
                     sequence.FrameRate.Ffmpeg, seconds,
-                    VideoColourManagement.OverlayOptions(working, cudaCompositing)));
+                    VideoColourManagement.OverlayOptions(working, cudaCompositing),
+                    transparentBase: sequence.TransparentComposition));
                 continue;
             }
             output.Append($"[base{layer}][video{layer}]" +

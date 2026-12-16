@@ -16,8 +16,25 @@ public sealed record LayeredMotionSettings(
 public enum MotionEntrancePreset { Slide, Fade, Pop, Spin }
 public enum MotionExitPreset { Fade, Slide, Shrink, None }
 
+public enum MotionLayerMaskKind { Rectangle, Ellipse }
+
+// Normalized source coordinates; a mask moves with the layer's transform.
+public sealed record MotionLayerMask(MotionLayerMaskKind Kind = MotionLayerMaskKind.Rectangle,
+    double X = .25, double Y = .25, double Width = .5, double Height = .5, bool Invert = false)
+{
+    public static bool Valid(MotionLayerMask? mask) => mask is null ||
+        Enum.IsDefined(mask.Kind) && double.IsFinite(mask.X) && double.IsFinite(mask.Y) &&
+        double.IsFinite(mask.Width) && double.IsFinite(mask.Height) &&
+        mask.X >= 0 && mask.Y >= 0 && mask.Width > 0 && mask.Height > 0 &&
+        mask.X + mask.Width <= 1.000000001 && mask.Y + mask.Height <= 1.000000001;
+}
+
+// Custom key times are normalized (0..1 of the layer's own duration).
+// A custom lane replaces the preset lane; other preset lanes remain intact.
 public sealed record MotionLayerOverride(int Index, double X = 0, double Y = 0,
-    double Zoom = 1, double Rotation = 0, double Opacity = 1, bool Visible = true);
+    double Zoom = 1, double Rotation = 0, double Opacity = 1, bool Visible = true,
+    ClipBlendMode Blend = ClipBlendMode.Normal, MotionLayerMask? Mask = null,
+    IReadOnlyList<ClipKeyframe>? Keys = null);
 
 // The source clock survives trim/split via TimelineClip.SourceIn.
 // No renderer-specific assets are persisted.
@@ -92,7 +109,8 @@ internal static class MotionCompositionService
                     !double.IsFinite(o.Y) || Math.Abs(o.Y) > 540 ||
                     !double.IsFinite(o.Zoom) || o.Zoom is < .25 or > 4 ||
                     !double.IsFinite(o.Rotation) || Math.Abs(o.Rotation) > 180 ||
-                    !double.IsFinite(o.Opacity) || o.Opacity is < 0 or > 1) ||
+                    !double.IsFinite(o.Opacity) || o.Opacity is < 0 or > 1 ||
+                    !Enum.IsDefined(o.Blend) || !MotionLayerMask.Valid(o.Mask) || !ValidCustomKeys(o.Keys)) ||
                 overrides.Select(o => o.Index).Distinct().Count() != overrides.Count)) ||
             !double.IsFinite(settings.Stagger) || settings.Stagger is < 0 or > 2 ||
             !double.IsFinite(settings.Entrance) || settings.Entrance is < .05 or > 3 ||
@@ -130,9 +148,14 @@ internal static class MotionCompositionService
             var first = Frames(i * settings.Stagger);
             if (total - first < entry + exit + 1)
                 throw new InvalidDataException("Increase duration or reduce stagger, entrance or exit time.");
-            layers.Add(new(art[i].Name, art[i].Graphic, first / fps, (total - first) / fps,
+            var placement = settings.Overrides?.FirstOrDefault(o => o.Index == i);
+            var layer = new MotionCompositionLayer(art[i].Name,
+                art[i].Graphic with { RasterMask = placement?.Mask }, first / fps, (total - first) / fps,
                 entry / fps, settings.Travel, exit / fps, settings.Preset, settings.Exit,
-                settings.Easing, settings.Overrides?.FirstOrDefault(o => o.Index == i)));
+                settings.Easing, placement);
+            if (!ClipKeyframeMath.ValidKeys(new TimelineClip { Duration = layer.Duration }, Keys(layer)))
+                throw new InvalidDataException("Layer keys are too close together for this duration.");
+            layers.Add(layer);
         }
         return layers.ToArray();
     }
@@ -163,7 +186,7 @@ internal static class MotionCompositionService
                 layer.Entrance, layer.FadeOut, AudioTransitionKind.None, 0, 0,
                 IsStillImage: true, TransitionFullDuration: layer.Duration,
                 ClipId: clipId + "/motion/" + i,
-                MaskSourceAspect: settings.AspectRatio));
+                MaskSourceAspect: settings.AspectRatio, BlendMode: place.Blend));
         }
         return new RenderSequence(clips.ToArray(), Math.Max(requiredEnd, layers.Max(l => l.Start + l.Duration)),
             settings, ColourSettings: new ColourManagementSettings(),
@@ -178,7 +201,8 @@ internal static class MotionCompositionService
         Composition = title.Composition is { } c ? c with
         {
             Settings = c.Settings with { Overrides = c.Settings.Overrides is { } values
-                ? Array.AsReadOnly(values.ToArray()) : null }
+                ? Array.AsReadOnly(values.Select(o => o with { Keys = o.Keys is { } keys
+                    ? Array.AsReadOnly(keys.ToArray()) : null }).ToArray()) : null }
         } : null
     };
 
@@ -191,10 +215,21 @@ internal static class MotionCompositionService
             return a.Composition is null && b.Composition is null;
         return ac.SourceDuration == bc.SourceDuration && ac.ExitDuration == bc.ExitDuration &&
             (ac.Settings with { Overrides = null }) == (bc.Settings with { Overrides = null }) &&
-            Same(ac.Settings.Overrides, bc.Settings.Overrides);
+            SameOverrides(ac.Settings.Overrides, bc.Settings.Overrides);
+        static bool SameOverrides(IReadOnlyList<MotionLayerOverride>? a, IReadOnlyList<MotionLayerOverride>? b) =>
+            a is null ? b is null : b is not null && a.Count == b.Count &&
+                a.Zip(b).All(pair => (pair.First with { Keys = null }) == (pair.Second with { Keys = null }) &&
+                    Same(pair.First.Keys, pair.Second.Keys));
         static bool Same<T>(IEnumerable<T>? a, IEnumerable<T>? b) =>
             a is null ? b is null : b is not null && a.SequenceEqual(b);
     }
+
+    internal static bool ValidCustomKeys(IReadOnlyList<ClipKeyframe>? keys) =>
+        keys is null || keys.Count <= 128 &&
+        keys.All(k => k is not null && k.Property is (ClipKeyframeProperty.PositionX or
+            ClipKeyframeProperty.PositionY or ClipKeyframeProperty.Zoom or ClipKeyframeProperty.Rotation)) &&
+        ClipKeyframeMath.ValidKeys(new TimelineClip { Duration = 1 }, keys) &&
+        keys.All(k => k.Time <= 1);
 
     internal static ClipKeyframe[] Keys(MotionCompositionLayer layer)
     {
@@ -224,6 +259,12 @@ internal static class MotionCompositionService
             layer.Exit == MotionExitPreset.Shrink ? place.Zoom * .65 : null);
         Lane(ClipKeyframeProperty.Rotation, place.Rotation,
             layer.Preset == MotionEntrancePreset.Spin ? place.Rotation - 45 : null, null);
+        if (place.Keys is { Count: > 0 } custom)
+        {
+            var properties = custom.Select(k => k.Property).ToHashSet();
+            values.RemoveAll(k => properties.Contains(k.Property));
+            values.AddRange(custom.Select(k => k with { Time = k.Time * layer.Duration }));
+        }
         return values.OrderBy(k => k.Time).ToArray();
     }
 
@@ -255,6 +296,7 @@ internal static class MotionCompositionService
                 PositionX = layer.Placement.X, PositionY = layer.Placement.Y,
                 Zoom = layer.Placement.Zoom, RotationDegrees = layer.Placement.Rotation,
                 Opacity = layer.Placement.Visible ? layer.Placement.Opacity : 0,
+                BlendMode = layer.Placement.Blend,
                 VideoTransition = VideoTransitionKind.Dissolve,
                 VideoFadeIn = layer.Entrance, VideoFadeOut = layer.FadeOut
             };

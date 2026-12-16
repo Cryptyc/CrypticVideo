@@ -195,6 +195,32 @@ internal sealed class TitleMotionPanel : UserControl
             return;
         }
         _compositionEditors.Children.Add(new TextBlock { Text = $"{layers.Length} internal layers · one timeline clip" });
+        var image = new Image { Height = 145, Stretch = Stretch.Uniform };
+        var position = new Slider { Minimum = 0, Maximum = composition.SourceDuration,
+            Value = Math.Min(composition.SourceDuration, Math.Max(0,
+                _host.Project.PlayheadSeconds - (_host.SelectedClip?.Start ?? 0) + (_host.SelectedClip?.SourceIn ?? 0))) };
+        void Draw()
+        {
+            try
+            {
+                using var bytes = new MemoryStream(GraphicOverlayService.RenderCompositionThumbnail(
+                    layers, Math.Min(position.Value, composition.SourceDuration - 1e-6),
+                    _host.Project.ActiveSequence.Settings));
+                var old = image.Source as Avalonia.Media.Imaging.Bitmap;
+                image.Source = new Avalonia.Media.Imaging.Bitmap(bytes);
+                old?.Dispose();
+            }
+            catch (Exception ex) { _host.SetStatus("Composition preview: " + ex.Message); }
+        }
+        image.DetachedFromVisualTree += (_, _) =>
+        {
+            (image.Source as Avalonia.Media.Imaging.Bitmap)?.Dispose();
+            image.Source = null;
+        };
+        position.ValueChanged += (_, _) => Draw();
+        _compositionEditors.Children.Add(image);
+        _compositionEditors.Children.Add(position);
+        Draw();
         void Update(Func<LayeredMotionSettings, LayeredMotionSettings> edit) =>
             Edit(t => t.Composition is { } c ? t with { Composition = c with { Settings = edit(c.Settings) } } : t);
         void Number(string label, double value, double min, double max, Action<double> change)
@@ -251,7 +277,100 @@ internal sealed class TitleMotionPanel : UserControl
             Number("Zoom", placement.Zoom, .25, 4, v => Set(o => o with { Zoom = v }));
             Number("Rotation", placement.Rotation, -180, 180, v => Set(o => o with { Rotation = v }));
             Number("Opacity", placement.Opacity, 0, 1, v => Set(o => o with { Opacity = v }));
+            Choice("Blend mode", Enum.GetValues<ClipBlendMode>(), placement.Blend,
+                v => Set(o => o with { Blend = v }));
+            var maskEnabled = new CheckBox { Content = "Source-space mask", IsChecked = placement.Mask is not null };
+            maskEnabled.IsCheckedChanged += (_, _) => Set(o => o with { Mask = maskEnabled.IsChecked == true
+                ? o.Mask ?? new MotionLayerMask() : null });
+            _compositionEditors.Children.Add(maskEnabled);
+            if (placement.Mask is { } mask)
+            {
+                void Mask(Func<MotionLayerMask, MotionLayerMask> edit) => Set(o => o with { Mask = edit(o.Mask ?? mask) });
+                Choice("Mask shape", Enum.GetValues<MotionLayerMaskKind>(), mask.Kind, v => Mask(m => m with { Kind = v }));
+                Number("Mask left (0–1)", mask.X, 0, 1, v => Mask(m => m with { X = v }));
+                Number("Mask top (0–1)", mask.Y, 0, 1, v => Mask(m => m with { Y = v }));
+                Number("Mask width (0–1)", mask.Width, .001, 1, v => Mask(m => m with { Width = v }));
+                Number("Mask height (0–1)", mask.Height, .001, 1, v => Mask(m => m with { Height = v }));
+                var invert = new CheckBox { Content = "Invert mask", IsChecked = mask.Invert };
+                invert.IsCheckedChanged += (_, _) => Mask(m => m with { Invert = invert.IsChecked == true });
+                _compositionEditors.Children.Add(invert);
+            }
+            var keyButton = new Button { Content = "Edit layer curves…" };
+            keyButton.Click += (_, _) => OpenLayerCurves(title, layer, index);
+            _compositionEditors.Children.Add(keyButton);
         }
+    }
+
+    private void OpenLayerCurves(TitleGraphic title, MotionCompositionLayer layer, int index)
+    {
+        if (_host.SelectedClip is not { } selected || _host.Project.LockedTracks[selected.TrackIndex]) return;
+        // The graph edits a private temporary clip. Nothing touches the actual
+        // project until Apply, so cancel and graph drags are transaction-safe.
+        var temp = new TimelineClip { Duration = layer.Duration,
+            PositionX = layer.Placement.X, PositionY = layer.Placement.Y,
+            Zoom = layer.Placement.Zoom, RotationDegrees = layer.Placement.Rotation };
+        temp.Keyframes.AddRange(MotionCompositionService.Keys(layer));
+        var properties = new[] { ClipKeyframeProperty.PositionX, ClipKeyframeProperty.PositionY,
+            ClipKeyframeProperty.Zoom, ClipKeyframeProperty.Rotation };
+        var picker = new ComboBox { ItemsSource = properties, SelectedIndex = 0 };
+        var curve = new CrypticVideo.Controls.KeyframeCurveEditor
+        {
+            EditedClip = temp, Property = properties[0], FrameRate = _host.Project.FrameRate,
+            Height = 230
+        };
+        picker.SelectionChanged += (_, _) =>
+        {
+            if (picker.SelectedItem is ClipKeyframeProperty property) curve.Property = property;
+            curve.InvalidateVisual();
+        };
+        var velocity = new CheckBox { Content = "Velocity graph" };
+        velocity.IsCheckedChanged += (_, _) => curve.ShowVelocity = velocity.IsChecked == true;
+        var apply = new Button { Content = "Apply layer curves" };
+        var reset = new Button { Content = "Clear custom curves" };
+        var cancel = new Button { Content = "Cancel" };
+        var panel = new StackPanel { Spacing = 8, Margin = new Thickness(12) };
+        panel.Children.Add(new TextBlock { Text = layer.Name + " · custom animation", FontWeight = FontWeight.SemiBold });
+        panel.Children.Add(picker);
+        panel.Children.Add(velocity);
+        panel.Children.Add(curve);
+        var easing = new ComboBox { ItemsSource = Enum.GetValues<KeyframeEasing>(), SelectedIndex = 0 };
+        var setEasing = new Button { Content = "Set interpolation for selected lane" };
+        setEasing.Click += (_, _) =>
+        {
+            if (easing.SelectedItem is not KeyframeEasing mode) return;
+            for (var i = 0; i < temp.Keyframes.Count; i++)
+                if (temp.Keyframes[i].Property == curve.Property)
+                    temp.Keyframes[i] = temp.Keyframes[i] with { Easing = mode };
+            curve.InvalidateVisual();
+        };
+        panel.Children.Add(easing);
+        panel.Children.Add(setEasing);
+        panel.Children.Add(apply); panel.Children.Add(reset); panel.Children.Add(cancel);
+        var window = new Window { Title = "Motion layer curves", Width = 660, Height = 570, Content = panel };
+        void Save(IReadOnlyList<ClipKeyframe>? keys)
+        {
+            if (!ReferenceEquals(_host.SelectedClip, selected) || !ReferenceEquals(selected.Title, title) ||
+                _host.Project.LockedTracks[selected.TrackIndex])
+            { _host.SetStatus("The composition changed; reopen its curve editor."); window.Close(); return; }
+            if (!MotionCompositionService.ValidCustomKeys(keys))
+            { _host.SetStatus("Invalid layer curves (maximum 128 keys)."); return; }
+            Edit(t =>
+            {
+                var c = t.Composition!;
+                var values = c.Settings.Overrides ?? Array.Empty<MotionLayerOverride>();
+                var existing = values.FirstOrDefault(o => o.Index == index) ?? new MotionLayerOverride(index);
+                return t with { Composition = c with { Settings = c.Settings with
+                    { Overrides = values.Where(o => o.Index != index).Append(existing with { Keys = keys }).ToArray() } } };
+            });
+            _host.CommitEdit();
+            _host.RefreshInspector();
+            window.Close();
+        }
+        apply.Click += (_, _) => Save(temp.Keyframes.Select(k => k with { Time = k.Time / layer.Duration }).ToArray());
+        reset.Click += (_, _) => Save(null);
+        cancel.Click += (_, _) => window.Close();
+        if (TopLevel.GetTopLevel(this) is Window owner) _ = window.ShowDialog(owner);
+        else window.Show();
     }
 
     private void RefreshSavedStyles()

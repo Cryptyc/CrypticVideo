@@ -23,7 +23,7 @@ internal static class TimelineNestedGraph
         IReadOnlyList<PlannedClip> Clips);
 
     private static readonly Regex OutputLabels = new(
-        @"\[(base\d+|video\d+|adjOriginal\d+|adjWork\d+|fx(?:Low|High|LowReady|HighReady|Mixed)(?:source)?\d+_\d+|expanded(?:source)?\d+_\d+(?:lo|hi)?(?:original|work|processed|result)|flowshutter(?:source)?\d+_\d+(?:lo|hi)?(?:color|original|base|ref|mix|det|blur|mask|fullmask|filtered)|mask(?:original|input|filtered|result|coverage|weight|base)\d+|maskraster(?:fx|clip|adj)\d+_[A-Za-z0-9]+|audio\d+|track\d+(?:programme|send|detector|ducked)?|route(?:Raw|Pre|FaderIn|PreSend|Post|DetectorProgramme|DetectorTap|Detector|Ducked|Main|PostSend|Send|Bus|SpeakerTrack|SpeakerBus)\d+(?:_\d+)*|vout|aout)\]",
+        @"\[(base\d+|video\d+|adjOriginal\d+|adjWork\d+|fx(?:Low|High|LowReady|HighReady|Mixed)(?:source)?\d+_\d+|expanded(?:source)?\d+_\d+(?:lo|hi)?(?:original|work|processed|result)|flowshutter(?:source)?\d+_\d+(?:lo|hi)?(?:color|original|base|ref|mix|det|blur|mask|fullmask|filtered)|mask(?:original|input|filtered|result|coverage|weight|base)\d+|maskraster(?:fx|clip|adj)\d+_[A-Za-z0-9]+|blend(?:canvas|top|alpha|mask|under|below|belowrgb|toprgb|mixed|layer|backalpha|backmask|original|corrected)\d+|audio\d+|track\d+(?:programme|send|detector|ducked)?|route(?:Raw|Pre|FaderIn|PreSend|Post|DetectorProgramme|DetectorTap|Detector|Ducked|Main|PostSend|Send|Bus|SpeakerTrack|SpeakerBus)\d+(?:_\d+)*|vout|aout)\]",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static readonly Regex InputLabels = new(
         @"\[(?<index>\d+):(?<media>[va]):0\](?<trim>a?trim=duration=)?",
