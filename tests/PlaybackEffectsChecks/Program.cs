@@ -2596,6 +2596,41 @@ Check("VST3 streaming delay compensation: serial and parallel chains", () =>
     Expect(Vst3RealtimePreview.CanStream(masterOnly), "master-only streaming should preserve ducking");
 });
 
+Check("managed seek history matches uninterrupted DSP and limiter output", () =>
+{
+    var clip = new RenderClip("audio", "fixture.wav", 0, 0, 1.1, 0,
+        new ClipEffects(), true, true, "", Array.Empty<ClipKeyframe>(),
+        VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0);
+    var seq = new RenderSequence(new[] { clip }, 1.1, SequenceSettings.Default,
+        new[] { new AudioTrackSettings(EqLowDb: 6, CompressorEnabled: true) },
+        new MasterAudioSettings(LimiterEnabled: true));
+    var pcm = new byte[52800 * 8];
+    for (var i = 0; i < 52800; i++)
+    {
+        var sample = (float)(.4 * Math.Sin(i * Math.PI / 64));
+        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(pcm.AsSpan(i * 8, 4), sample);
+        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(pcm.AsSpan(i * 8 + 4, 4), sample);
+    }
+    RealtimeAudioOutputProvider Create()
+    {
+        var buffer = new NAudio.Wave.BufferedWaveProvider(
+            NAudio.Wave.WaveFormat.CreateIeeeFloatWaveFormat(48000, 2)) { ReadFully = false };
+        buffer.AddSamples(pcm, 0, pcm.Length);
+        return new RealtimeAudioOutputProvider(new[] { buffer }, RealtimeAudioMix.TryCreate(seq)!, 0, 1.1);
+    }
+    var continuous = Create();
+    continuous.Read(new byte[48000 * 4], 0, 48000 * 4);
+    var expected = new byte[4800 * 4];
+    continuous.Read(expected, 0, expected.Length);
+    var seek = Create();
+    using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+    seek.PrimeHistoryAsync(0, 1, cancel.Token).GetAwaiter().GetResult();
+    var actual = new byte[expected.Length];
+    seek.Read(actual, 0, actual.Length);
+    Expect(actual.SequenceEqual(expected) && seek.UnderrunFrames == 0,
+        "seek lost preceding DSP state or limiter lookahead");
+});
+
 Check("5.1 object panning has constant bed power and explicit LFE", () =>
 {
     foreach (var x in new[] { -1d, -.5, 0, .5, 1 })

@@ -2233,6 +2233,7 @@ public partial class MainWindow : Window
         _professionalTrimPlaybackStart = null;
         _professionalTrimPlaybackEnd = null;
         _vstLatencyRecoveryRevision = -1;
+        _vstPreparedRecoveryRevision = -1;
         var wasPlaying = _playingRequested;
         ClearHighFidelityStill();
         _playingRequested = false;
@@ -2502,13 +2503,13 @@ public partial class MainWindow : Window
             // Keep the snapshot from BEFORE VST3 stems replace its audio, so
             // CanKeepPlaybackAudio still sees that plug-ins are involved.
             var captured = sequence;
-            if (_surroundMonitoring && Vst3AudioPreparation.HasEffects(sequence))
+            if (_surroundMonitoring && Vst3EffectRules.Active(sequence.MasterAudio?.Vst3Effects).Count != 0)
             {
                 PausePlayback();
-                SetStatus("5.1 monitoring requires active VST3 inserts to be bypassed; choose stereo to monitor plug-ins.");
+                SetStatus("5.1 monitoring requires stereo-only master VST3 inserts to be bypassed. Clip, track and bus inserts use prepared stereo stems.");
                 return;
             }
-            var streamVst3 = CanStreamVst3Preview(sequence);
+            var streamVst3 = !_surroundMonitoring && CanStreamVst3Preview(sequence);
             if (!ResolveVst3PreviewAudio(ref sequence, streamVst3)) return;
             var playbackStart = _professionalTrimPlaybackStart ?? _project.PlayheadSeconds;
             if (playbackStart >= sequence.DurationSeconds - .001)

@@ -277,7 +277,8 @@ internal static class Vst3AudioPreparation
                 var index = strips.Length;
                 var solo = strips.Any(s => s.Solo);
                 strips = strips.Append(new AudioTrackSettings(Solo: solo, GainDb: settings.GainDb,
-                    Routing: new TrackAudioRouting(OutputBusId: settings.OutputBusId, MasterSpeaker: settings.MasterSpeaker))).ToArray();
+                    Routing: new TrackAudioRouting(OutputBusId: settings.OutputBusId, MasterSpeaker: settings.MasterSpeaker,
+                        SurroundPan: settings.SurroundPan))).ToArray();
                 bank = bank.Set(id, settings with { Mute = true, Vst3Effects = null });
                 var wetTracks = (source.PreparedBusTracks ?? new Dictionary<string, int>())
                     .ToDictionary(pair => pair.Key, pair => pair.Value);

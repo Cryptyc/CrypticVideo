@@ -88,7 +88,7 @@ public partial class MainWindow
             if (_playingRequested) PausePlayback();
             _surroundMonitoring = enabled;
             ResetAudioWorkspaceTelemetry();
-            SetStatus(enabled ? "5.1 monitoring selected. Requires a six-channel Windows endpoint; active VST3 inserts must be bypassed."
+            SetStatus(enabled ? "5.1 monitoring selected. Requires a six-channel Windows endpoint; stereo master VST3 inserts must be bypassed."
                 : "Stereo monitoring selected.");
         };
         stack.Children.Add(surround);

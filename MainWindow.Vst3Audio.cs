@@ -14,19 +14,29 @@ public partial class MainWindow
     private string? _vstPreparedKey;
     private string? _vstPreparingKey;
     private long _vstLatencyRecoveryRevision = -1;
+    private long _vstPreparedRecoveryRevision = -1;
 
     private bool TryRecoverVstLatency(string error)
     {
-        if (!_playingRequested || _professionalTrimPlaybackEnd.HasValue ||
-            (!error.Contains("VST3 latency changed", StringComparison.Ordinal) &&
-             !error.StartsWith("Audio graph handoff:", StringComparison.Ordinal)) ||
-            _vstLatencyRecoveryRevision == _revision) return false;
-        // One automatic recovery per edit revision. Repeated autonomous
-        // latency changes must stop explicitly rather than loop forever.
-        _vstLatencyRecoveryRevision = _revision;
+        if (!_playingRequested || _professionalTrimPlaybackEnd.HasValue) return false;
+        var latency = error.Contains("VST3 latency changed", StringComparison.Ordinal);
+        if (!latency && !error.StartsWith("Audio graph handoff:", StringComparison.Ordinal)) return false;
+        if (_vstPreparedRecoveryRevision == _revision) return false;
+        if (_vstLatencyRecoveryRevision == _revision)
+        {
+            // A second native latency discontinuity can indicate a
+            // vendor requiring a full preceding programme. Try the same
+            // deterministic offline chain once, never hide missing wet data.
+            if (!latency || _activePlaybackSequence is not { } sequence ||
+                !Vst3AudioPreparation.HasEffects(sequence)) return false;
+            _vstPreparedRecoveryRevision = _revision;
+        }
+        else _vstLatencyRecoveryRevision = _revision;
         _activePlaybackGeneration = -1;
         StopCompositeTransport();
-        SetStatus("Audio graph needs re-priming at the current playhead: " + error);
+        SetStatus(_vstPreparedRecoveryRevision == _revision
+            ? "Repeated VST3 latency change: preparing full-history audio stems."
+            : "Audio graph needs re-priming at the current playhead: " + error);
         PlayCurrentSegment();
         return true;
     }
@@ -65,7 +75,7 @@ public partial class MainWindow
     /// by the content of the captured sequence.
     /// </summary>
     private bool CanStreamVst3Preview(RenderSequence sequence) =>
-        Vst3RealtimePreview.CanStream(sequence);
+        _vstPreparedRecoveryRevision != _revision && Vst3RealtimePreview.CanStream(sequence);
 
     private bool ResolveVst3PreviewAudio(ref RenderSequence sequence, bool streaming)
     {
