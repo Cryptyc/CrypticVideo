@@ -101,6 +101,14 @@ internal static class ClipEffectFilterBuilder
                 _ => fraction
             };
             var interpolated = $"({a}+({delta})*({eased}))";
+            if (left.Easing == KeyframeEasing.Bezier)
+            {
+                var (b, c) = ClipKeyframeMath.BezierControls(left, right);
+                string Precise(double value) => value.ToString("G17", CultureInfo.InvariantCulture);
+                var t = $"(({clock}-{Precise(left.Time)})/({Precise(right.Time)}-{Precise(left.Time)}))";
+                var u = $"(1-{t})";
+                interpolated = $"({Precise(left.Value)}*{u}*{u}*{u}+3*{Precise(b)}*{u}*{u}*{t}+3*{Precise(c)}*{u}*{t}*{t}+{Precise(right.Value)}*{t}*{t}*{t})";
+            }
             result = $"if(lt({clock}\\,{end})\\,{interpolated}\\,{result})";
         }
         return $"if(lt({clock}\\,{Number(points[0].Time)})\\,{Number(points[0].Value)}\\,{result})";

@@ -40,6 +40,70 @@ internal static class ClipKeyframeMath
         };
     }
 
+    // Control values are bounded before evaluating: convex combinations keep
+    // every frame within the property range, including deliberate overshoot.
+    public static (double Out, double In) BezierControls(ClipKeyframe left, ClipKeyframe right)
+    {
+        var (min, max) = Range(left.Property);
+        var span = max - min;
+        double Offset(double v) => double.IsFinite(v) ? Math.Clamp(v, -1, 1) * span : 0;
+        return (ClampValue(left.Property, left.Value + Offset(left.BezierOut)),
+            ClampValue(left.Property, right.Value + Offset(left.BezierIn)));
+    }
+
+    public static double Cubic(double a, double b, double c, double d, double t)
+    {
+        var u = 1 - t;
+        return u * u * u * a + 3 * u * u * t * b +
+            3 * u * t * t * c + t * t * t * d;
+    }
+
+    public static double Segment(ClipKeyframe left, ClipKeyframe right, double fraction)
+    {
+        var t = Math.Clamp(fraction, 0, 1);
+        if (left.Easing != KeyframeEasing.Bezier)
+            return left.Value + (right.Value - left.Value) * Ease(t, left.Easing);
+        var (b, c) = BezierControls(left, right);
+        return Cubic(left.Value, b, c, right.Value, t);
+    }
+
+    // Derivative with respect to clip seconds. Hold jumps are discontinuities,
+    // not finite velocities, and are represented by zero between keys.
+    public static double SegmentVelocity(ClipKeyframe left, ClipKeyframe right, double fraction)
+    {
+        var duration = right.Time - left.Time;
+        if (duration <= 1e-9) return 0;
+        var t = Math.Clamp(fraction, 0, 1);
+        var u = 1 - t;
+        if (left.Easing == KeyframeEasing.Bezier)
+        {
+            var (b, c) = BezierControls(left, right);
+            return 3 * (u * u * (b - left.Value) + 2 * u * t * (c - b) +
+                t * t * (right.Value - c)) / duration;
+        }
+        var derivative = left.Easing switch
+        {
+            KeyframeEasing.Hold => 0,
+            KeyframeEasing.EaseIn => 2 * t,
+            KeyframeEasing.EaseOut => 2 * u,
+            KeyframeEasing.EaseInOut => 6 * t * u,
+            _ => 1
+        };
+        return derivative * (right.Value - left.Value) / duration;
+    }
+
+    public static double VelocitySorted(IReadOnlyList<ClipKeyframe> points, double time)
+    {
+        for (var i = 1; i < points.Count; i++)
+        {
+            var left = points[i - 1];
+            var right = points[i];
+            if (time < left.Time || time >= right.Time) continue;
+            return SegmentVelocity(left, right, (time - left.Time) / (right.Time - left.Time));
+        }
+        return 0;
+    }
+
     /// <summary>
     /// Trim/rebase keyframes when a clip is split or a source-in changes.
     /// For a partial ease segment, interpolate a small bounded number of
@@ -71,8 +135,9 @@ internal static class ClipKeyframeMath
             Insert(point with { Time = point.Time - from });
         var endMode = points.FirstOrDefault(k => Math.Abs(k.Time - to) < 1e-8)?.Easing ??
             KeyframeEasing.Linear;
-        Insert(new ClipKeyframe(property, duration,
-            Evaluate(initial, points, property, to), endMode));
+        if (!points.Any(k => Math.Abs(k.Time - to) < 1e-8))
+            Insert(new ClipKeyframe(property, duration,
+                Evaluate(initial, points, property, to), endMode));
 
         for (var index = 0; index + 1 < points.Length; index++)
         {
@@ -84,6 +149,26 @@ internal static class ClipKeyframeMath
             var end = Math.Min(to, right.Time);
             if (end <= begin || (begin <= left.Time && end >= right.Time))
                 continue;
+
+            if (left.Easing == KeyframeEasing.Bezier)
+            {
+                // Restrict the original cubic exactly. For a subinterval the
+                // endpoint derivatives determine its new two control values.
+                var length = right.Time - left.Time;
+                var t0 = (begin - left.Time) / length;
+                var t1 = (end - left.Time) / length;
+                var a = Segment(left, right, t0);
+                var d = Segment(left, right, t1);
+                var b = a + SegmentVelocity(left, right, t0) * (end - begin) / 3;
+                var c = d - SegmentVelocity(left, right, t1) * (end - begin) / 3;
+                var (min, max) = Range(property);
+                Insert(new ClipKeyframe(property, begin - from, a, KeyframeEasing.Bezier)
+                {
+                    BezierOut = Math.Clamp((b - a) / (max - min), -1, 1),
+                    BezierIn = Math.Clamp((c - d) / (max - min), -1, 1)
+                });
+                continue;
+            }
 
             // Preserve the exact original eased segment at frame boundaries
             // with a bounded approximation only where it was cropped.
@@ -129,8 +214,7 @@ internal static class ClipKeyframeMath
             if (time >= after.Time - 1e-9) return after.Value;
             var duration = after.Time - before.Time;
             if (duration <= 1e-9) return after.Value;
-            var fraction = Ease((time - before.Time) / duration, before.Easing);
-            return before.Value + fraction * (after.Value - before.Value);
+            return Segment(before, after, (time - before.Time) / duration);
         }
         return points[^1].Value;
     }

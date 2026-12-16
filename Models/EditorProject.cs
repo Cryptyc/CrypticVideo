@@ -537,13 +537,20 @@ public enum KeyframeEasing
     EaseIn,
     EaseOut,
     EaseInOut,
-    Hold
+    Hold,
+    Bezier
 }
 
 /// <summary>Time in seconds relative to the start of the timeline clip.</summary>
 public sealed record ClipKeyframe(
     ClipKeyframeProperty Property, double Time, double Value,
-    KeyframeEasing Easing = KeyframeEasing.Linear);
+    KeyframeEasing Easing = KeyframeEasing.Linear)
+{
+    // Outgoing segment control values relative to its two endpoints, as
+    // fractions of the property's range. Time controls are fixed at 1/3, 2/3.
+    public double BezierOut { get; init; }
+    public double BezierIn { get; init; }
+}
 
 /// <summary>A media angle aligned to a shared multicam time base.</summary>
 public enum MulticamSyncMethod { Manual, EmbeddedTimecode, AudioWaveform }
@@ -712,7 +719,11 @@ public sealed class TimelineClip
         if (existing is not null) Keyframes.Remove(existing);
         Keyframes.Add(new ClipKeyframe(property, time,
             ClipKeyframeMath.ClampValue(property, value),
-            easing ?? existing?.Easing ?? KeyframeEasing.Linear));
+            easing ?? existing?.Easing ?? KeyframeEasing.Linear)
+        {
+            BezierOut = existing?.BezierOut ?? 0,
+            BezierIn = existing?.BezierIn ?? 0
+        });
         Keyframes.Sort((a, b) => a.Time.CompareTo(b.Time));
     }
 

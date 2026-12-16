@@ -184,7 +184,8 @@ internal static partial class ProjectFileService
         Title = c.Title,
         Keyframes = c.Keyframes.Select(k => new KeyframeEntry
         {
-            Property = k.Property, Time = k.Time, Value = k.Value, Easing = k.Easing
+            Property = k.Property, Time = k.Time, Value = k.Value, Easing = k.Easing,
+            BezierOut = k.BezierOut, BezierIn = k.BezierIn
         }).ToList()
     };
 
@@ -469,7 +470,8 @@ internal static partial class ProjectFileService
         };
         clip.CaptionWords.AddRange(item.CaptionWords ?? new List<CaptionWordTiming>());
         clip.Keyframes.AddRange((item.Keyframes ?? new()).Select(k =>
-            new ClipKeyframe(k.Property, k.Time, k.Value, k.Easing)));
+            new ClipKeyframe(k.Property, k.Time, k.Value, k.Easing)
+            { BezierOut = k.BezierOut, BezierIn = k.BezierIn }));
         clip.Masks.AddRange(item.Masks ?? new List<ClipMask>());
         clip.EffectStack.AddRange((item.EffectStack ?? new List<StackEffect>()).Select(
             effect => effect with { Grade = AbsoluteGrade(effect.Grade, directory) }));
@@ -632,4 +634,6 @@ internal sealed class KeyframeEntry
     public double Time { get; set; }
     public double Value { get; set; }
     public KeyframeEasing Easing { get; set; } = KeyframeEasing.Linear;
+    public double BezierOut { get; set; }
+    public double BezierIn { get; set; }
 }

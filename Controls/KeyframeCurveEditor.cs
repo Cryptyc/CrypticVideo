@@ -22,6 +22,12 @@ internal sealed class KeyframeCurveEditor : Control
     private readonly IBrush _label = Brush.Parse("#B7C9DF");
     private ClipKeyframe? _dragging;
     private bool _changed;
+    private int _handle;
+    private double _handleAnchor;
+    public bool ShowVelocity { get; set; }
+    private double _velocityLimit = 1;
+    private (double Min, double Max) DisplayRange => ShowVelocity
+        ? (-_velocityLimit, _velocityLimit) : ClipKeyframeMath.Range(Property);
 
     public TimelineClip? EditedClip { get; set; }
     public ClipKeyframeProperty Property { get; set; }
@@ -51,14 +57,14 @@ internal sealed class KeyframeCurveEditor : Control
 
     private double ValueAt(double y)
     {
-        var (min, max) = ClipKeyframeMath.Range(Property);
+        var (min, max) = DisplayRange;
         var fraction = Math.Clamp((Graph.Bottom - y) / Graph.Height, 0, 1);
         return min + fraction * (max - min);
     }
 
     private Point ToPoint(double time, double value)
     {
-        var (min, max) = ClipKeyframeMath.Range(Property);
+        var (min, max) = DisplayRange;
         var fraction = Math.Clamp((value - min) / (max - min), 0, 1);
         return new Point(Graph.X + time / Math.Max(1e-6, EditedClip?.Duration ?? 1) * Graph.Width,
             Graph.Bottom - fraction * Graph.Height);
@@ -77,7 +83,18 @@ internal sealed class KeyframeCurveEditor : Control
         base.Render(context);
         var rect = Graph;
         context.DrawRectangle(_background, new Pen(_grid), rect, 4, 4);
-        var (min, max) = ClipKeyframeMath.Range(Property);
+        var clip = EditedClip;
+        var points = clip?.Keyframes.Where(k => k.Property == Property)
+            .OrderBy(k => k.Time).ToArray() ?? Array.Empty<ClipKeyframe>();
+        if (ShowVelocity)
+        {
+            _velocityLimit = 1;
+            for (var i = 1; i < points.Length; i++)
+                for (var j = 0; j <= 16; j++)
+                    _velocityLimit = Math.Max(_velocityLimit,
+                        Math.Abs(ClipKeyframeMath.SegmentVelocity(points[i - 1], points[i], j / 16.0)));
+        }
+        var (min, max) = DisplayRange;
         for (var index = 0; index <= 4; index++)
         {
             var y = rect.Bottom - index * rect.Height / 4;
@@ -87,7 +104,6 @@ internal sealed class KeyframeCurveEditor : Control
                 CultureInfo.CurrentCulture), 2, y - 6, _label);
         }
 
-        var clip = EditedClip;
         if (clip is null || clip.Duration <= 0)
         {
             Label(context, "Select a clip to edit its animation", rect.X + 10,
@@ -107,22 +123,31 @@ internal sealed class KeyframeCurveEditor : Control
         // Sampling is solely for visualization; FFmpeg and C# evaluate the
         // exact keyframe interpolation, not these display segments.
         var count = Math.Clamp((int)rect.Width, 40, 360);
-        var points = clip.Keyframes.Where(k => k.Property == Property)
-            .OrderBy(k => k.Time).ToArray();
         var baseline = ClipKeyframeMath.BaseValue(clip.GetEffects(), Property);
-        var previous = ToPoint(0, ClipKeyframeMath.EvaluateSorted(baseline, points, 0));
+        double Sample(double t) => ShowVelocity ? ClipKeyframeMath.VelocitySorted(points, t)
+            : ClipKeyframeMath.EvaluateSorted(baseline, points, t);
+        var previous = ToPoint(0, Sample(0));
         var pen = new Pen(_curve, 2);
         for (var index = 1; index <= count; index++)
         {
             var time = clip.Duration * index / count;
-            var next = ToPoint(time,
-                ClipKeyframeMath.EvaluateSorted(baseline, points, time));
+            var next = ToPoint(time, Sample(time));
             context.DrawLine(pen, previous, next);
             previous = next;
         }
 
+        if (!ShowVelocity)
+        {
+            foreach (var h in Handles(points))
+            {
+                context.DrawLine(new Pen(_label, 1), ToPoint(h.AnchorTime, h.Anchor), h.Position);
+                context.DrawRectangle(_label, new Pen(_background), new Rect(h.Position.X - 3.5,
+                    h.Position.Y - 3.5, 7, 7));
+            }
+        }
         foreach (var keyframe in points)
         {
+            if (ShowVelocity) continue;
             var point = ToPoint(keyframe.Time, keyframe.Value);
             context.DrawEllipse(_point, new Pen(_background, 1.2),
                 point, 5.5, 5.5);
@@ -135,8 +160,24 @@ internal sealed class KeyframeCurveEditor : Control
             context.DrawLine(new Pen(_playhead, 1),
                 new Point(x, rect.Y), new Point(x, rect.Bottom));
         }
-        Label(context, "Click to seek  ·  Double-click to add  ·  Drag dots to edit",
+        Label(context, ShowVelocity ? "Velocity (units/s) · click to seek"
+            : "Drag dots or square Bézier handles · double-click to add",
             rect.X, Bounds.Height - 13, _label);
+    }
+
+    private IEnumerable<(ClipKeyframe Left, int Side, Point Position, double Anchor, double AnchorTime)> Handles(
+        IReadOnlyList<ClipKeyframe> points)
+    {
+        for (var i = 1; i < points.Count; i++)
+        {
+            var left = points[i - 1];
+            var right = points[i];
+            if (left.Easing != KeyframeEasing.Bezier) continue;
+            var (b, c) = ClipKeyframeMath.BezierControls(left, right);
+            var duration = right.Time - left.Time;
+            yield return (left, 1, ToPoint(left.Time + duration / 3, b), left.Value, left.Time);
+            yield return (left, 2, ToPoint(left.Time + duration * 2 / 3, c), right.Value, right.Time);
+        }
     }
 
     private ClipKeyframe? Hit(Point point)
@@ -161,7 +202,32 @@ internal sealed class KeyframeCurveEditor : Control
         Focus();
         var point = e.GetPosition(this);
         if (!Graph.Contains(point)) return;
+        if (ShowVelocity)
+        {
+            SeekRequested?.Invoke(EditedClip.Start + TimeAt(point.X));
+            e.Handled = true;
+            return;
+        }
         var hit = Hit(point);
+        if (hit is null)
+        {
+            var keys = EditedClip.Keyframes.Where(k => k.Property == Property)
+                .OrderBy(k => k.Time).ToArray();
+            foreach (var handle in Handles(keys))
+            {
+                var dx = handle.Position.X - point.X;
+                var dy = handle.Position.Y - point.Y;
+                if (dx * dx + dy * dy > 64) continue;
+                _dragging = handle.Left;
+                _handle = handle.Side;
+                _handleAnchor = handle.Anchor;
+                _changed = false;
+                EditStarting?.Invoke();
+                e.Pointer.Capture(this);
+                e.Handled = true;
+                return;
+            }
+        }
         if (hit is not null)
         {
             SeekRequested?.Invoke(EditedClip.Start + hit.Time);
@@ -192,7 +258,18 @@ internal sealed class KeyframeCurveEditor : Control
         if (EditedClip is null || _dragging is null) return;
         var position = e.GetPosition(this);
         var original = _dragging;
-        var moved = EditedClip.MoveKeyframe(original, TimeAt(position.X),
+        ClipKeyframe moved;
+        if (_handle != 0)
+        {
+            if (!EditedClip.Keyframes.Contains(original)) return;
+            var (min, max) = ClipKeyframeMath.Range(original.Property);
+            var offset = Math.Clamp((ValueAt(position.Y) - _handleAnchor) / (max - min), -1, 1);
+            moved = _handle == 1 ? original with { BezierOut = offset }
+                : original with { BezierIn = offset };
+            if (moved == original) return;
+            EditedClip.Keyframes[EditedClip.Keyframes.IndexOf(original)] = moved;
+        }
+        else moved = EditedClip.MoveKeyframe(original, TimeAt(position.X),
             ValueAt(position.Y), FrameRate);
         _dragging = moved;
         if (moved == original) return;
@@ -207,6 +284,7 @@ internal sealed class KeyframeCurveEditor : Control
         if (_dragging is null) return;
         var point = _dragging;
         _dragging = null;
+        _handle = 0;
         EditCompleted?.Invoke();
         if (_changed && EditedClip is not null)
             SeekRequested?.Invoke(EditedClip.Start + point.Time);

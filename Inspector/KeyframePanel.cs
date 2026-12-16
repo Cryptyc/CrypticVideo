@@ -25,6 +25,7 @@ internal sealed class KeyframePanel : UserControl
     private readonly ComboBox _propertyPicker;
     private readonly Button _previous, _add, _remove, _next;
     private readonly KeyframeCurveEditor _curve;
+    private readonly KeyframeMotionPath _motionPath;
     private readonly KeyframeDopeSheet _dope;
     private readonly Button _pasteCurve;
     private readonly TextBlock _selectionCount;
@@ -83,7 +84,29 @@ internal sealed class KeyframePanel : UserControl
         };
         _curve.EditCompleted += _host.CommitEdit;
         _curve.SeekRequested += _host.SeekTo;
+        var graphMode = new ComboBox
+        {
+            ItemsSource = new[] { "Value graph", "Velocity graph (units/s)", "Spatial motion path" },
+            SelectedIndex = 0, HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        var path = new KeyframeMotionPath();
+        path.SeekRequested += _host.SeekTo;
+        path.EditStarting += _host.BeginEdit;
+        path.EditCompleted += _host.CommitEdit;
+        path.Edited += () => { if (_host.SelectedClip is { } clip) _host.ClipChangedLive(clip); };
+        _motionPath = path;
+        graphMode.SelectionChanged += (_, _) =>
+        {
+            _curve.ShowVelocity = graphMode.SelectedIndex == 1;
+            _curve.IsVisible = graphMode.SelectedIndex != 2;
+            path.IsVisible = graphMode.SelectedIndex == 2;
+            _curve.InvalidateVisual();
+            path.InvalidateVisual();
+        };
+        panel.Children.Add(graphMode);
         panel.Children.Add(_curve);
+        path.IsVisible = false;
+        panel.Children.Add(path);
 
         panel.Children.Add(InspectorUi.SectionTitle("DOPE SHEET · ALL ANIMATED PROPERTIES"));
         panel.Children.Add(EditorTheme.Help(
@@ -161,12 +184,53 @@ internal sealed class KeyframePanel : UserControl
         });
         _easingPicker = new ComboBox
         {
-            ItemsSource = new[] { "Linear", "Ease in", "Ease out", "Ease in + out", "Hold" },
+            ItemsSource = new[] { "Linear", "Ease in", "Ease out", "Ease in + out", "Hold", "Custom Bézier" },
             SelectedIndex = 0, IsEnabled = false,
             HorizontalAlignment = HorizontalAlignment.Stretch
         };
         _easingPicker.SelectionChanged += (_, _) => ApplyEasing();
         panel.Children.Add(_easingPicker);
+        var batchEasing = new ComboBox
+        {
+            ItemsSource = new[] { "Linear", "Ease in", "Ease out", "Ease in + out", "Hold", "Custom Bézier" },
+            SelectedIndex = 3, HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        var applyBatch = new Button { Content = "Apply interpolation to selected keys" };
+        applyBatch.Click += (_, _) =>
+        {
+            if (_host.SelectedClip is not { } clip || _host.Project.LockedTracks[clip.TrackIndex]
+                || batchEasing.SelectedIndex < 0) return;
+            if (_dope.SetSelectedEasing((KeyframeEasing)batchEasing.SelectedIndex) > 0)
+                _host.ClipChanged(clip);
+        };
+        panel.Children.Add(batchEasing);
+        panel.Children.Add(applyBatch);
+        panel.Children.Add(InspectorUi.SectionTitle("ANIMATION PRESETS"));
+        var presets = new ComboBox
+        {
+            ItemsSource = AnimationPresets.Names, SelectedIndex = 0,
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        var applyPreset = new Button { Content = "Apply to empty animation lanes" };
+        applyPreset.Click += (_, _) =>
+        {
+            if (_host.SelectedClip is not { } clip || _host.Project.LockedTracks[clip.TrackIndex]
+                || presets.SelectedIndex < 0) return;
+            var keys = AnimationPresets.Create(clip, presets.SelectedIndex, _host.Project.FrameRate);
+            if (keys.Count == 0)
+            {
+                _host.SetStatus("Preset needs compatible empty animation lanes and sufficient clip duration.");
+                return;
+            }
+            _host.BeginEdit();
+            clip.Keyframes.AddRange(keys);
+            clip.Keyframes.Sort((a, b) => a.Time.CompareTo(b.Time));
+            _host.CommitEdit();
+            _host.ClipChanged(clip);
+            _host.SetStatus("Animation preset applied.");
+        };
+        panel.Children.Add(presets);
+        panel.Children.Add(applyPreset);
 
         _list = new TextBlock
         {
@@ -203,6 +267,7 @@ internal sealed class KeyframePanel : UserControl
         _remove.IsEnabled = unlocked;
         _curve.IsEnabled = clip is null || unlocked;
         _dope.IsEnabled = clip is null || unlocked;
+        _motionPath.IsEnabled = clip is null || unlocked;
         UpdatePasteAvailability();
     }
 
@@ -216,6 +281,7 @@ internal sealed class KeyframePanel : UserControl
         _curve.PlayheadTime = _host.Project.PlayheadSeconds;
         _curve.FrameRate = _host.Project.FrameRate;
         _curve.InvalidateVisual();
+        _motionPath.Show(clip, _host.Project.PlayheadSeconds);
         _dope.FrameRate = _host.Project.FrameRate;
         _dope.PlayheadTime = _host.Project.PlayheadSeconds;
         _dope.ActiveProperty = ActiveProperty;
@@ -227,6 +293,7 @@ internal sealed class KeyframePanel : UserControl
     {
         _curve.InvalidateVisual();
         _dope.InvalidateVisual();
+        _motionPath.InvalidateVisual();
     }
 
     private void UpdatePasteAvailability()
@@ -356,7 +423,7 @@ internal sealed class KeyframePanel : UserControl
         if (_syncingEasing || _host.IsSyncing || _easingPicker.SelectedIndex < 0) return;
         var clip = _host.SelectedClip;
         var keyframe = KeyAtPlayhead(clip);
-        if (clip is null || keyframe is null) return;
+        if (clip is null || keyframe is null || _host.Project.LockedTracks[clip.TrackIndex]) return;
         var easing = (KeyframeEasing)_easingPicker.SelectedIndex;
         if (keyframe.Easing == easing) return;
         _host.BeginEdit();

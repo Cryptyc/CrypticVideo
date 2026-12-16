@@ -424,7 +424,7 @@ internal static partial class ProjectFileService
             return "the clip's VST 3 effect chain has invalid settings";
         if (clip.Grade is not null && !ColorGrade.IsValid(clip.Grade)) return "its colour grade is invalid";
         if (clip.IsAudio && clip.Grade is { IsNeutral: false }) return "it is an audio clip with a colour grade";
-        if (!Enum.IsDefined(clip.VideoTransition) || !Enum.IsDefined(clip.VideoTransitionEasing) ||
+        if (!Enum.IsDefined(clip.VideoTransition) || !Enum.IsDefined(clip.VideoTransitionEasing) || clip.VideoTransitionEasing == KeyframeEasing.Bezier ||
             !double.IsFinite(clip.VideoTransitionSoftness) || clip.VideoTransitionSoftness is < 0 or > .25)
             return "its video transition is invalid";
         if (clip.IsAdjustmentLayer &&
@@ -511,6 +511,8 @@ internal static partial class ProjectFileService
             _ => false
         };
         if (!Enum.IsDefined(keyframe.Property) || !Enum.IsDefined(keyframe.Easing) ||
+            !double.IsFinite(keyframe.BezierOut) || keyframe.BezierOut is < -1 or > 1 ||
+            !double.IsFinite(keyframe.BezierIn) || keyframe.BezierIn is < -1 or > 1 ||
             (clip.IsAdjustmentLayer && keyframe.Property != ClipKeyframeProperty.AdjustmentStrength) ||
             !double.IsFinite(keyframe.Time) ||
             keyframe.Time < 0 || keyframe.Time > clip.Duration + 1e-6 ||

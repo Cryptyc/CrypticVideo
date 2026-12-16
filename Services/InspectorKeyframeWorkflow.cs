@@ -84,6 +84,20 @@ internal static class InspectorKeyframeWorkflow
         return modified;
     }
 
+    internal static IReadOnlyList<ClipKeyframe> SetEasing(
+        TimelineClip clip, IReadOnlyCollection<ClipKeyframe> selected, KeyframeEasing easing)
+    {
+        if (!Enum.IsDefined(easing)) return Array.Empty<ClipKeyframe>();
+        var originals = clip.Keyframes.Where(selected.Contains).ToArray();
+        if (originals.Length == 0 || originals.All(k => k.Easing == easing))
+            return Array.Empty<ClipKeyframe>();
+        var replacements = originals.Select(k => k with { Easing = easing }).ToArray();
+        clip.Keyframes.RemoveAll(originals.ToHashSet().Contains);
+        clip.Keyframes.AddRange(replacements);
+        clip.Keyframes.Sort((a, b) => a.Time.CompareTo(b.Time));
+        return replacements;
+    }
+
     internal static int Remove(TimelineClip clip, IReadOnlyCollection<ClipKeyframe> selected)
     {
         var count = clip.Keyframes.RemoveAll(selected.Contains);
@@ -138,9 +152,12 @@ internal sealed record InspectorCurveClipboard(
         if (!CanPaste(clip, target, at, fps)) return false;
         var startFrame = (long)Math.Round(at * fps);
         var first = Points[0].Time;
-        var copied = Points.Select(p => new ClipKeyframe(target,
-            (startFrame + (long)Math.Round((p.Time - first) * fps)) / fps,
-            ClipKeyframeMath.ClampValue(target, p.Value), p.Easing)).ToArray();
+        var copied = Points.Select(p => p with
+        {
+            Property = target,
+            Time = (startFrame + (long)Math.Round((p.Time - first) * fps)) / fps,
+            Value = ClipKeyframeMath.ClampValue(target, p.Value)
+        }).ToArray();
         clip.Keyframes.RemoveAll(k => k.Property == target);
         clip.Keyframes.AddRange(copied);
         clip.Keyframes.Sort((a, b) => a.Time.CompareTo(b.Time));

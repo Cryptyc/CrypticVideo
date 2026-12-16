@@ -86,6 +86,23 @@ internal sealed class KeyframeDopeSheet : Control
         InvalidateVisual();
     }
 
+    public int SetSelectedEasing(KeyframeEasing easing)
+    {
+        if (EditedClip is not { } clip || !IsEnabled || _selected.Count == 0) return 0;
+        EditStarting?.Invoke();
+        var changed = InspectorKeyframeWorkflow.SetEasing(clip, _selected, easing);
+        if (changed.Count > 0)
+        {
+            _selected.Clear();
+            foreach (var key in changed) _selected.Add(key);
+            Edited?.Invoke();
+        }
+        EditCompleted?.Invoke();
+        SelectionChanged?.Invoke();
+        InvalidateVisual();
+        return changed.Count;
+    }
+
     public int RemoveSelected()
     {
         if (EditedClip is not { } clip || _selected.Count == 0) return 0;
