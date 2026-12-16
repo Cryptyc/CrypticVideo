@@ -46,7 +46,7 @@ internal static class GraphicOverlayService
         var (width, height) = TitleCanvas(settings);
         // Keep historic cache keys for the original 16:9 raster.
         var recipe = (width == CanvasWidth && height == CanvasHeight
-            ? "titles-1920x1080-v2|" : $"titles-{width}x{height}-v2|") +
+            ? "titles-1920x1080-v3|" : $"titles-{width}x{height}-v3|") +
             JsonSerializer.Serialize(title);
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(recipe)))
             .ToLowerInvariant();
@@ -105,6 +105,44 @@ internal static class GraphicOverlayService
         return data.ToArray();
     }
 
+    // Small, bounded browser preview; production materialises the very
+    // same plan as independent PNG-backed timeline clips.
+    internal static byte[] RenderCompositionThumbnail(
+        IReadOnlyList<MotionCompositionLayer> layers, double time, SequenceSettings settings)
+    {
+        var (cw, ch) = TitleCanvas(settings);
+        var scale = Math.Min(400f / cw, 225f / ch);
+        var width = Math.Max(1, (int)Math.Round(cw * scale));
+        var height = Math.Max(1, (int)Math.Round(ch * scale));
+        using var surface = SKSurface.Create(new SKImageInfo(width, height,
+            SKColorType.Rgba8888, SKAlphaType.Premul)) ??
+            throw new InvalidOperationException("Could not allocate composition preview.");
+        var canvas = surface.Canvas;
+        canvas.Clear(SKColors.Transparent);
+        canvas.Scale(width / (float)cw, height / (float)ch);
+        foreach (var layer in layers)
+        {
+            var local = time - layer.Start;
+            if (local < 0 || local >= layer.Duration) continue;
+            var progress = Math.Clamp(local / layer.Entrance, 0, 1);
+            var alpha = Math.Min(progress, layer.FadeOut > 0
+                ? Math.Clamp((layer.Duration - local) / layer.FadeOut, 0, 1) : 1);
+            using var paint = new SKPaint { Color = SKColors.White.WithAlpha((byte)Math.Round(alpha * 255)) };
+            canvas.SaveLayer(paint);
+            try
+            {
+                canvas.Translate(0, (float)(layer.Travel *
+                    (1 - ClipKeyframeMath.Ease(progress, KeyframeEasing.EaseOut)) * ch / CanvasHeight));
+                PaintTitle(canvas, layer.Graphic, cw, ch, clear: false);
+            }
+            finally { canvas.Restore(); }
+        }
+        using var image = surface.Snapshot();
+        using var encoded = image.Encode(SKEncodedImageFormat.Png, 90) ??
+            throw new InvalidOperationException("Could not encode composition preview.");
+        return encoded.ToArray();
+    }
+
     private static void PruneOldCache()
     {
         try
@@ -151,6 +189,13 @@ internal static class GraphicOverlayService
             !double.IsFinite(title.Tracking) || title.Tracking is < -5 or > 30)
             throw new InvalidDataException("Invalid title typography or layout.");
 
+        if (!Enum.IsDefined(title.TextUnit) ||
+            (title.TextUnit == MotionTextUnit.Whole ? title.TextUnitIndex != -1 :
+                title.TextUnitIndex < 0 || title.TextUnitIndex >= MotionCompositionService.UnitCount(title.Text, title.TextUnit)) ||
+            (title.SuppressText && title.TextUnit != MotionTextUnit.Whole) ||
+            (title.Layout == TitleLayout.Caption && (title.TextUnit != MotionTextUnit.Whole || title.SuppressText || title.SuppressPanel)))
+            throw new InvalidDataException("Invalid independent title layer.");
+
         if (title.Shapes is { } shapes)
         {
             if (shapes.Count > 24)
@@ -191,9 +236,9 @@ internal static class GraphicOverlayService
     }
 
     private static void PaintTitle(SKCanvas canvas, TitleGraphic title,
-        int canvasWidth, int canvasHeight)
+        int canvasWidth, int canvasHeight, bool clear = true)
     {
-        canvas.Clear(SKColors.Transparent);
+        if (clear) canvas.Clear(SKColors.Transparent);
         // Layout constants were authored for 1920x1080. Vertical anchors are
         // measured from the nearest edge; shapes keep their offset from centre.
         using var face = SKTypeface.FromFamilyName(title.FontFamily,
@@ -240,7 +285,7 @@ internal static class GraphicOverlayService
             };
         }
 
-        if (title.Layout == TitleLayout.Caption)
+        if (!title.SuppressPanel && title.Layout == TitleLayout.Caption)
         {
             // Keep caption edges inside the broadcast-safe lower area.
             var top = baseline - (float)title.FontSize - 28;
@@ -253,7 +298,7 @@ internal static class GraphicOverlayService
             canvas.DrawRoundRect(new SKRect(105, top, canvasWidth - 105,
                 Math.Min(canvasHeight - 35, bottom)), 16, 16, panel);
         }
-        if (title.Layout == TitleLayout.LowerThird)
+        if (!title.SuppressPanel && title.Layout == TitleLayout.LowerThird)
         {
             var top = baseline - (float)title.FontSize - 28;
             var bottom = baseline + (lines.Length - 1) * lineHeight + 44;
@@ -265,6 +310,7 @@ internal static class GraphicOverlayService
                 Math.Min(canvasHeight - 40, bottom)), accent);
         }
 
+        if (title.SuppressText) return;
         using var shadowPaint = textPaint.Clone();
         shadowPaint.Color = Color(title.ShadowColor);
         shadowPaint.Style = SKPaintStyle.Fill;
@@ -276,6 +322,54 @@ internal static class GraphicOverlayService
         if (title.ShadowBlur > 0)
             shadowPaint.MaskFilter = SKMaskFilter.CreateBlur(
                 SKBlurStyle.Normal, (float)title.ShadowBlur);
+
+        if (title.TextUnit != MotionTextUnit.Whole)
+        {
+            // Retain the complete layout on every layer. Map visible graphemes
+            // back to logical units so a wrapped word keeps its identity.
+            var map = MotionCompositionService.UnitMap(title.Text, title.TextUnit);
+            var cursor = 0;
+            for (var i = 0; i < lines.Length; i++)
+            {
+                var line = lines[i];
+                var y = baseline + i * lineHeight;
+                var x = TextX(line);
+                var tracking = (float)title.Tracking;
+                var start = -1;
+                var end = 0;
+                void DrawRun()
+                {
+                    if (start < 0) return;
+                    var run = line[start..end];
+                    var prefix = line[..start];
+                    var left = x + MeasuredTextWidth(textPaint, prefix, tracking) +
+                        (prefix.Length > 0 ? tracking : 0);
+                    if (shadowPaint.Color.Alpha > 0)
+                        DrawTrackedText(canvas, run, left + (float)title.ShadowX,
+                            y + (float)title.ShadowY, shadowPaint, tracking);
+                    if (title.OutlineWidth > 0)
+                        DrawTrackedText(canvas, run, left, y, outlinePaint, tracking);
+                    DrawTrackedText(canvas, run, left, y, textPaint, tracking);
+                    start = -1;
+                }
+                var at = 0;
+                foreach (var element in MotionCompositionService.Graphemes(line))
+                {
+                    var chosen = !string.IsNullOrWhiteSpace(element) &&
+                        cursor < map.Length && map[cursor] == title.TextUnitIndex;
+                    if (!string.IsNullOrWhiteSpace(element)) cursor++;
+                    if (chosen)
+                    {
+                        if (start < 0) start = at;
+                        end = at + element.Length;
+                    }
+                    else DrawRun();
+                    at += element.Length;
+                }
+                DrawRun();
+            }
+            return;
+        }
 
         var wordCounter = 0;
         for (var i = 0; i < lines.Length; i++)
@@ -314,7 +408,10 @@ internal static class GraphicOverlayService
     private static float MeasuredTextWidth(SKPaint paint, string text, float tracking)
     {
         if (text.Length == 0) return 0;
-        return paint.MeasureText(text) + tracking * (text.Length - 1);
+        if (Math.Abs(tracking) < .01f) return paint.MeasureText(text);
+        var elements = MotionCompositionService.Graphemes(text);
+        return elements.Sum(element => paint.MeasureText(element)) +
+            tracking * (elements.Length - 1);
     }
 
     private static void DrawTrackedText(SKCanvas canvas, string value,
@@ -325,9 +422,8 @@ internal static class GraphicOverlayService
             canvas.DrawText(value, x, baseline, paint);
             return;
         }
-        foreach (var character in value)
+        foreach (var glyph in MotionCompositionService.Graphemes(value))
         {
-            var glyph = character.ToString();
             canvas.DrawText(glyph, x, baseline, paint);
             x += paint.MeasureText(glyph) + tracking;
         }
@@ -400,7 +496,7 @@ internal static class GraphicOverlayService
                 }
                 // Long unspaced names/URLs must wrap too; a single
                 // oversized token should not bleed outside the canvas.
-                foreach (var character in word)
+                foreach (var character in MotionCompositionService.Graphemes(word))
                 {
                     var extended = line + character;
                     if (line.Length > 0 && MeasuredTextWidth(paint, extended, tracking) > maxWidth)

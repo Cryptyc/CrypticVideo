@@ -204,6 +204,26 @@ public partial class MainWindow
         var panelColor = Field("Panel colour", "#AA101726");
         var accentColor = Field("Shape accent", "#FF42C7D5");
         var length = Field("Duration (seconds)", "4");
+        var compositionMode = new ComboBox
+        {
+            ItemsSource = new[] { "Single title (existing motion)", "Separate shapes and text",
+                "Staggered words", "Staggered graphemes" }, SelectedIndex = 0
+        };
+        detailPanel.Children.Add(new TextBlock { Text = "Composition / text animation", FontSize = 11 });
+        detailPanel.Children.Add(compositionMode);
+        var stagger = Field("Layer stagger (s)", "0.12");
+        var entrance = Field("Layer entrance (s)", "0.35");
+        var travel = Field("Entrance travel (px)", "80");
+        detailPanel.Children.Add(new TextBlock
+        {
+            Text = "Layered modes create independent editable clips on contiguous clear tracks " +
+                "from the selected topmost track. They use the layer entrance settings instead of the original clip motion keys.",
+            FontSize = 10, TextWrapping = TextWrapping.Wrap, Foreground = EditorTheme.Secondary
+        });
+        LayeredMotionSettings? CompositionSettings() => compositionMode.SelectedIndex <= 0 ? null :
+            new LayeredMotionSettings((MotionTextUnit)(compositionMode.SelectedIndex - 1),
+                ParseNumber(stagger, 0, 2, "Stagger"), ParseNumber(entrance, .05, 3, "Entrance"),
+                ParseNumber(travel, -540, 540, "Travel"));
         var strengthLabel = new TextBlock
         {
             Text = "Motion strength · 100%", FontSize = 11,
@@ -375,12 +395,29 @@ public partial class MainWindow
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(42) };
         var clock = Stopwatch.StartNew();
         MotionGraphicsTemplate? activePreview = null;
+        MotionCompositionLayer[]? previewLayers = null;
+        long lastCompositionFrame = -1;
 
         void Animate()
         {
             if (activePreview is not { } template || _motionTemplateWindow != window)
                 return;
             var time = clock.Elapsed.TotalSeconds % template.Duration;
+            if (previewLayers is { } layers)
+            {
+                var frame = (long)(time * 12);
+                if (frame == lastCompositionFrame) return;
+                lastCompositionFrame = frame;
+                using var stream = new MemoryStream(GraphicOverlayService.RenderCompositionThumbnail(
+                    layers, time, project.ActiveSequence.Settings));
+                var prior = preview.Source as Bitmap;
+                preview.Source = new Bitmap(stream);
+                prior?.Dispose();
+                preview.RenderTransform = new TransformGroup();
+                preview.Opacity = 1;
+                playbackLabel.Text = $"Layered preview · {layers.Length} tracks · {time:0.0}s";
+                return;
+            }
             var factor = strength.Value / 100;
             var scaled=MotionGraphicsTemplateLibrary.ScaleKeys(template,template.Duration,factor);
             double Value(ClipKeyframeProperty property, double basis) =>
@@ -416,6 +453,12 @@ public partial class MainWindow
             try
             {
                 var values = Parameters(template);
+                var composition = CompositionSettings();
+                if (composition is not null && template.MotionOnly)
+                    throw new InvalidDataException("Choose a full graphics template for layered composition.");
+                var layers = composition is null ? null : MotionCompositionService.Plan(values.Graphic,
+                    composition, values.Duration, project.FrameRate,
+                    template.FadeOut * values.Duration / template.Duration);
                 using var bytes = new MemoryStream(
                     GraphicOverlayService.RenderTemplateThumbnail(values.Graphic));
                 var bitmap = new Bitmap(bytes);
@@ -426,18 +469,24 @@ public partial class MainWindow
                 // keyframe times and fades as application to the timeline.
                 activePreview = template with
                 {
+                    Graphic = values.Graphic,
+                    Composition = composition,
                     Duration = values.Duration,
                     FadeIn = template.FadeIn * values.Duration / template.Duration,
                     FadeOut = template.FadeOut * values.Duration / template.Duration,
                     Keys = MotionGraphicsTemplateLibrary.ScaleKeys(template,values.Duration,1)
                 };
+                previewLayers = layers;
+                lastCompositionFrame = -1;
                 clock.Restart();
                 Animate();
-                feedback.Text = "Preview updated. Motion uses the saved keyframes " +
-                    "and the current strength setting.";
+                feedback.Text = layers is null ? "Preview updated. Motion uses the saved keyframes and strength." :
+                    $"Layered composition requires {layers.Length} clear video tracks. Layer timing follows the current sequence frame rate.";
             }
             catch (Exception ex)
             {
+                activePreview = null;
+                previewLayers = null;
                 feedback.Text = "Preview settings: " + ex.Message;
             }
         }
@@ -463,6 +512,10 @@ public partial class MainWindow
                     ? shapes[0].Stroke : shapes[0].Fill
                 : "#FF42C7D5";
             length.Text = template.Duration.ToString("0.##", CultureInfo.InvariantCulture);
+            compositionMode.SelectedIndex = template.Composition is { } recipe ? (int)recipe.Unit + 1 : 0;
+            stagger.Text = (template.Composition?.Stagger ?? .12).ToString("0.##", CultureInfo.InvariantCulture);
+            entrance.Text = (template.Composition?.Entrance ?? .35).ToString("0.##", CultureInfo.InvariantCulture);
+            travel.Text = (template.Composition?.Travel ?? 80).ToString("0.##", CultureInfo.InvariantCulture);
             strength.Value = 100;
             saveName.Text = template.Name + " Custom";
             saveCategory.Text = template.Category;
@@ -592,8 +645,10 @@ public partial class MainWindow
         };
         foreach (var input in new[] {
             headline, secondary, font, size, textColor,
-            panelColor, accentColor, length })
+            panelColor, accentColor, length, stagger, entrance, travel })
             input.LostFocus += (_, _) => RefreshPreview();
+
+        compositionMode.SelectionChanged += (_, _) => RefreshPreview();
 
         insertButton.Click += (_, _) =>
         {
@@ -612,14 +667,26 @@ public partial class MainWindow
                 BeginEdit();
                 try
                 {
-                    var clip = project.AddTitle(values.Graphic, destination, project.PlayheadSeconds);
-                    MotionGraphicsTemplateLibrary.Apply(clip, template, values.Graphic,
-                        values.Duration, values.Strength, project.FrameRate);
+                    var composition = CompositionSettings();
+                    TimelineClip[] inserted;
+                    if (composition is not null)
+                    {
+                        if (template.MotionOnly) throw new InvalidDataException("Choose a full graphics template.");
+                        var plan = MotionCompositionService.Plan(values.Graphic, composition,
+                            values.Duration, project.FrameRate, template.FadeOut * values.Duration / template.Duration);
+                        inserted = MotionCompositionService.Insert(project, destination, project.PlayheadSeconds, plan);
+                    }
+                    else
+                    {
+                        var clip = project.AddTitle(values.Graphic, destination, project.PlayheadSeconds);
+                        MotionGraphicsTemplateLibrary.Apply(clip, template with { Composition = null }, values.Graphic,
+                            values.Duration, values.Strength, project.FrameRate);
+                        inserted = new[] { clip };
+                    }
                     CommitEdit();
-                    Timeline.SelectClips(new[] { clip.Id }, clip.Id);
+                    Timeline.SelectClips(inserted.Select(c => c.Id).ToArray(), inserted[^1].Id);
                     RefreshAfterBatchAttributes();
-                    Message($"Inserted editable motion graphic: {template.Name}. " +
-                        "Use the title inspector to refine its typography and keys.");
+                    Message($"Inserted {inserted.Length} editable motion layer(s): {template.Name}.");
                 }
                 catch
                 {
@@ -647,7 +714,9 @@ public partial class MainWindow
                 BeginEdit();
                 try
                 {
-                    MotionGraphicsTemplateLibrary.Apply(clip, template,
+                    if (CompositionSettings() is not null)
+                        throw new InvalidOperationException("Use Insert at playhead for layered compositions.");
+                    MotionGraphicsTemplateLibrary.Apply(clip, template with { Composition = null },
                         values.Graphic, clip.Duration, values.Strength,
                         project.FrameRate);
                     CommitEdit();
@@ -700,6 +769,7 @@ public partial class MainWindow
                     FadeIn = original.FadeIn * values.Duration / original.Duration,
                     FadeOut = original.FadeOut * values.Duration / original.Duration,
                     Keys = scaledKeys,
+                    Composition = CompositionSettings(),
                     MotionOnly = false
                 };
                 StoreCustom(saved);

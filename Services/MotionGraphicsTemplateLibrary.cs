@@ -18,7 +18,8 @@ internal sealed record MotionGraphicsTemplate(
     bool MotionOnly = false,
     VideoTransitionKind Transition = VideoTransitionKind.Dissolve,
     double TransitionSoftness = 0,
-    KeyframeEasing TransitionEasing = KeyframeEasing.Linear);
+    KeyframeEasing TransitionEasing = KeyframeEasing.Linear,
+    LayeredMotionSettings? Composition = null);
 
 internal sealed record MotionTemplatePackage(int Version, MotionGraphicsTemplate Template);
 
@@ -27,7 +28,7 @@ internal static class MotionGraphicsTemplateLibrary
     public const int MaxCustom = 100;
     private const long MaxFileBytes = 512 * 1024;
     private const int MaxMotionKeys = 160;
-    private const int PackageVersion = 2;
+    private const int PackageVersion = 3;
     private static readonly JsonSerializerOptions Json = new()
     {
         WriteIndented = true,
@@ -69,9 +70,15 @@ internal static class MotionGraphicsTemplateLibrary
         try
         {
             GraphicOverlayService.Validate(template.Graphic);
+            if (template.Composition is not null)
+            {
+                if (template.MotionOnly) return false;
+                MotionCompositionService.Plan(template.Graphic, template.Composition,
+                    template.Duration, 30, template.FadeOut);
+            }
             return true;
         }
-        catch (InvalidDataException) { return false; }
+        catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException) { return false; }
     }
 
     private static bool ValidKey(ClipKeyframe? key, double duration)
@@ -165,6 +172,17 @@ internal static class MotionGraphicsTemplateLibrary
         };
         return new[]
         {
+            BuiltIn("layered-broadcast", "Layered Broadcast", "Lower Thirds",
+                "Separate accent, panel and text enter in sequence; requires three clear video tracks.",
+                lower, "slide-left") with { Composition = new LayeredMotionSettings() },
+            BuiltIn("word-rise", "Word Rise", "Overlays",
+                "Two independently animated words on separate tracks.",
+                white with { Text = "CREATE MORE", FontSize = 110 }, "slide-up")
+                with { Composition = new LayeredMotionSettings(MotionTextUnit.Word) },
+            BuiltIn("letter-rise", "Letter Rise", "Overlays",
+                "Short headline with staggered grapheme entrances.",
+                white with { Text = "GO!", FontSize = 150 }, "slide-up")
+                with { Composition = new LayeredMotionSettings(MotionTextUnit.Grapheme) },
             BuiltIn("broadcast", "Broadcast Teal", "Lower Thirds",
                 "Broadcast identification with teal accent and lower panel.", lower, "slide-left"),
             BuiltIn("cinematic", "Cinematic Identity", "Lower Thirds",
@@ -359,7 +377,7 @@ internal static class MotionGraphicsTemplateLibrary
             File.ReadAllText(path), Json);
         if (document is null || document.Version is < 1 or > PackageVersion || !Valid(document.Template))
             throw new InvalidDataException(
-                "Unsupported or invalid .crypticmotion template (supported versions 1–2).");
+                "Unsupported or invalid .crypticmotion template (supported versions 1–3).");
         return document.Template with
         {
             Id = Guid.NewGuid().ToString("N"),
@@ -426,6 +444,8 @@ internal static class MotionGraphicsTemplateLibrary
         TitleGraphic graphic, double duration, double motionStrength,
         double frameRate, bool replaceAppearance = true)
     {
+        if (template.Composition is not null)
+            throw new InvalidOperationException("Insert a layered composition instead of applying it to one clip.");
         if (!Valid(template) || clip.IsAudio || clip.Title is null ||
             !double.IsFinite(duration) || duration is < .5 or > 120 ||
             !double.IsFinite(motionStrength) || motionStrength is < 0 or > 2)

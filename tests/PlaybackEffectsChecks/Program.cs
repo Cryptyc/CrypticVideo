@@ -15,6 +15,7 @@ if (NativeExportWorker.IsMode(args))
     return;
 }
 
+CrypticVideo.Tests.MotionCompositionChecks.Contracts();
 CrypticVideo.Tests.AdvancedKeyframeChecks.Contracts();
 if (args.Length > 0 && args[0] == "--advanced-keyframe-smoke")
 {
