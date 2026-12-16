@@ -284,6 +284,20 @@ public partial class MainWindow
             FontSize = 11, TextWrapping = TextWrapping.Wrap
         });
 
+        body.Children.Add(SectionTitle("ROOM TAIL REDUCTION"));
+        body.Children.Add(Toggle("Reduce low-level room reverberation between words",
+            s => s.ReduceRoomTail, (s, v) => s with { ReduceRoomTail = v }));
+        body.Children.Add(ControlSlider("Tail threshold", -60, -12, 1, "dBFS",
+            s => s.RoomTailThresholdDb, (s, v) => s with { RoomTailThresholdDb = v }));
+        body.Children.Add(ControlSlider("Tail reduction", 0, 24, 1, "dB",
+            s => s.RoomTailReductionDb, (s, v) => s with { RoomTailReductionDb = v }));
+        body.Children.Add(ControlSlider("Release", 40, 400, 10, "ms",
+            s => s.RoomTailReleaseMs, (s, v) => s with { RoomTailReleaseMs = v }));
+        body.Children.Add(new TextBlock
+        {
+            Text = "Downward expansion reduces quiet late reflections; it cannot remove reflections that overlap speech. Compare against bypass.",
+            FontSize = 11, TextWrapping = TextWrapping.Wrap, Foreground = Brush.Parse("#AEC3DC")
+        });
         body.Children.Add(SectionTitle("MATCH LOUDNESS ACROSS SELECTED CLIPS"));
         var matchInputs = new StackPanel
         {

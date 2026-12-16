@@ -40,8 +40,10 @@ internal sealed class AudioLiveAnalyzer
     private static Biquad HighPass() => new(
         1, -2, 1, -1.99004745483398, .99007225036621);
 
-    private readonly Biquad _leftShelf = Shelf(), _leftHighPass = HighPass();
-    private readonly Biquad _rightShelf = Shelf(), _rightHighPass = HighPass();
+    private readonly Biquad[] _shelves, _highPasses;
+    private readonly int _channels;
+    private readonly double[] _peaks;
+    private static readonly double[] SurroundWeights = { 1, 1, 1, 0, 1.41, 1.41 };
     private readonly double[] _shortBlocks = new double[30];
     private int _shortHead, _shortCount, _lraHop;
     private readonly double[] _lraEnergy = new double[900];
@@ -50,7 +52,7 @@ internal sealed class AudioLiveAnalyzer
     private static readonly double[] Hann = Enumerable.Range(0, 1024)
         .Select(i => .5 - .5 * Math.Cos(2 * Math.PI * i / 1023)).ToArray();
     private double _sessionPeak;
-    private readonly AudioTruePeakMeter _truePeak = new();
+    private readonly AudioTruePeakMeter _truePeak;
     private readonly double[] _energyBins = new double[900];
     private readonly long[] _countBins = new long[900];
     private readonly double[] _sampleHistory = new double[1024];
@@ -59,23 +61,38 @@ internal sealed class AudioLiveAnalyzer
     // At 48 kHz an int sample counter wraps after about 12.4 hours.
     // 24-hour timelines must not access a negative ring-buffer index.
     private long _sampleHead;
-    private double _peakLeft, _peakRight;
+    internal AudioLiveAnalyzer(int channels = 2)
+    {
+        if (channels is not (2 or 6)) throw new ArgumentOutOfRangeException(nameof(channels));
+        _channels = channels;
+        _peaks = new double[channels];
+        _shelves = Enumerable.Range(0, channels).Select(_ => Shelf()).ToArray();
+        _highPasses = Enumerable.Range(0, channels).Select(_ => HighPass()).ToArray();
+        _truePeak = new AudioTruePeakMeter(channels);
+    }
 
     public AudioMonitorSnapshot? AddPcm(byte[] buffer, int offset, int count)
     {
         AudioMonitorSnapshot? result = null;
-        for (var i = offset; i + 3 < offset + count; i += 4)
+        var frameBytes = _channels * 2;
+        Span<double> samples = stackalloc double[6];
+        for (var i = offset; i + frameBytes <= offset + count; i += frameBytes)
         {
-            var left = (short)(buffer[i] | buffer[i + 1] << 8) / 32768.0;
-            var right = (short)(buffer[i + 2] | buffer[i + 3] << 8) / 32768.0;
-            _peakLeft = Math.Max(_peakLeft, Math.Abs(left));
-            _peakRight = Math.Max(_peakRight, Math.Abs(right));
-            _sessionPeak = Math.Max(_sessionPeak, Math.Max(Math.Abs(left), Math.Abs(right)));
-            _truePeak.Add(left, right);
-            var l = _leftHighPass.Process(_leftShelf.Process(left));
-            var r = _rightHighPass.Process(_rightShelf.Process(right));
-            _blockEnergy += l * l + r * r;
-            _sampleHistory[(int)(_sampleHead++ & 1023)] = (left + right) * .5;
+            for (var c = 0; c < _channels; c++)
+            {
+                var at = i + c * 2;
+                var x = (short)(buffer[at] | buffer[at + 1] << 8) / 32768.0;
+                samples[c] = x;
+                _peaks[c] = Math.Max(_peaks[c], Math.Abs(x));
+                _sessionPeak = Math.Max(_sessionPeak, Math.Abs(x));
+                var weight = _channels == 6 ? SurroundWeights[c] : 1;
+                if (weight == 0) continue;
+                var weighted = _highPasses[c].Process(_shelves[c].Process(x));
+                _blockEnergy += weight * weighted * weighted;
+            }
+            _truePeak.Add(samples[.._channels]);
+            // Spectrum represents the front pair, not a surround downmix.
+            _sampleHistory[(int)(_sampleHead++ & 1023)] = (samples[0] + samples[1]) * .5;
             _blockSamples++;
             if (_blockSamples < 4800) continue; // 100 ms of 48 kHz PCM
             var energy = _blockEnergy / _blockSamples;
@@ -109,9 +126,11 @@ internal sealed class AudioLiveAnalyzer
             }
             var m = Lufs(momentaryEnergy);
             var st = Lufs(shortEnergy);
-            result = new AudioMonitorSnapshot(_peakLeft, _peakRight,
-                m, st, Integrated(), Spectrum(), LoudnessRange(), _sessionPeak, _truePeak.Peak);
-            _peakLeft = _peakRight = _blockEnergy = 0;
+            result = new AudioMonitorSnapshot(_peaks[0], _peaks[1],
+                m, st, Integrated(), Spectrum(), LoudnessRange(), _sessionPeak, _truePeak.Peak,
+                _channels == 6 ? (double[])_peaks.Clone() : null);
+            Array.Clear(_peaks);
+            _blockEnergy = 0;
             _blockSamples = 0;
         }
         return result;

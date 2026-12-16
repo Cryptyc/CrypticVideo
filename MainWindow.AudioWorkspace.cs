@@ -14,6 +14,7 @@ public partial class MainWindow
 {
     private bool _audioWorkspaceVisible;
     private bool _surroundMonitoring;
+    private bool _fullAudioHistory;
     private TextBlock? _surroundMeter;
     private int _selectedAudioTrack = 4;
     private int _automationMode;
@@ -92,6 +93,17 @@ public partial class MainWindow
                 : "Stereo monitoring selected.");
         };
         stack.Children.Add(surround);
+        var history = new CheckBox { Content = "Full-history managed DSP seeks (slower startup)", IsChecked = _fullAudioHistory };
+        history.IsCheckedChanged += (_, _) =>
+        {
+            var enabled = history.IsChecked == true;
+            if (enabled == _fullAudioHistory) return;
+            if (_playingRequested) PausePlayback();
+            _fullAudioHistory = enabled;
+            SetStatus(enabled ? "Managed DSP will replay from sequence zero before starting playback. Cancel by pausing."
+                : "Fast bounded audio seek preroll selected.");
+        };
+        stack.Children.Add(history);
         stack.Children.Add(SectionTitle("EXISTING EQ · COMPRESSION · NOISE REDUCTION"));
         stack.Children.Add(new TextBlock
         {
@@ -568,12 +580,9 @@ public partial class MainWindow
 
         if (snapshot.SurroundPeaks is { Length: 6 } peaks)
         {
-            ResetAudioWorkspaceTelemetry();
             if (_surroundMeter is not null)
                 _surroundMeter.Text = string.Join("  ", new[] { "FL", "FR", "FC", "LFE", "BL", "BR" }
                     .Select((name, i) => name + ": " + (peaks[i] > 0 ? (20 * Math.Log10(peaks[i])).ToString("0.0") : "−∞"))) + " dBFS";
-            if (_audioIntegrated is not null) _audioIntegrated.Text = "5.1 loudness: analyse export";
-            return;
         }
         _audioSpectrum?.Update(snapshot.Spectrum);
         if (_audioMomentary is not null)

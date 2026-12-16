@@ -48,6 +48,13 @@ internal static class DialogueCleanupFilterBuilder
             filters.Add(AudioMixerFilterBuilder.CompensatedDenoise(denoise));
         }
 
+        // Downward expansion attenuates low-level late room tails between
+        // words. It cannot separate reflections overlapping direct speech.
+        if (s.ReduceRoomTail && s.RoomTailReductionDb > 0)
+            filters.Add("agate=mode=downward:threshold=" + N(Math.Pow(10, s.RoomTailThresholdDb / 20)) +
+                ":range=" + N(Math.Pow(10, -s.RoomTailReductionDb / 20)) +
+                ":ratio=3:attack=5:release=" + N(s.RoomTailReleaseMs) + ":knee=2:detection=rms:link=maximum");
+
         if (s.EnhanceVoice)
         {
             filters.Add("highpass=f=75");

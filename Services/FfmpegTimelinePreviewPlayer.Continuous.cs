@@ -31,7 +31,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
     private async Task PlayContinuouslyAsync(RenderSequence sequence, double start,
         PreviewDecodeMode mode, int generation, bool gpuFirst, CancellationToken token,
         double? endAt, RealtimeAudioMix? realtimeMix, bool streamVst3, bool loop, Vst3LiveControls? vstControls,
-        AudioGraphAdmission.Lease admission, INativePreviewSchedule? rolling, bool surround)
+        AudioGraphAdmission.Lease admission, INativePreviewSchedule? rolling, bool surround, bool fullAudioHistory)
     {
         var playbackEnd = endAt ?? sequence.DurationSeconds;
         var strictAudio = endAt.HasValue;
@@ -56,7 +56,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         }).ToArray();
         var meters = !surround && realtimeMix is null && AudioRoutingGraph.ActiveHere(sequence) &&
             (streamVst3 || Vst3RealtimePreview.CanStageReference(sequence)) ? new StreamBusMeters(sequence) : null;
-        var managedStart = realtimeMix is null ? origin : Vst3RealtimePreview.WarmStart(sequence, origin);
+        var managedStart = realtimeMix is null ? origin : fullAudioHistory ? 0 : Vst3RealtimePreview.WarmStart(sequence, origin);
         var renderAudio = new RealtimeAudioOutputProvider(buffers, realtimeMix,
             managedStart, playbackEnd, meters);
         using var workersCancel = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -88,7 +88,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         // of silent PCM samples just to maintain playback timing.
         var hasAudibleAudio = audioSequences.Any(stem =>
             TimelinePreviewGraph.ForAudio(stem).Clips.Any(c =>
-                c.Start < playbackEnd && c.Start + c.Duration > origin));
+                c.Start < playbackEnd && c.Start + c.Duration > managedStart));
         if (!hasAudibleAudio)
             foreach (var ready in audioPrimed) ready.TrySetResult(false);
         string? workerFailure = null;
@@ -196,7 +196,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                             if (ready && realtimeMix is not null)
                             {
                                 using var warmup = CancellationTokenSource.CreateLinkedTokenSource(playbackToken);
-                                warmup.CancelAfter(TimeSpan.FromSeconds(30));
+                                if (!fullAudioHistory) warmup.CancelAfter(TimeSpan.FromSeconds(30));
                                 try { await renderAudio.PrimeHistoryAsync(managedStart, origin, warmup.Token); }
                                 catch (OperationCanceledException) when (!playbackToken.IsCancellationRequested)
                                 { throw new TimeoutException("Managed audio history preparation timed out."); }
@@ -229,7 +229,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                                         throw new EndOfStreamException("Trim loop PCM incomplete.");
                                     source = new LoopPcmProvider(samples, audioFormat);
                                 }
-                                else if (!strictAudio && !surround)
+                                else if (!strictAudio && !surround && !(fullAudioHistory && realtimeMix is not null))
                                 {
                                     var initial = new AudioGraphLease(renderAudio, buffers, realtimeMix,
                                         vstControls, audioCancel, audioWorker, ownsCancel: false, admission: admission);

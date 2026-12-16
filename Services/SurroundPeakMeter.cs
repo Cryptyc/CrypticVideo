@@ -4,14 +4,13 @@ using System.Buffers.Binary;
 namespace CrypticVideo.Services;
 
 /// <summary>Discrete 5.1 PCM monitor. FL FR FC LFE BL BR; no synthetic
-/// stereo loudness values are displayed for this mode.</summary>
+/// stereo downmix is used for loudness; LFE is excluded and surrounds weighted.</summary>
 internal sealed class SurroundPeakMeter : IWaveProvider
 {
     private readonly IWaveProvider _source;
     private readonly Action<double, double> _report;
     private readonly Action<AudioMonitorSnapshot> _telemetry;
-    private readonly double[] _peaks = new double[6];
-    private int _frames;
+    private readonly AudioLiveAnalyzer _analyzer = new(6);
     internal SurroundPeakMeter(IWaveProvider source, Action<double, double> report,
         Action<AudioMonitorSnapshot> telemetry)
     {
@@ -27,21 +26,11 @@ internal sealed class SurroundPeakMeter : IWaveProvider
         double left = 0, right = 0;
         for (var i = offset; i + 12 <= offset + read; i += 12)
         {
-            for (var c = 0; c < 6; c++)
-            {
-                var value = Math.Abs((int)BinaryPrimitives.ReadInt16LittleEndian(buffer.AsSpan(i + c * 2, 2))) / 32768d;
-                _peaks[c] = Math.Max(_peaks[c], value);
-                if (c == 0) left = Math.Max(left, value);
-                if (c == 1) right = Math.Max(right, value);
-            }
-            if (++_frames == 4800)
-            {
-                _telemetry(new AudioMonitorSnapshot(_peaks[0], _peaks[1], -70, -70, -70,
-                    Array.Empty<double>(), SurroundPeaks: (double[])_peaks.Clone()));
-                Array.Clear(_peaks);
-                _frames = 0;
-            }
+            left = Math.Max(left, Math.Abs((int)BinaryPrimitives.ReadInt16LittleEndian(buffer.AsSpan(i, 2))) / 32768d);
+            right = Math.Max(right, Math.Abs((int)BinaryPrimitives.ReadInt16LittleEndian(buffer.AsSpan(i + 2, 2))) / 32768d);
         }
+        if (_analyzer.AddPcm(buffer, offset, read) is { } snapshot)
+            _telemetry(snapshot);
         _report(left, right);
         return read;
     }

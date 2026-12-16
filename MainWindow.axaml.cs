@@ -2562,7 +2562,7 @@ public partial class MainWindow : Window
             _activePlaybackGeneration = _compositePlayer.Play(sequence,
                 playbackStart, _decodeMode, gpuFirst: _activeGpuFirstPlayback && hybrid is null,
                 endAt: _professionalTrimPlaybackEnd, streamVst3: streamVst3,
-                loop: _professionalTrimPlaybackEnd.HasValue, rolling: hybrid, surround: _surroundMonitoring);
+                loop: _professionalTrimPlaybackEnd.HasValue, rolling: hybrid, surround: _surroundMonitoring, fullAudioHistory: _fullAudioHistory);
             if (_professionalTrimPlaybackEnd.HasValue)
                 _professionalTrimLoopStarted?.Invoke(_activePlaybackGeneration, qualityStart);
             _activePlaybackRevision = graphRevision;

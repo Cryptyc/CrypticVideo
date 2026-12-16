@@ -2677,6 +2677,40 @@ Check("5.1 PCM monitoring preserves discrete samples and frame count", () =>
         "5.1 loop changed sample order");
 });
 
+Check("5.1 loudness excludes LFE and weights rear channels", () =>
+{
+    AudioMonitorSnapshot Measure(int channel)
+    {
+        var analyzer = new AudioLiveAnalyzer(6);
+        var pcm = new byte[4800 * 12];
+        for (var i = 0; i < 4800; i++)
+        {
+            var value = (short)Math.Round(10000 * Math.Sin(i * Math.PI / 24));
+            System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(pcm.AsSpan(i * 12 + channel * 2, 2), value);
+        }
+        AudioMonitorSnapshot? result = null;
+        for (var block = 0; block < 40; block++) result = analyzer.AddPcm(pcm, 0, pcm.Length);
+        return result!;
+    }
+    var front = Measure(0);
+    var center = Measure(2);
+    var rear = Measure(4);
+    var lfe = Measure(3);
+    Near(center.IntegratedLufs, front.IntegratedLufs, "center weight");
+    Near(rear.IntegratedLufs - front.IntegratedLufs, 10 * Math.Log10(1.41), "surround weight");
+    Near(lfe.IntegratedLufs, -70, "LFE included in loudness");
+    Expect(lfe.TruePeakEstimate > .2 && lfe.SurroundPeaks![3] > .2, "LFE peak not measured");
+});
+
+Check("room tail reduction is opt-in and validated", () =>
+{
+    var settings = new DialogueCleanupSettings(ReduceRoomTail: true);
+    Expect(DialogueCleanupSettings.IsValid(settings), "valid tail settings rejected");
+    Expect(!DialogueCleanupSettings.IsValid(settings with { RoomTailReleaseMs = double.NaN }), "invalid release accepted");
+    Expect(DialogueCleanupFilterBuilder.Audio(settings).Contains("agate=mode=downward"), "tail filter missing");
+    Expect(DialogueCleanupFilterBuilder.Audio(settings with { RoomTailReductionDb = 0 }) == "", "zero strength changed audio");
+});
+
 Check("advanced true peak captures intersample peaks and reset", () =>
 {
     var meter = new AudioTruePeakMeter();
@@ -2747,16 +2781,16 @@ Check("advanced audio monitor measures bounded loudness range and peak hold", ()
     Expect(reset?.LoudnessRangeLu is null && reset?.SessionPeak == 0, "new monitor inherited old state");
 });
 
-Check("advanced audio graph admits sixteen bounded managed stems", () =>
+Check("advanced audio graph admits twenty-four bounded managed stems", () =>
 {
     var clip = new RenderClip("audio", "fixture.wav", 0, 0, 1, 0,
         new ClipEffects(), true, true, "", Array.Empty<ClipKeyframe>(),
         VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0);
-    var strips = Enumerable.Range(0, 17).Select(_ => new AudioTrackSettings()).ToArray();
-    var clips = Enumerable.Range(0, 17).Select(i => clip with { ClipId = "audio" + i, TrackIndex = i }).ToArray();
-    var seq = new RenderSequence(clips.Take(16).ToArray(), 1, SequenceSettings.Default,
+    var strips = Enumerable.Range(0, 25).Select(_ => new AudioTrackSettings()).ToArray();
+    var clips = Enumerable.Range(0, 25).Select(i => clip with { ClipId = "audio" + i, TrackIndex = i }).ToArray();
+    var seq = new RenderSequence(clips.Take(24).ToArray(), 1, SequenceSettings.Default,
         strips, new MasterAudioSettings(LimiterEnabled: false));
-    Expect(RealtimeAudioMix.TryCreate(seq)?.Stems.Length == 16, "sixteen stems rejected");
+    Expect(RealtimeAudioMix.TryCreate(seq)?.Stems.Length == 24, "twenty-four stems rejected");
     Expect(RealtimeAudioMix.TryCreate(seq with { Clips = clips }) is null, "unbounded managed fanout");
 });
 

@@ -12,7 +12,7 @@ internal sealed class RealtimeAudioMix
 {
     public const int Rate = 48000;
     // Bound decoder fanout and PCM memory; graph admission still controls concurrent graphs.
-    internal const int MaxStems = 16;
+    internal const int MaxStems = 24;
     internal sealed record MixParameters(AudioTrackSettings[] Strips, double MasterGain,
         bool AnySolo, RealtimeAudioDsp.Strip[] Dsp, bool LimiterEnabled, double LimiterCeiling,
         int DuckTarget, int DuckDetector, RealtimeBusPlan? Routing = null);
@@ -211,8 +211,7 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
             // next parameters. Reserve worst-case lookahead before reading.
             var lookahead = RealtimeAudioDsp.LookaheadLimiter.Frames;
             var needed = Math.Max(0, Math.Min(_length, _delivered + count + lookahead) - _position);
-            while (_buffers.Any(b => b.BufferedBytes < needed * 8))
-                await Task.Delay(5, token).ConfigureAwait(false);
+            await WaitForFramesAsync(needed, token).ConfigureAwait(false);
             Read(scratch, 0, count * 4);
             if (UnderrunFrames != 0) throw new IOException("Managed audio history underrun.");
             frames -= count;
@@ -221,8 +220,21 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
         // merely a prime from samples which have already been consumed.
         var remaining = Math.Max(0, _length - _position);
         var prime = Math.Min(remaining, RealtimeAudioMix.Rate / 5);
-        while (_buffers.Any(b => b.BufferedBytes < prime * 8))
+        await WaitForFramesAsync(prime, token).ConfigureAwait(false);
+    }
+
+    // Full-history seeks can legitimately take minutes, but no stalled
+    // producer may retain a generation forever. Bound each progress wait.
+    private async Task WaitForFramesAsync(long frames, CancellationToken token)
+    {
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        while (_buffers.Any(b => b.BufferedBytes < frames * 8))
+        {
+            token.ThrowIfCancellationRequested();
+            if (System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds > 30)
+                throw new TimeoutException("Audio history decoder stopped supplying PCM.");
             await Task.Delay(5, token).ConfigureAwait(false);
+        }
     }
 
     private static void WriteSample(byte[] output, int offset, double value)

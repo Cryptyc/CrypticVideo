@@ -1,55 +1,57 @@
 namespace CrypticVideo.Services;
 
-/// <summary>Four-times band-limited peak estimate on the 48 kHz monitor PCM.
-/// A 24-tap Blackman-windowed sinc interpolates three fractional phases.
-/// Fixed storage and coefficients; no allocations on the audio callback.
-/// This is an estimate, not a certified BS.1770 measurement or limiter.</summary>
+/// <summary>ITU-R BS.1770-5 Annex 2 example 48-tap interpolator, arranged
+/// as four 12-tap polyphase FIR filters. Floating point needs no headroom
+/// attenuation. Live monitoring has a short FIR delay; not a certification.</summary>
 internal sealed class AudioTruePeakMeter
 {
-    private const int Taps = 24;
-    private static readonly double[][] Coefficients = Build();
-    private readonly double[] _left = new double[Taps * 2], _right = new double[Taps * 2];
+    private const int Taps = 12;
+    private static readonly double[] Phase0 = {
+        .001708984375, .010986328125, -.0196533203125, .033203125,
+        -.0594482421875, .1373291015625, .97216796875, -.102294921875,
+        .047607421875, -.026611328125, .014892578125, -.00830078125 };
+    private static readonly double[] Phase1 = {
+        -.0291748046875, .029296875, -.0517578125, .089111328125,
+        -.16650390625, .465087890625, .77978515625, -.2003173828125,
+        .1015625, -.0582275390625, .0330810546875, -.0189208984375 };
+    private static readonly double[][] Coefficients = {
+        Phase0, Phase1, Phase1.Reverse().ToArray(), Phase0.Reverse().ToArray() };
+    private readonly double[] _history;
+    private readonly int _channels;
     private int _head;
     internal double Peak { get; private set; }
 
-    private static double[][] Build()
+    internal AudioTruePeakMeter(int channels = 2)
     {
-        var result = new double[3][];
-        for (var phase = 1; phase <= 3; phase++)
-        {
-            var row = new double[Taps];
-            double sum = 0;
-            for (var i = 0; i < Taps; i++)
-            {
-                var x = i - (Taps / 2 - 1 + phase / 4d);
-                var sinc = Math.Abs(x) < 1e-12 ? 1 : Math.Sin(Math.PI * x) / (Math.PI * x);
-                var w = .42 - .5 * Math.Cos(2 * Math.PI * i / (Taps - 1)) +
-                    .08 * Math.Cos(4 * Math.PI * i / (Taps - 1));
-                sum += row[i] = sinc * w;
-            }
-            for (var i = 0; i < Taps; i++) row[i] /= sum;
-            result[phase - 1] = row;
-        }
-        return result;
+        if (channels is not (2 or 6)) throw new ArgumentOutOfRangeException(nameof(channels));
+        _channels = channels;
+        _history = new double[channels * Taps * 2];
     }
 
     internal void Add(double left, double right)
     {
-        if (!double.IsFinite(left)) left = 0;
-        if (!double.IsFinite(right)) right = 0;
-        _left[_head] = _left[_head + Taps] = left;
-        _right[_head] = _right[_head + Taps] = right;
-        if (++_head == Taps) _head = 0;
-        Peak = Math.Max(Peak, Math.Max(Math.Abs(left), Math.Abs(right)));
-        foreach (var coefficients in Coefficients)
+        Span<double> frame = stackalloc double[2] { left, right };
+        Add(frame);
+    }
+
+    internal void Add(ReadOnlySpan<double> frame)
+    {
+        if (frame.Length != _channels) throw new ArgumentException("Wrong PCM channel count.");
+        var next = (_head + 1) % Taps;
+        for (var c = 0; c < _channels; c++)
         {
-            double l = 0, r = 0;
-            for (var i = 0; i < Taps; i++)
+            var x = double.IsFinite(frame[c]) ? frame[c] : 0;
+            var offset = c * Taps * 2;
+            _history[offset + _head] = _history[offset + _head + Taps] = x;
+            Peak = Math.Max(Peak, Math.Abs(x));
+            foreach (var phase in Coefficients)
             {
-                l += _left[_head + i] * coefficients[i];
-                r += _right[_head + i] * coefficients[i];
+                double value = 0;
+                for (var i = 0; i < Taps; i++)
+                    value += _history[offset + next + i] * phase[i];
+                Peak = Math.Max(Peak, Math.Abs(value));
             }
-            Peak = Math.Max(Peak, Math.Max(Math.Abs(l), Math.Abs(r)));
         }
+        _head = next;
     }
 }
