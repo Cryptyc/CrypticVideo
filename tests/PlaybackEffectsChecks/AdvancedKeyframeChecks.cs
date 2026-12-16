@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using CrypticVideo.Models;
 using CrypticVideo.Services;
@@ -9,6 +10,55 @@ internal static class AdvancedKeyframeChecks
     private static void Require(bool ok, string message)
     {
         if (!ok) throw new InvalidOperationException("Advanced keyframes: " + message);
+    }
+
+    // Real FFmpeg parser and pixel evaluation using the production expression
+    // builders. Independent of GPU drivers or media assets.
+    internal static async Task PixelsAsync(string ffmpeg)
+    {
+        var p=ClipKeyframeProperty.AdjustmentStrength;
+        var clip=new TimelineClip {Duration=4,IsAdjustmentLayer=true};
+        var keys=new[]{new ClipKeyframe(p,0,0,KeyframeEasing.Bezier)
+            {BezierTimeOut=.08,BezierTimeIn=.92},new ClipKeyframe(p,4,1)};
+        var effect=StackEffectRules.Create(StackEffectKind.Grayscale) with
+        {
+            AmountKeys=new[]{new StackAmountKeyframe(0,0,KeyframeEasing.Bezier)
+                {CurveOut=.2,CurveIn=.7},new StackAmountKeyframe(4,1)}
+        };
+        async Task Check(string expression,Func<double,double> expected)
+        {
+            var info=new ProcessStartInfo(ffmpeg)
+            {UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true,CreateNoWindow=true};
+            foreach(var arg in new[]{"-v","error","-f","lavfi","-i",
+                "nullsrc=s=4x4:r=10:d=4.1,geq=lum=0:cb=128:cr=128","-f","lavfi","-i",
+                "nullsrc=s=4x4:r=10:d=4.1,geq=lum=255:cb=128:cr=128","-filter_complex",
+                $"[0:v][1:v]blend=all_expr='A*(1-({expression}))+B*({expression})'",
+                "-pix_fmt","yuv420p","-f","rawvideo","-threads","1","-"})
+                info.ArgumentList.Add(arg);
+            using var process=Process.Start(info) ?? throw new InvalidOperationException("Cannot start FFmpeg.");
+            using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            using var output=new MemoryStream();
+            var stderr=process.StandardError.ReadToEndAsync(timeout.Token);
+            try
+            {
+                await process.StandardOutput.BaseStream.CopyToAsync(output,timeout.Token);
+                await process.WaitForExitAsync(timeout.Token);
+                Require(process.ExitCode==0,"FFmpeg failed: "+await stderr);
+                var data=output.ToArray();
+                Require(data.Length==41*24,"unexpected fixture frame count");
+                for(var i=0;i<41;i++)
+                {
+                    var reference=255*expected(i/10d);
+                    for(var j=0;j<16;j++) Require(Math.Abs(data[i*24+j]-reference)<=1.01,
+                        $"FFmpeg curve pixel mismatch at frame {i}");
+                }
+            }
+            finally {if(!process.HasExited)process.Kill(entireProcessTree:true);}
+        }
+        await Check(ClipEffectFilterBuilder.Curve(clip.GetEffects(),keys,p,"T"),
+            t=>ClipKeyframeMath.EvaluateSorted(0,keys,t));
+        await Check(StackEffectAutomation.Curve(effect),t=>StackEffectAutomation.Evaluate(effect,t));
+        Console.WriteLine("PASS advanced animation FFmpeg blend pixels (82 frames)");
     }
 
     internal static void Contracts()
@@ -81,6 +131,8 @@ internal static class AdvancedKeyframeChecks
         Require(reopened.Clips.Single().Keyframes.SequenceEqual(layer.Keyframes), "project model conversion lost handles");
         // Nonlinear temporal handles use inversion on both sides of the crop.
         var temporal=a with {BezierTimeOut=.08,BezierTimeIn=.92};
+        Require(JsonSerializer.Deserialize<ClipKeyframe>(JsonSerializer.Serialize(temporal))==temporal,
+            "temporal controls lost in JSON roundtrip");
         var original=new[]{temporal,d};
         var trimmed=ClipKeyframeMath.CropAndRebase(clip.GetEffects(),original,property,.37,3.53,60);
         for(var i=0;i<=1000;i++)
@@ -101,6 +153,8 @@ internal static class AdvancedKeyframeChecks
                 new StackAmountKeyframe(4,5)}
         };
         Require(StackEffectRules.IsValid(effect,false),"custom effect curve rejected");
+        Require(JsonSerializer.Deserialize<StackEffect>(JsonSerializer.Serialize(effect))!.AmountKeys!.SequenceEqual(effect.AmountKeys!),
+            "stack curve lost in JSON roundtrip");
         var crop=StackEffectAutomation.Rebase(effect,.5,3);
         for(var i=0;i<=120;i++)
         {
