@@ -155,6 +155,13 @@ internal static class ClipKeyframeMath
         var u = 1 - t;
         if (left.Easing == KeyframeEasing.Bezier)
         {
+            if(t==0||t==1)
+            {
+                // Explicit finite limit for coincident endpoint tangents.
+                // Singular endpoints are represented at the graph boundary.
+                var limit=EndpointVelocity(left,right,t==1);
+                if(limit.HasValue)return limit.Value;
+            }
             var (b, c) = BezierControls(left, right);
             t = TimeParameter(t, left.BezierTimeOut, left.BezierTimeIn);
             var dx = CubicDerivative(0, left.BezierTimeOut, left.BezierTimeIn, 1, t);

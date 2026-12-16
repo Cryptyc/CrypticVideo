@@ -231,6 +231,70 @@ internal static class AdvancedKeyframeChecks
         var peak=ClipKeyframeMath.BezierExtrema(overshoot,flatEnd).Single();
         Require(peak>0&&peak<1&&ClipKeyframeMath.Segment(overshoot,flatEnd,peak)>600,
             "native qualification extrema missing");
+        // P1 follow-up: identity is a slot, not a +/- tolerance.
+        var micro=new TimelineClip{Duration=2};
+        var microA=new ClipKeyframe(ClipKeyframeProperty.VolumeDb,1.0000002,-10);
+        var microB=new ClipKeyframe(ClipKeyframeProperty.VolumeDb,1.0000008,-20);
+        micro.Keyframes.AddRange(new[]{microA,microB});
+        Require(micro.RemoveKeyframe(microA.Property,microA.Time)&&micro.Keyframes.SequenceEqual(new[]{microB}),
+            "adjacent slot removed with selected key");
+        var linkedProject=new EditorProject();
+        var source=new TimelineClip{Start=0,Duration=4,LinkGroupId="trimmed"};
+        var companion=new TimelineClip{Start=1,Duration=3,LinkGroupId="trimmed",IsAudio=true,TrackIndex=1};
+        linkedProject.Clips.Add(source);linkedProject.Clips.Add(companion);
+        var leftVolume=new ClipKeyframe(microA.Property,0,-20,KeyframeEasing.Bezier)
+            {BezierOut=.15,BezierIn=-.1,BezierTimeOut=.1,BezierTimeIn=.8};
+        var rightVolume=new ClipKeyframe(microA.Property,4,-8);
+        source.Keyframes.AddRange(new[]{leftVolume,rightVolume});
+        companion.Keyframes.AddRange(ClipKeyframeMath.CropAndRebase(source.GetEffects(),source.Keyframes,microA.Property,1,4));
+        var s0=source.Keyframes.ToArray();var c0=companion.Keyframes.ToArray();
+        Require(LinkedAnimationEditing.EditKey(linkedProject,source,microA.Property,2),
+            "valid insertion rejected due to earlier key outside trimmed companion");
+        for(var k=0;k<=300;k++)
+        {
+            var t=k/100d;
+            Require(Math.Abs(source.EffectValue(microA.Property,t+1)-ClipKeyframeMath.EvaluateSorted(0,s0,t+1))<1e-8,
+                "linked insertion changed primary shape");
+            Require(Math.Abs(companion.EffectValue(microA.Property,t)-ClipKeyframeMath.EvaluateSorted(0,c0,t))<1e-8,
+                "linked insertion changed companion shape");
+        }
+        var savedKeys=source.Keyframes.ToArray();
+        Require(!LinkedAnimationEditing.EditKey(linkedProject,source,microA.Property,.5)&&source.Keyframes.SequenceEqual(savedKeys),
+            "out-of-bounds linked insertion partially changed primary");
+        var volumeA=new TimelineClip{Duration=2,LinkGroupId="micro"};
+        var volumeB=new TimelineClip{Duration=2,LinkGroupId="micro",IsAudio=true,TrackIndex=1};
+        linkedProject.Clips.Add(volumeA);linkedProject.Clips.Add(volumeB);
+        volumeA.Keyframes.AddRange(new[]{microA,microB});volumeB.Keyframes.AddRange(new[]{microA,microB});
+        volumeA.RemoveKeyframe(microA.Property,microA.Time);
+        Require(LinkedAnimationEditing.TryMirror(linkedProject,volumeA,new[]{microA,microB})&&volumeB.Keyframes.SequenceEqual(new[]{microB}),
+            "linked removal deleted adjacent slot");
+        var sliderFixture=before.Restore();
+        var sliderOriginal=sliderFixture.Keyframes.ToArray();
+        var evaluated=sliderFixture.EffectValue(property,1.2345);
+        ClipTransformEditing.Set(sliderFixture,property,1.2345,evaluated);
+        for(var k=0;k<=400;k++)
+            Require(Math.Abs(sliderFixture.EffectValue(property,k/100d)-
+                ClipKeyframeMath.EvaluateSorted(0,sliderOriginal,k/100d))<1e-7,
+                "ordinary transform edit altered evaluated curve");
+        var template=MotionGraphicsTemplateLibrary.BuiltIns().First() with
+        {
+            PositionX=0,Duration=4,Keys=new[]{
+                new ClipKeyframe(property,0,800,KeyframeEasing.Bezier){BezierOut=1,BezierIn=1},
+                new ClipKeyframe(property,4,800)}
+        };
+        var scaled=MotionGraphicsTemplateLibrary.ScaleKeys(template,4,.5);
+        Require(Math.Abs(ClipKeyframeMath.EvaluateSorted(0,scaled,2)-460)<1e-8,
+            "motion strength scaled raw rather than effective handles");
+        var denseTemplate=template with {Keys=new[]{new ClipKeyframe(property,0,0),
+            new ClipKeyframe(property,.002,10),new ClipKeyframe(property,4,30)}};
+        Require(MotionGraphicsTemplateLibrary.ScaleKeys(denseTemplate,.5,1).Length==3,
+            "template scaling silently discarded a subframe key");
+        var steep=new ClipKeyframe(property,0,0,KeyframeEasing.Bezier)
+            {BezierOut=1d/1920,BezierTimeOut=.002,BezierTimeIn=.7};
+        Require(Math.Abs(ClipKeyframeMath.EndpointVelocity(steep,new ClipKeyframe(property,1,1),false)!.Value-500)<1e-8,
+            "endpoint velocity excluded from graph range");
+        Require(ClipKeyframeMath.EndpointVelocity(steep with {BezierTimeOut=0},new ClipKeyframe(property,1,1),false) is null,
+            "singular velocity treated as finite");
         Console.WriteLine("PASS advanced keyframe animation contracts");
     }
 }

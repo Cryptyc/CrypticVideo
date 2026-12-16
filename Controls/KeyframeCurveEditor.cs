@@ -29,7 +29,12 @@ internal sealed class KeyframeCurveEditor : Control
     private double _viewStart, _viewScale = 1;
     public void ResetView() { _viewStart = 0; _viewScale = 1; InvalidateVisual(); }
     private double ViewDuration => Math.Max(1e-6, (EditedClip?.Duration ?? 1) / _viewScale);
-    public bool ShowVelocity { get; set; }
+    private bool _showVelocity;
+    public bool ShowVelocity
+    {
+        get=>_showVelocity;
+        set {if(_showVelocity!=value){EndDrag();_showVelocity=value;InvalidateVisual();}}
+    }
     private double _velocityLimit = 1;
     private (double Min, double Max) DisplayRange => ShowVelocity
         ? (-_velocityLimit, _velocityLimit) : ClipKeyframeMath.Range(Property);
@@ -42,9 +47,15 @@ internal sealed class KeyframeCurveEditor : Control
         {
             if (!ReferenceEquals(_editedClip, value)) { EndDrag(); ResetView(); }
             _editedClip = value;
+            _viewStart=Math.Clamp(_viewStart,0,Math.Max(0,(value?.Duration??0)-ViewDuration));
         }
     }
-    public ClipKeyframeProperty Property { get; set; }
+    private ClipKeyframeProperty _property;
+    public ClipKeyframeProperty Property
+    {
+        get=>_property;
+        set {if(_property!=value){EndDrag();_property=value;InvalidateVisual();}}
+    }
     public double FrameRate { get; set; } = 30;
     public double PlayheadTime { get; set; }
     public event Action? EditStarting;
@@ -115,7 +126,7 @@ internal sealed class KeyframeCurveEditor : Control
                     void Include(double? v)
                     {
                         if(v is double slope && double.IsFinite(slope))
-                            _velocityLimit=Math.Max(_velocityLimit,Math.Abs(slope));
+                            _velocityLimit=Math.Max(_velocityLimit,Math.Min(Math.Abs(slope),double.MaxValue/4));
                     }
                     Include(ClipKeyframeMath.EndpointVelocity(left,right,false));
                     Include(ClipKeyframeMath.EndpointVelocity(left,right,true));

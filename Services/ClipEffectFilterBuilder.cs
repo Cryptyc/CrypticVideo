@@ -98,10 +98,9 @@ internal static class ClipEffectFilterBuilder
         var points = keyframes.Where(k => k.Property == property)
             .OrderBy(k => k.Time).ToArray();
         if (points.Length == 0) return Number(BaseValue(values, property));
-        // Use round-trip precision for the entire curve when it contains custom
-        // controls, including the segment-selection timestamps.
-        var precise = points.Any(k => k.Easing == KeyframeEasing.Bezier);
-        string N(double v) => precise ? v.ToString("G17", CultureInfo.InvariantCulture) : Number(v);
+        // Subframe trims/pastes may put a visible frame between keys less
+        // than one microsecond apart. Do not round the segment boundaries.
+        string N(double v) => v.ToString("G17", CultureInfo.InvariantCulture);
         var result = N(points[^1].Value);
         for (var i = points.Length - 2; i >= 0; i--)
         {

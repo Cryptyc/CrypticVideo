@@ -689,22 +689,7 @@ public partial class MainWindow
                 var values = Parameters(original);
                 var named = (saveName.Text ?? "").Trim();
                 var group = (saveCategory.Text ?? "").Trim();
-                var scaledKeys = original.Keys.Select(k =>
-                {
-                    var basis = k.Property switch
-                    {
-                        ClipKeyframeProperty.PositionX => original.PositionX,
-                        ClipKeyframeProperty.PositionY => original.PositionY,
-                        ClipKeyframeProperty.Zoom => original.Zoom,
-                        _ => original.Rotation
-                    };
-                    return k with
-                    {
-                        Time = k.Time * values.Duration / original.Duration,
-                        Value = ClipKeyframeMath.ClampValue(k.Property,
-                            basis + (k.Value - basis) * values.Strength)
-                    };
-                }).ToArray();
+                var scaledKeys=MotionGraphicsTemplateLibrary.ScaleKeys(original,values.Duration,values.Strength);
                 var saved = original with
                 {
                     Id = Guid.NewGuid().ToString("N"),

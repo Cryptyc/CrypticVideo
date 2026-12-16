@@ -41,3 +41,7 @@ Manual Windows acceptance remains required: build the application and harness; t
 ## P1 review evidence
 
 Independent FFmpeg 7.1.5 synthetic 640×360, 5-frame blend with a temporal root: one-thread uncached 6.861s, cached 0.503s; four-thread uncached 3.201s, cached 0.178s. All four outputs share the same SHA-256 digest. A separate 10-bit YUVA geq alpha test also produced byte-identical cached/uncached output. These are expression-level tests, not application benchmarks. Managed tests and Windows/native hardware qualification remain unexecuted.
+
+## Second P1 review follow-up
+
+Key removal uses the same microsecond identity as insertion and validation. Evaluated insertion and ordinary value edits share a plan-first operation; linked clips independently subdivide their own curves at the same sequence timestamp. The velocity graph includes finite endpoint limits and freezes its vertical range during a gesture. Motion template preview, application and custom-template saving scale effective bounded control points and preserve proportional subframe times; collisions are rejected, not discarded. The managed contracts now include adjacent identity slots, independently trimmed linked insertion, transform-control curve preservation, template strength/dense timing and endpoint velocity. Windows qualification remains outstanding.

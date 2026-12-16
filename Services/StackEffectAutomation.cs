@@ -101,8 +101,7 @@ internal static class StackEffectAutomation
     {
         var points = effect.AmountKeys;
         if (points is not { Count: > 0 }) return N(effect.Amount);
-        var precise=points.Any(k=>k.Easing==KeyframeEasing.Bezier);
-        string F(double v)=>precise?v.ToString("G17",System.Globalization.CultureInfo.InvariantCulture):N(v);
+        string F(double v)=>v.ToString("G17",System.Globalization.CultureInfo.InvariantCulture);
         var expression = F(points[^1].Amount);
         for (var i = points.Count - 2; i >= 0; i--)
         {
