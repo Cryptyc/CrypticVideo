@@ -41,3 +41,5 @@ is intentionally unchanged. Native GPU warping and actual Windows pixel qualific
 remain outstanding. Managed and native smoke contracts were added but not executed here.
 
 Source-bound dense mattes reject incompatible timeline transactions (slip, extension, retime, stabilization); replacement removes old dense analysis. Native export witnesses include every matte anchor and midpoint or fall back when the parity budget is exceeded.
+
+Legacy masks are migrated on project repair only when the retained range plausibly fits the saved samples; historical source identity cannot be reconstructed. Reanalyse if footage had already changed. Inference consumes one prediction at a time with a fresh result builder on retry. Export transports bounded packed alpha planes to the isolated worker and selects significant matte witnesses plus representative intervals within the existing budget.

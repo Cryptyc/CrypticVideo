@@ -2073,11 +2073,11 @@ Check("isolated native worker protocol is bounded, preserves uniforms and reject
         new GpuLayerConstants { Operation = new System.Numerics.Vector4(5, 6, 7, 8) }
     };
     var packet = NativeExportWorker.Frame(times, uniforms);
-    Expect(packet.Length == 2 * (sizeof(double) + GpuLayerConstants.AbiBytes), "worker frame protocol size changed");
+    Expect(packet.Length == 2 * (sizeof(double) + GpuLayerConstants.AbiBytes)+sizeof(int), "worker frame protocol size changed");
     var decodedTimes = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, double>(
         packet.AsSpan(0, 2 * sizeof(double)));
     var decodedLayers = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, GpuLayerConstants>(
-        packet.AsSpan(2 * sizeof(double)));
+        packet.AsSpan(2 * sizeof(double),2*GpuLayerConstants.AbiBytes));
     Expect(decodedTimes[0] == -1 && decodedTimes[1] == 1.25 &&
         decodedLayers[0].Transform.W == 4 && decodedLayers[1].Operation.X == 5,
         "worker frame serialization changed");

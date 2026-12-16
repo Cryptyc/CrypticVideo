@@ -302,6 +302,10 @@ internal static class TimelineRenderService
                     }
                 }
 
+                foreach(var mask in clip.Masks.Where(m=>m.Enabled && m.DenseMatte is not null))
+                    if(!DenseSubjectCodec.SourceCompatible(mask.DenseMatte!,clip.MediaId,clip.SourceIn,clip.Duration,
+                        still,clip.TimeRemap.Enabled,clip.Stabilization.Enabled))
+                        throw new InvalidOperationException($"'{clip.Name}' has an AI matte with incompatible source mapping. Reanalyse or remove it.");
                 var effects = clip.GetEffects();
                 effects = effects with { EffectStack = RenderSnapshotReuse.DetachStack(effects.EffectStack) };
                 clips.Add(new RenderClip(clip.Name, source,

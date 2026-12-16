@@ -37,7 +37,7 @@ internal static class SubjectIsolationService
     }
 
     private static SubjectContour Infer(byte[] rgb,SubjectModelSettings model,CancellationToken token) =>
-        ExtractContours(SubjectInferenceWorker.PredictBatch(model,new[]{rgb},token)[0],token);
+        SubjectInferenceWorker.ConsumeBatch(model,new[]{rgb},token,next=>ExtractContours(next(0),token));
 
     internal static float[] Predict(InferenceSession session,byte[] rgb,CancellationToken token)
     {

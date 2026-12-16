@@ -538,11 +538,24 @@ internal static partial class ProjectFileService
         else if (clip.Masks.Count > 0)
         {
             var before = clip.Masks.Count;
+            bool still=context.Media.TryGetValue(clip.MediaId,out var maskAsset) && GraphicOverlayService.IsImageFile(maskAsset.Path);
+            for(int i=0;i<clip.Masks.Count;i++)
+            {
+                var mask=clip.Masks[i];
+                if(mask?.DenseMatte is { } legacy && DenseSubjectCodec.IsLegacy(legacy) &&
+                    DenseSubjectCodec.BindLegacy(legacy,clip.MediaId,clip.SourceIn,clip.Duration,still,
+                        clip.TimeRemap.Enabled,clip.Stabilization.Enabled,context.FramesPerSecond) is { } bound)
+                {
+                    clip.Masks[i]=mask with { DenseMatte=bound };
+                    Fix("legacy AI matte bound to retained source interval; reanalyse if source was previously edited");
+                }
+            }
             var ids = new HashSet<string>(StringComparer.Ordinal);
             var pinSeen=false;
             clip.Masks = clip.IsAudio ? new List<ClipMask>() : clip.Masks
                 .Where(mask => ClipMask.IsValid(mask, clip.Duration) && ids.Add(mask.Id))
-                .Where(mask=>mask.DenseMatte is null || (!clip.TimeRemap.Enabled && !clip.Stabilization.Enabled))
+                .Where(mask=>mask.DenseMatte is not { } matte || DenseSubjectCodec.SourceCompatible(matte,
+                    clip.MediaId,clip.SourceIn,clip.Duration,still,clip.TimeRemap.Enabled,clip.Stabilization.Enabled))
                 .Where(mask=>mask.Application!=MaskApplication.CornerPin ||
                     (!clip.IsAdjustmentLayer && !pinSeen && (pinSeen=true)))
                 .Take(ClipMask.MaxPerClip).ToList();

@@ -10,6 +10,7 @@ internal static class SubjectMatteMotion
     {
         private readonly Vector[] _forward,_backward;
         private readonly bool _cut;
+        internal bool IsCut=>_cut;
         internal const int ByteCount=1+Grid*Grid*6*4;
         private Field(Vector[] forward,Vector[] backward,bool cut)
         {_forward=forward;_backward=backward;_cut=cut;}

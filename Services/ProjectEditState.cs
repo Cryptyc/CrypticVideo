@@ -144,7 +144,10 @@ internal static class TimelineEditValidation
                 bool still=project.Media.Any(a=>a.Id==denseClip.MediaId && a.IsStillImage);
                 if(denseClip.Masks.Any(m=>m.DenseMatte is { } matte &&
                     !DenseSubjectCodec.SourceCompatible(matte,denseClip.MediaId,denseClip.SourceIn,denseClip.Duration,
-                        still,denseClip.TimeRemap.Enabled,denseClip.Stabilization.Enabled)))
+                        still,denseClip.TimeRemap.Enabled,denseClip.Stabilization.Enabled) &&
+                    !(DenseSubjectCodec.IsLegacy(matte) && prior is not null && prior.MediaId==clip.MediaId &&
+                        prior.SourceIn==clip.SourceIn && prior.Duration==clip.Duration && prior.TimeRemapJson==clip.TimeRemapJson &&
+                        prior.Stabilization==clip.Stabilization && prior.MasksJson==clip.MasksJson)))
                     throw new InvalidOperationException("This edit exceeds the AI matte source range or changes its source mapping. Remove or reanalyse the AI matte first.");
             }
             if ((prior is null || prior.KeyframesJson!=clip.KeyframesJson || prior.Duration!=clip.Duration) &&

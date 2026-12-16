@@ -12,8 +12,18 @@ internal sealed class GpuDenseMaskFrame
     private static readonly ConditionalWeakTable<GpuLayerConstants[],GpuDenseMaskFrame> Frames=new();
     private static readonly ConditionalWeakTable<DenseSubjectMatte,DenseSubjectCodec.Sampler> Samplers=new();
     private readonly Plane[] _planes;
+    private readonly ushort[]? _packed;
+    private GpuDenseMaskFrame(ushort[] packed){_planes=Array.Empty<Plane>();_packed=packed;}
     private GpuDenseMaskFrame(Plane[] planes)=>_planes=planes;
-    internal int Count=>_planes.Length;
+    internal int Count=>_packed is null?_planes.Length:_packed.Length/DenseSubjectCodec.Pixels;
+    internal static void AttachPacked(GpuLayerConstants[] layers,ushort[] packed)
+    {
+        Frames.Remove(layers);
+        if(packed.Length==0)return;
+        if(packed.Length%DenseSubjectCodec.Pixels!=0 || packed.Length/DenseSubjectCodec.Pixels>MaximumPlanes)
+            throw new InvalidDataException("Invalid worker matte payload.");
+        Frames.Add(layers,new GpuDenseMaskFrame(packed));
+    }
 
     internal static void Attach(GpuLayerConstants[] layers,List<Plane> planes)
     {
@@ -47,6 +57,7 @@ internal sealed class GpuDenseMaskFrame
     }
     internal ushort[] Pack()
     {
+        if(_packed is not null)return _packed;
         var result=new ushort[checked(Count*DenseSubjectCodec.Pixels)];
         for(int i=0;i<Count;i++)
         {

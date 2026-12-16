@@ -22,6 +22,21 @@ internal static class DenseSubjectChecks
             DenseSubjectCodec.SourceCompatible(bound,"media",10,1,false,true,false) ||
             DenseSubjectCodec.SourceCompatible(bound,"media",10,1,false,false,true))
             throw new InvalidOperationException("Dense source mapping validation");
+        var legacy=DenseSubjectCodec.BindLegacy(matte,"media",10,1,false,false,false,30);
+        if(legacy is null || !DenseSubjectCodec.SourceCompatible(legacy,"media",10,1,false,false,false) ||
+            DenseSubjectCodec.BindLegacy(matte,"media",10,3,false,false,false,30) is not null)
+            throw new InvalidOperationException("Legacy source migration regression");
+        var layers=new GpuLayerConstants[1];layers[0].Operation.Z=1;
+        layers[0].MaskBank[0]=new System.Numerics.Vector4(4,0,0,1);
+        GpuDenseMaskFrame.Attach(layers,new(){new(matte,.5)});
+        var packet=NativeExportWorker.Frame(new[]{0d},layers);
+        var received=new GpuLayerConstants[1];var times=new double[1];
+        using(var input=new MemoryStream(packet))
+        {
+            NativeExportWorker.ReadFrame(input,times,received);
+            if(!GpuDenseMaskFrame.Get(received,times)!.Pack().SequenceEqual(GpuDenseMaskFrame.Get(layers,new[]{0d})!.Pack()) ||
+                input.Position!=input.Length)throw new InvalidOperationException("Dense worker roundtrip");
+        }
         var cropped=mask.Crop(.5,1);
         var raster=new SoftwareMaskRasterizer(new(new[]{cropped},0,8,false,320,new(4,4,SequenceFrameRate.Fps30,.5)));
         raster.BeginFrame(0);var row=new byte[4];raster.Row(0,row);

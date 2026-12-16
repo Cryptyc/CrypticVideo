@@ -86,16 +86,51 @@ internal static class DenseSubjectCodec
     }
     internal static int Count(DenseSubjectMatte matte)=>Banks.GetValue(matte,Read).Entries.Length;
     internal static double[] Times(DenseSubjectMatte matte)=>Banks.GetValue(matte,Read).Entries.Select(e=>e.Time).ToArray();
+    internal static bool IsLegacy(DenseSubjectMatte matte)=>matte.MediaId is null && matte.SourceStart is null && matte.AnalyzedDuration is null;
+    // Legacy projects never recorded the original source range. Bind only the
+    // currently retained interval if its samples can plausibly cover it.
+    // Do not infer extra coverage or accept partially populated provenance.
+    internal static DenseSubjectMatte? BindLegacy(DenseSubjectMatte matte,string media,double sourceIn,double duration,bool still,
+        bool remapped,bool stabilized,double fps)
+    {
+        if(!IsLegacy(matte) || remapped || stabilized || string.IsNullOrEmpty(media) ||
+            !Valid(matte) || !double.IsFinite(sourceIn) || !double.IsFinite(duration) ||
+            !double.IsFinite(fps) || fps<=0 || duration<=0 || matte.Offset<0 || sourceIn<matte.Offset)return null;
+        var entries=Banks.GetValue(matte,Read).Entries;
+        if(!still && matte.Offset+duration>entries[^1].Time+1/fps+1e-6)return null;
+        return matte with { MediaId=media,SourceStart=sourceIn-matte.Offset,AnalyzedDuration=matte.Offset+duration };
+    }
     internal static bool SourceCompatible(DenseSubjectMatte matte,string media,double sourceIn,double duration,bool still,
         bool remapped,bool stabilized)
     {
-        if(remapped || stabilized || !Valid(matte))return false;
+        if(remapped || stabilized || string.IsNullOrEmpty(media) || !double.IsFinite(sourceIn) || sourceIn<0 ||
+            !double.IsFinite(duration) || duration<=0 || !Valid(matte))return false;
         if(matte.MediaId is null || matte.SourceStart is null || matte.AnalyzedDuration is null)return false;
-        return matte.MediaId==media && double.IsFinite(matte.SourceStart.Value) &&
+        return matte.MediaId==media && double.IsFinite(matte.SourceStart.Value) && matte.SourceStart.Value>=0 &&
             double.IsFinite(matte.AnalyzedDuration.Value) && matte.AnalyzedDuration.Value>0 &&
             (still ? Math.Abs(sourceIn-matte.SourceStart.Value)<1e-6 :
                 Math.Abs(sourceIn-(matte.SourceStart.Value+matte.Offset))<1e-6 &&
                 matte.Offset>=-1e-6 && matte.Offset+duration<=matte.AnalyzedDuration.Value+1e-6);
+    }
+    internal readonly record struct Witness(double Time,double Score,bool Cut);
+    internal static IEnumerable<Witness> ParityWitnesses(DenseSubjectMatte matte)
+    {
+        var entries=Banks.GetValue(matte,Read).Entries;
+        var a=new byte[Pixels];var b=new byte[Pixels];
+        Decode(entries[0].Compressed,a);
+        yield return new(entries[0].Time-matte.Offset,1,false);
+        for(int i=1;i<entries.Length;i++)
+        {
+            Decode(entries[i].Compressed,b);
+            long delta=0;
+            for(int j=0;j<Pixels;j++)delta+=Math.Abs(a[j]-b[j]);
+            double change=delta/(255.0*Pixels);
+            bool cut=entries[i].Motion?.IsCut==true;
+            double begin=entries[i-1].Time-matte.Offset,end=entries[i].Time-matte.Offset;
+            yield return new(end,change,cut);
+            yield return new((begin+end)*.5,change+.01,cut);
+            (a,b)=(b,a);
+        }
     }
     internal static IEnumerable<double> ParityTimes(DenseSubjectMatte matte)
     {

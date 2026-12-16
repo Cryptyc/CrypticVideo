@@ -10,7 +10,8 @@ internal static class SubjectInferenceWorker
     private const string Argument="--subject-inference-worker";
     private const int Pixels=320*320,Bytes=Pixels*3;
     internal static bool IsMode(string[] args)=>args.Length==1 && args[0]==Argument;
-    internal static float[][] PredictBatch(SubjectModelSettings model,IReadOnlyList<byte[]> frames,CancellationToken token)
+    internal static T ConsumeBatch<T>(SubjectModelSettings model,IReadOnlyList<byte[]> frames,CancellationToken token,
+        Func<Func<int,float[]>,T> consume)
     {
         if(frames.Count is <1 or >160 || frames.Any(f=>f.Length!=Bytes))
             throw new ArgumentException("Invalid subject inference batch.");
@@ -20,7 +21,7 @@ internal static class SubjectInferenceWorker
             using var gpu=GpuWorkloadAdmission.Shared.TryAcquireTracking();
             if(gpu is not null)
             {
-                try {return RunChild(model,frames,gpu,token);}
+                try {return RunChild(model,frames,gpu,token,consume);}
                 catch(Exception ex) when(!token.IsCancellationRequested &&
                     ex is IOException or InvalidDataException or InvalidOperationException or
                         OperationCanceledException or TimeoutException or System.ComponentModel.Win32Exception or NotSupportedException)
@@ -28,11 +29,11 @@ internal static class SubjectInferenceWorker
             }
         }
         token.ThrowIfCancellationRequested();
-        return SubjectModelCache.Use(model,token,(session,ct)=>frames.Select(f=>
-            SubjectIsolationService.Predict(session,f,ct)).ToArray());
+        return SubjectModelCache.Use(model,token,(session,ct)=>consume(i=>
+            SubjectIsolationService.Predict(session,frames[i],ct)));
     }
-    private static float[][] RunChild(SubjectModelSettings model,IReadOnlyList<byte[]> frames,
-        GpuWorkloadAdmission.Lease gpu,CancellationToken token)
+    private static T RunChild<T>(SubjectModelSettings model,IReadOnlyList<byte[]> frames,
+        GpuWorkloadAdmission.Lease gpu,CancellationToken token,Func<Func<int,float[]>,T> consume)
     {
         using var deadline=CancellationTokenSource.CreateLinkedTokenSource(token,gpu.Preemption);
         deadline.CancelAfter(TimeSpan.FromMinutes(10));
@@ -41,7 +42,7 @@ internal static class SubjectInferenceWorker
         var child=ChildProcess.Start(info,"Isolated subject inference",deadline.Token);
         try
         {
-            return Exchange().GetAwaiter().GetResult();
+            return Exchange();
         }
         finally
         {
@@ -56,35 +57,39 @@ internal static class SubjectInferenceWorker
                 throw;
             }
         }
-        async Task<float[][]> Exchange()
+        T Exchange()
         {
             var input=child.Process.StandardInput.BaseStream;
             var output=child.Process.StandardOutput.BaseStream;
             using var header=new MemoryStream();
             using(var writer=new BinaryWriter(header,Encoding.UTF8,true))
             {writer.Write(model.Path);writer.Write(model.Sha256);writer.Write(frames.Count);}
-            await input.WriteAsync(header.ToArray(),deadline.Token).ConfigureAwait(false);
-            await input.FlushAsync(deadline.Token).ConfigureAwait(false);
+            input.WriteAsync(header.ToArray(),deadline.Token).AsTask().GetAwaiter().GetResult();
+            input.FlushAsync(deadline.Token).GetAwaiter().GetResult();
             var ready=new byte[1];
             using(var init=CancellationTokenSource.CreateLinkedTokenSource(deadline.Token))
             {
                 init.CancelAfter(TimeSpan.FromSeconds(60));
-                await output.ReadExactlyAsync(ready,init.Token).ConfigureAwait(false);
+                output.ReadExactlyAsync(ready,init.Token).AsTask().GetAwaiter().GetResult();
             }
             if(ready[0]!=0xac)throw new IOException("Subject worker startup failed.");
-            var result=new float[frames.Count][];
             var bytes=new byte[Pixels*4];
-            for(int i=0;i<frames.Count;i++)
-            {
+            int next=0;
+            var result=consume(i=>{
+                if(i!=next || i>=frames.Count)throw new InvalidOperationException("Subject inference must consume frames in order.");
                 using var frame=CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
                 frame.CancelAfter(TimeSpan.FromSeconds(30));
-                await input.WriteAsync(frames[i],frame.Token).ConfigureAwait(false);
-                await input.FlushAsync(frame.Token).ConfigureAwait(false);
-                await output.ReadExactlyAsync(bytes,frame.Token).ConfigureAwait(false);
-                result[i]=new float[Pixels];
-                Buffer.BlockCopy(bytes,0,result[i],0,bytes.Length);
-                if(result[i].Any(v=>!float.IsFinite(v)))throw new InvalidDataException("Invalid subject worker prediction.");
-            }
+                input.WriteAsync(frames[i],frame.Token).AsTask().GetAwaiter().GetResult();
+                input.FlushAsync(frame.Token).GetAwaiter().GetResult();
+                output.ReadExactlyAsync(bytes,frame.Token).AsTask().GetAwaiter().GetResult();
+                var prediction=new float[Pixels];
+                Buffer.BlockCopy(bytes,0,prediction,0,bytes.Length);
+                if(prediction.Any(v=>!float.IsFinite(v)))throw new InvalidDataException("Invalid subject worker prediction.");
+                next++;return prediction;
+            });
+            if(next!=frames.Count)throw new InvalidOperationException("Incomplete subject inference.");
+            output.ReadExactlyAsync(ready,deadline.Token).AsTask().GetAwaiter().GetResult();
+            if(ready[0]!=0xac)throw new IOException("Subject worker did not commit the batch.");
             deadline.Token.ThrowIfCancellationRequested();
             return result;
         }
@@ -99,7 +104,7 @@ internal static class SubjectInferenceWorker
             var model=new SubjectModelSettings(reader.ReadString(),reader.ReadString());
             int count=reader.ReadInt32();
             if(count is <1 or >160 || model.Path.Length>32768 || model.Sha256.Length!=64)return 1;
-            return SubjectModelCache.Use(model,CancellationToken.None,(session,ct)=>{
+            var status=SubjectModelCache.Use(model,CancellationToken.None,(session,ct)=>{
                 output.WriteByte(0xac);output.Flush();
                 var rgb=new byte[Bytes];var raw=new byte[Pixels*4];
                 for(int i=0;i<count;i++)
@@ -111,6 +116,7 @@ internal static class SubjectInferenceWorker
                 }
                 return 0;
             },allowGpu:true);
+            output.WriteByte(0xac);output.Flush();return status;
         }
         catch(Exception ex){Console.Error.WriteLine(ex);return 1;}
     }
