@@ -32,6 +32,19 @@ internal static class DenseSubjectChecks
             if(Math.Abs(sample.Coverage(.5,.5)-128/255f)>.01f)
                 throw new InvalidOperationException("Static flow alpha regression");
         }
+        // Check known translation independently of the estimator.
+        var vectors=Enumerable.Repeat(new SubjectMatteMotion.Vector(16,0,1),100).ToArray();
+        var reverse=Enumerable.Repeat(new SubjectMatteMotion.Vector(-16,0,1),100).ToArray();
+        var translation=SubjectMatteMotion.Field.Create(vectors,reverse,false);
+        byte[] Bar(int left)
+        {
+            var plane=new byte[DenseSubjectCodec.Pixels];
+            for(int y=80;y<240;y++)for(int x=left;x<left+32;x++)plane[y*320+x]=255;
+            return plane;
+        }
+        var warped=translation.Warp(Bar(80),Bar(96),.5);
+        if(warped[160*320+89]!=255||warped[160*320+81]!=0||warped[160*320+121]!=0)
+            throw new InvalidOperationException("Motion compensated alpha translation");
         var json=CompactProjectMaskConverter.Encode(mask);
         var restored=System.Text.Json.JsonSerializer.Deserialize<ClipMask>(json,CompactProjectMaskConverter.DocumentOptions);
         if(restored?.DenseMatte!=matte)throw new InvalidOperationException("Dense project roundtrip");

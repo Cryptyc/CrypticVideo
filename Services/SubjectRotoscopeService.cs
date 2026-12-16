@@ -60,6 +60,18 @@ internal static class SubjectRotoscopeService
         }
         using var lease=await GlobalResourceManager.Shared.AcquireAsync(
             GlobalResourceManager.Priority.Normal,2,1,token,"AI roto inference");
+        // Flow and inference must not compete for the exclusive GPU tracking permit.
+        var motion=dense?await Task.Run(()=>{
+            var fields=new SubjectMatteMotion.Field?[frames.Count];
+            using var tracker=NativeOpticalFlowTracker.TryOpen();
+            for(int i=1;i<frames.Count;i++)
+            {
+                lease.Token.ThrowIfCancellationRequested();
+                progress?.Report($"AI motion analysis {i}/{frames.Count-1}…");
+                fields[i]=SubjectMatteMotion.Estimate(frames[i-1],frames[i],lease.Token,tracker);
+            }
+            return fields;
+        },lease.Token):null;
         var result=await Task.Run(()=>SubjectModelCache.Use(model,lease.Token,(session,inferenceToken)=>{
             var contours=new List<SubjectIsolationService.SubjectContour>(frames.Count);
             using var writer=new DenseSubjectCodec.Writer();
@@ -69,7 +81,7 @@ internal static class SubjectRotoscopeService
                 progress?.Report($"AI segmentation {i+1}/{frames.Count}…");
                 var prediction=SubjectIsolationService.Predict(session,frames[i],inferenceToken);
                 if(dense)writer.Add(Time(indices[i]),DenseSubjectCodec.FromPrediction(prediction),
-                    i==0?null:SubjectMatteMotion.Estimate(frames[i-1],frames[i],inferenceToken));
+                    motion![i]);
                 else contours.Add(Refine(SubjectIsolationService.ExtractContours(prediction,inferenceToken),prediction));
             }
             if(!dense)return Build(contours,indices.Select(Time).ToArray(),duration,inferenceToken);

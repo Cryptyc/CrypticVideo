@@ -46,12 +46,18 @@ internal static class SubjectModelCache
             Environment.GetEnvironmentVariable("CRYPTICVIDEO_SUBJECT_CPU")!="1" && DirectMLBuild
             ?GpuWorkloadAdmission.Shared.TryAcquireTracking():null;
         using var linked=CancellationTokenSource.CreateLinkedTokenSource(token,gpu?.Preemption??CancellationToken.None);
-        var session=EnsureSession(file,identity,token,gpu is not null);
+        var session=EnsureSession(file,identity,token,gpu is not null && !linked.IsCancellationRequested);
+        if(!_usingDirectML)gpu?.Dispose();
         try
         {
             token.ThrowIfCancellationRequested();
             T result;
-            try { result=run(session,linked.Token); linked.Token.ThrowIfCancellationRequested(); }
+            try
+            {
+                var runToken=_usingDirectML?linked.Token:token;
+                result=run(session,runToken);
+                runToken.ThrowIfCancellationRequested();
+            }
             catch(Exception ex) when(_usingDirectML && !token.IsCancellationRequested &&
                 (ex is OnnxRuntimeException || ex is OperationCanceledException && linked.IsCancellationRequested))
             {
@@ -59,6 +65,7 @@ internal static class SubjectModelCache
                 DiagnosticsLog.LogIgnored("Subject DirectML runtime failure; retrying on CPU",ex);
                 if(!linked.IsCancellationRequested)_directMLFailed=true;
                 Evict();
+                gpu?.Dispose();
                 token.ThrowIfCancellationRequested();
                 file.Position=0;
                 session=EnsureSession(file,identity,token,false);

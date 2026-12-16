@@ -76,10 +76,22 @@ internal static class SubjectMatteMotion
         }
         internal static Field Create(Vector[] forward,Vector[] backward,bool cut)=>new(forward,backward,cut);
     }
-    internal static Field Estimate(byte[] first,byte[] second,CancellationToken token)
+    internal static Field Estimate(byte[] first,byte[] second,CancellationToken token,NativeOpticalFlowTracker? tracker=null)
     {
         if(first.Length!=Side*Side*3||second.Length!=first.Length)throw new ArgumentException("Invalid RGB flow frames.");
-        Vector[] Match(byte[] a,byte[] b)
+        static byte[] Luma(byte[] rgb)
+        {
+            var result=new byte[512*288];
+            for(int y=0;y<288;y++)for(int x=0;x<512;x++)
+            {
+                int at=(Math.Min(Side-1,y*Side/288)*Side+Math.Min(Side-1,x*Side/512))*3;
+                result[y*512+x]=(byte)((77*rgb[at]+150*rgb[at+1]+29*rgb[at+2])>>8);
+            }
+            return result;
+        }
+        var lumaA=tracker is null?null:Luma(first);
+        var lumaB=tracker is null?null:Luma(second);
+        Vector[] Match(byte[] a,byte[] b,byte[]? grayA,byte[]? grayB)
         {
             var result=new Vector[Grid*Grid];
             for(int gy=0;gy<Grid;gy++)for(int gx=0;gx<Grid;gx++)
@@ -102,6 +114,12 @@ internal static class SubjectMatteMotion
                     if(score<best){best=score;error=mean;bx=dx;by=dy;}
                 }
                 Try(0,0);
+                if(tracker is not null && grayA is not null && grayB is not null &&
+                    tracker.Seed(grayA,grayB,x*512.0/Side,y*288.0/Side) is { } seed)
+                {
+                    int sx=(int)Math.Round(seed.X*Side/512-x),sy=(int)Math.Round(seed.Y*Side/288-y);
+                    for(int dy=-2;dy<=2;dy++)for(int dx=-2;dx<=2;dx++)Try(sx+dx,sy+dy);
+                }
                 for(int dy=-Radius;dy<=Radius;dy+=4)for(int dx=-Radius;dx<=Radius;dx+=4)Try(dx,dy);
                 int px=bx,py=by;
                 for(int dy=-3;dy<=3;dy++)for(int dx=-3;dx<=3;dx++)Try(px+dx,py+dy);
@@ -109,7 +127,7 @@ internal static class SubjectMatteMotion
             }
             return result;
         }
-        var forward=Match(first,second);var backward=Match(second,first);
+        var forward=Match(first,second,lumaA,lumaB);var backward=Match(second,first,lumaB,lumaA);
         bool cut=forward.Count(v=>v.Confidence<.2f)>Grid*Grid*.65 &&
             backward.Count(v=>v.Confidence<.2f)>Grid*Grid*.65;
         return Field.Create(forward,backward,cut);

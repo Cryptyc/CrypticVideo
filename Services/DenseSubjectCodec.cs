@@ -25,7 +25,7 @@ internal static class DenseSubjectCodec
         }
         internal void Add(double time,byte[] alpha,SubjectMatteMotion.Field? motion=null)
         {
-            if(!double.IsFinite(time)||time<0||time<=_last||alpha.Length!=Pixels||_count>=MaxFrames)
+            if(!double.IsFinite(time)||time<0||time<=_last||alpha.Length!=Pixels||_count>=MaxFrames||(_count==0&&motion is not null))
                 throw new InvalidOperationException("Invalid dense matte sample.");
             var buffer=new byte[BrotliEncoder.GetMaxCompressedLength(Pixels)];
             if(!BrotliEncoder.TryCompress(alpha,buffer,out int bytes,quality:3,window:18))

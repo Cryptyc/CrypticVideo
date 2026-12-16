@@ -8,7 +8,7 @@ and normal mask combination. Analysis is bounded to 120 seconds and 160 samples;
 dense embedded data is bounded to 4 MiB per mask. Split longer or unusually complex shots.
 Dense probability masks are not a dedicated high-resolution hair-matting network.
 
-Dense bank v2 stores confidence-gated bidirectional CPU block-motion fields between
+Dense bank v2 stores confidence-gated bidirectional block-motion fields (optional native GPU seeds validated by CPU RGB matching) between
 sampled source images. Software rendering warps both endpoint alpha planes once per
 output frame; unreliable regions and scene cuts use the nearest anchor. Legacy v1
 banks retain linear interpolation. Derived dense analysis results are cached using
@@ -23,6 +23,6 @@ GPU admission is cooperative, not a hard VRAM cap or isolated process watchdog.
 
 ## Qualification still required
 Run PlaybackEffectsChecks and actual Windows CPU/DirectML inference and preview/export
-parity tests. Native GPU dense-mask compositing and GPU optical-flow propagation remain
+parity tests. Native GPU dense-mask compositing and fully GPU-resident alpha warping remain
 unimplemented (software fallback). Interactive prompts/identity tracking, high-resolution
 matting, arbitrary-length analysis and confidence overlays remain future work.

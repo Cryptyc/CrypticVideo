@@ -11,7 +11,7 @@ internal static class SubjectAnalysisCache
     internal static string PathFor(string source,(long Length,long WriteTicks) revision,double start,
         double duration,SequenceFrameRate rate,SubjectModelSettings model)
     {
-        var identity=FormattableString.Invariant($"subject-v2\n{Path.GetFullPath(source)}\n{revision.Length}\n{revision.WriteTicks}\n{start:R}\n{duration:R}\n{rate.Numerator}/{rate.Denominator}\n{model.Sha256}");
+        var identity=FormattableString.Invariant($"subject-v2-gpu-seed\n{Path.GetFullPath(source)}\n{revision.Length}\n{revision.WriteTicks}\n{start:R}\n{duration:R}\n{rate.Numerator}/{rate.Denominator}\n{model.Sha256}");
         return Path.Combine(PersistentCacheBudget.AnalysisDirectory,
             Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity)))+".subject.v2.bin");
     }
