@@ -249,6 +249,18 @@ internal static class MotionCompositionChecks
                 Require(MotionTextLayout.Itemize(mixed).Any(run => (run.Level & 1) != 0),
                     "Windows itemizer failed to resolve RTL text");
         }
+        Require(MotionPreviewBlend.Channel(ClipBlendMode.Subtract, 192, 64) == 128 &&
+            MotionPreviewBlend.Channel(ClipBlendMode.SoftLight, 192, 64) == 166 &&
+            MotionPreviewBlend.Channel(ClipBlendMode.Add, 192, 64) == 255 &&
+            MotionPreviewBlend.Channel(ClipBlendMode.ColorBurn, 192, 64) == 3,
+            "FFmpeg blend channel arithmetic");
+        var emptyBackdrop = new byte[4];
+        var premulSource = new byte[] { 50, 20, 10, 128 };
+        MotionPreviewBlend.Composite(emptyBackdrop, premulSource, ClipBlendMode.Subtract);
+        Require(emptyBackdrop.SequenceEqual(premulSource), "blend erased source over a transparent backdrop");
+        var opaqueBackdrop = new byte[] { 192, 64, 128, 255 };
+        MotionPreviewBlend.Composite(opaqueBackdrop, new byte[] { 64, 192, 64, 255 }, ClipBlendMode.Subtract);
+        Require(opaqueBackdrop.SequenceEqual(new byte[] { 128, 0, 64, 255 }), "subtract preview did not match render semantics");
         Console.WriteLine("PASS advanced motion composition contracts");
     }
 }

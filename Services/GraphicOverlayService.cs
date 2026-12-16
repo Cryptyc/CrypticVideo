@@ -49,7 +49,7 @@ internal static class GraphicOverlayService
             throw new InvalidOperationException("Animated compositions must use their render sequence, not a still.");
         // Keep historic cache keys for the original 16:9 raster.
         var recipe = (width == CanvasWidth && height == CanvasHeight
-            ? "titles-1920x1080-v7|" : $"titles-{width}x{height}-v7|") +
+            ? "titles-1920x1080-v8|" : $"titles-{width}x{height}-v8|") +
             JsonSerializer.Serialize(title with { Composition = null });
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(recipe)))
             .ToLowerInvariant();
@@ -153,7 +153,11 @@ internal static class GraphicOverlayService
             throw new InvalidOperationException("Could not allocate composition preview.");
         var canvas = surface.Canvas;
         canvas.Clear(SKColors.Transparent);
-        canvas.Scale(width / (float)cw, height / (float)ch);
+        var needsBlend = layers.Any(l => l.Placement.Blend != ClipBlendMode.Normal);
+        using var scratch = needsBlend ? new SKBitmap(new SKImageInfo(width, height,
+            SKColorType.Rgba8888, SKAlphaType.Premul)) : null;
+        using var scratchCanvas = scratch is null ? null : new SKCanvas(scratch);
+        var composite = needsBlend ? new byte[checked(width * height * 4)] : null;
         foreach (var layer in layers)
         {
             var local = time - layer.Start;
@@ -163,9 +167,12 @@ internal static class GraphicOverlayService
             if (!place.Visible || place.Opacity <= 0) continue;
             var alpha = Math.Min(progress, layer.FadeOut > 0
                 ? Math.Clamp((layer.Duration - local) / layer.FadeOut, 0, 1) : 1);
-            using var paint = new SKPaint { Color = SKColors.White.WithAlpha((byte)Math.Round(alpha * place.Opacity * 255)),
-                BlendMode = PreviewBlend(place.Blend) };
-            canvas.SaveLayer(paint);
+            var target = scratchCanvas ?? canvas;
+            if (scratchCanvas is not null) target.Clear(SKColors.Transparent);
+            using var paint = new SKPaint { Color = SKColors.White.WithAlpha((byte)Math.Round(alpha * place.Opacity * 255)) };
+            target.Save();
+            target.Scale(width / (float)cw, height / (float)ch);
+            target.SaveLayer(paint);
             try
             {
                 var keys = MotionCompositionService.Keys(layer);
@@ -173,20 +180,31 @@ internal static class GraphicOverlayService
                     ClipKeyframeMath.EvaluateSorted(basis, keys.Where(k => k.Property == property).ToArray(), local);
                 var space = settings.FitWithin(FfmpegMediaService.PreviewWidth, FfmpegMediaService.PreviewHeight);
                 var positionScale = cw / (double)space.Width;
-                canvas.Translate((float)(Value(ClipKeyframeProperty.PositionX, place.X) * positionScale),
+                target.Translate((float)(Value(ClipKeyframeProperty.PositionX, place.X) * positionScale),
                     (float)(Value(ClipKeyframeProperty.PositionY, place.Y) * positionScale));
-                canvas.Translate(cw / 2f, ch / 2f);
-                canvas.RotateDegrees((float)Value(ClipKeyframeProperty.Rotation, place.Rotation));
+                target.Translate(cw / 2f, ch / 2f);
+                target.RotateDegrees((float)Value(ClipKeyframeProperty.Rotation, place.Rotation));
                 var zoom = (float)Value(ClipKeyframeProperty.Zoom, place.Zoom);
-                canvas.Scale(zoom, zoom);
-                canvas.Translate(-cw / 2f, -ch / 2f);
-                if (cache is null) PaintTitle(canvas, layer.Graphic, cw, ch, clear: false);
-                else canvas.DrawImage(cache.Get(layer.Graphic, cw, ch, width, height),
+                target.Scale(zoom, zoom);
+                target.Translate(-cw / 2f, -ch / 2f);
+                if (cache is null) PaintTitle(target, layer.Graphic, cw, ch, clear: false);
+                else target.DrawImage(cache.Get(layer.Graphic, cw, ch, width, height),
                     new SKRect(0, 0, cw, ch));
                 if (layer.DynamicMask("preview-mask") is { } mask)
-                    ApplyPreviewMask(canvas, mask, local, layer.Duration, settings, cw, ch, width, height);
+                    ApplyPreviewMask(target, mask, local, layer.Duration, settings, cw, ch, width, height);
             }
-            finally { canvas.Restore(); }
+            finally { target.Restore(); target.Restore(); }
+            if (scratch is not null)
+            {
+                target.Flush();
+                MotionPreviewBlend.Composite(composite!, scratch.Bytes, place.Blend);
+            }
+        }
+        if (scratch is not null)
+        {
+            System.Runtime.InteropServices.Marshal.Copy(composite!, 0, scratch.GetPixels(), composite!.Length);
+            scratch.NotifyPixelsChanged();
+            canvas.DrawBitmap(scratch, 0, 0);
         }
         using var image = surface.Snapshot();
         using var encoded = image.Encode(SKEncodedImageFormat.Png, 90) ??
@@ -220,22 +238,6 @@ internal static class GraphicOverlayService
         using var paint = new SKPaint { BlendMode = SKBlendMode.DstIn };
         canvas.DrawBitmap(pixels, new SKRect(0, 0, cw, ch), paint);
     }
-
-    private static SKBlendMode PreviewBlend(ClipBlendMode mode) => mode switch
-    {
-        ClipBlendMode.Multiply => SKBlendMode.Multiply,
-        ClipBlendMode.Screen => SKBlendMode.Screen,
-        ClipBlendMode.Overlay => SKBlendMode.Overlay,
-        ClipBlendMode.SoftLight => SKBlendMode.SoftLight,
-        ClipBlendMode.HardLight => SKBlendMode.HardLight,
-        ClipBlendMode.Add => SKBlendMode.Plus,
-        ClipBlendMode.Difference => SKBlendMode.Difference,
-        ClipBlendMode.Lighten => SKBlendMode.Lighten,
-        ClipBlendMode.Darken => SKBlendMode.Darken,
-        ClipBlendMode.ColorDodge => SKBlendMode.ColorDodge,
-        ClipBlendMode.ColorBurn => SKBlendMode.ColorBurn,
-        _ => SKBlendMode.SrcOver
-    };
 
     private static void PruneOldCache()
     {
@@ -392,15 +394,9 @@ internal static class GraphicOverlayService
         using var layout = title.ShapedTypography && title.Layout != TitleLayout.Caption
             ? new MotionTextLayout(textPaint, title.FontFamily) : null;
         var trackingAmount = (float)title.Tracking;
-        var widths = new Dictionary<string, float>(StringComparer.Ordinal);
-        float Measure(string text)
-        {
-            if (layout is null) return MeasuredTextWidth(textPaint, text, trackingAmount);
-            if (text.Length == 0) return 0;
-            if (widths.TryGetValue(text, out var cached)) return cached;
-            return widths[text] = layout.Shape(text, trackingAmount).Width;
-        }
-        var lines = Wrap(title.Text, textPaint, canvasWidth - 280, trackingAmount, Measure);
+        var shapedLines = layout?.Wrap(title.Text, trackingAmount, canvasWidth - 280);
+        var lines = shapedLines?.Select(line => line.Text).ToArray() ??
+            Wrap(title.Text, textPaint, canvasWidth - 280, trackingAmount);
         var lineHeight = (float)title.FontSize * 1.22f;
         var total = lines.Length * lineHeight;
         var baseline = title.Layout switch
@@ -411,9 +407,10 @@ internal static class GraphicOverlayService
                 972f + bottomInset - (lines.Length - 1) * lineHeight),
             _ => canvasHeight / 2f - total / 2 + (float)title.FontSize
         };
-        float TextX(string line)
+        float TextX(int index)
         {
-            var width = Measure(line);
+            var width = shapedLines is null ? MeasuredTextWidth(textPaint, lines[index], trackingAmount)
+                : shapedLines[index].Shaped.Width;
             return title.Alignment switch
             {
                 TitleTextAlignment.Left => 160,
@@ -493,10 +490,10 @@ internal static class GraphicOverlayService
                     }
                     at += element.Length;
                 }
-                var shaped = layout.Shape(line, trackingAmount);
+                var shaped = shapedLines![i].Shaped;
                 var blobs = new List<SKTextBlob>();
                 using var outline = vectors is null ? null : new SKPath();
-                var x = TextX(line);
+                var x = TextX(i);
                 var y = baseline + i * lineHeight;
                 try
                 {
@@ -557,7 +554,7 @@ internal static class GraphicOverlayService
             {
                 var line = lines[i];
                 var y = baseline + i * lineHeight;
-                var x = TextX(line);
+                var x = TextX(i);
                 var tracking = (float)title.Tracking;
                 var start = -1;
                 var end = 0;
@@ -599,7 +596,7 @@ internal static class GraphicOverlayService
         for (var i = 0; i < lines.Length; i++)
         {
             var y = baseline + i * lineHeight;
-            var x = TextX(lines[i]);
+            var x = TextX(i);
             if (Color(title.ShadowColor).Alpha > 0)
                 DrawTrackedText(canvas, lines[i], x + (float)title.ShadowX,
                     y + (float)title.ShadowY, shadowPaint, (float)title.Tracking);

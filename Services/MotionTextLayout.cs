@@ -14,6 +14,7 @@ internal sealed class MotionTextLayout : IDisposable
 {
     internal sealed record GlyphRun(SKTypeface Face, ushort[] Glyphs, int[] Clusters, SKPoint[] Points);
     internal sealed record Line(float Width, IReadOnlyList<GlyphRun> Runs);
+    internal sealed record LayoutLine(string Text, Line Shaped);
     internal sealed record DirectionalRun(int Start, int End, byte Level, int Item);
     private sealed record FontRun(int Start, int End, byte Level, int Item, SKTypeface Face);
     private readonly SKPaint _paint;
@@ -22,7 +23,7 @@ internal sealed class MotionTextLayout : IDisposable
     private readonly Dictionary<string, SKTypeface> _fallback = new(StringComparer.Ordinal);
     private readonly Dictionary<SKTypeface, SKShaper> _shapers = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<SKTypeface> _owned = new(ReferenceEqualityComparer.Instance);
-    private readonly Dictionary<(string Text, float Tracking), Line> _lines = new();
+    private readonly Dictionary<(string Paragraph, int Start, int End, float Tracking), Line> _lines = new();
 
     internal MotionTextLayout(SKPaint paint, string family)
     {
@@ -130,11 +131,60 @@ internal sealed class MotionTextLayout : IDisposable
         return _fallback[grapheme] = partial ?? _primary;
     }
 
-    internal Line Shape(string text, float tracking)
+    internal Line Shape(string text, float tracking) =>
+        ShapeRange(text, 0, text.Length, tracking, Itemize(text));
+
+    // Resolve a whole paragraph first, not each independently wrapped line.
+    // Line breaks then retain the paragraph's embedding levels and item IDs.
+    internal LayoutLine[] Wrap(string text, float tracking, float maximumWidth)
     {
-        if (_lines.TryGetValue((text, tracking), out var cached)) return cached;
-        if (text.Length == 0) return new Line(0, Array.Empty<GlyphRun>());
-        var directional = Itemize(text);
+        var output = new List<LayoutLine>();
+        foreach (var raw in text.Replace("\r", "").Split('\n'))
+        {
+            var paragraph = System.Text.RegularExpressions.Regex.Replace(raw.Trim(), @"\s+", " ");
+            var items = Itemize(paragraph);
+            Line Measure(int start, int end) => ShapeRange(paragraph, start, end, tracking, items);
+            void Add(int start, int end)
+            {
+                if (output.Count < 12)
+                    output.Add(new LayoutLine(paragraph[start..end], Measure(start, end)));
+            }
+            if (paragraph.Length == 0) { Add(0, 0); continue; }
+            var first = 0;
+            var last = 0;
+            foreach (System.Text.RegularExpressions.Match token in
+                System.Text.RegularExpressions.Regex.Matches(paragraph, @"\S+"))
+            {
+                var begin = token.Index;
+                var end = begin + token.Length;
+                if (Measure(first, end).Width <= maximumWidth) { last = end; continue; }
+                if (last > first) Add(first, last);
+                first = begin;
+                last = begin;
+                if (Measure(begin, end).Width <= maximumWidth) { last = end; continue; }
+                var at = begin;
+                foreach (var element in MotionCompositionService.Graphemes(token.Value))
+                {
+                    at += element.Length;
+                    if (last > first && Measure(first, at).Width > maximumWidth)
+                    { Add(first, last); first = last; }
+                    last = at;
+                }
+            }
+            if (last > first) Add(first, last);
+            if (output.Count >= 12) break;
+        }
+        return output.ToArray();
+    }
+
+    private Line ShapeRange(string paragraph, int begin, int end, float tracking, DirectionalRun[] items)
+    {
+        if (_lines.TryGetValue((paragraph, begin, end, tracking), out var cached)) return cached;
+        if (begin == end) return new Line(0, Array.Empty<GlyphRun>());
+        var text = paragraph[begin..end];
+        var directional = items.Where(r => r.Start < end && r.End > begin)
+            .Select(r => r with { Start = Math.Max(begin, r.Start) - begin,
+                End = Math.Min(end, r.End) - begin }).ToArray();
         var runs = new List<FontRun>();
         var item = 0;
         var at = 0;
@@ -143,12 +193,12 @@ internal sealed class MotionTextLayout : IDisposable
             while (item + 1 < directional.Length && at >= directional[item].End) item++;
             var direction = directional[item];
             var face = FaceFor(grapheme);
-            var end = at + grapheme.Length;
+            var graphemeEnd = at + grapheme.Length;
             if (runs.Count > 0 && runs[^1].Item == direction.Item &&
                 runs[^1].Face.Handle == face.Handle)
-                runs[^1] = runs[^1] with { End = end };
-            else runs.Add(new FontRun(at, end, direction.Level, direction.Item, face));
-            at = end;
+                runs[^1] = runs[^1] with { End = graphemeEnd };
+            else runs.Add(new FontRun(at, graphemeEnd, direction.Level, direction.Item, face));
+            at = graphemeEnd;
         }
         var output = new List<GlyphRun>(runs.Count);
         var advance = 0f;
@@ -188,7 +238,7 @@ internal sealed class MotionTextLayout : IDisposable
         var result = new Line(Math.Max(0, advance - (totalClusters > 0 ? tracking : 0)), output);
         // Wrap measures many candidate strings. Bound retained glyph arrays.
         if (_lines.Count >= 256) _lines.Clear();
-        return _lines[(text, tracking)] = result;
+        return _lines[(paragraph, begin, end, tracking)] = result;
     }
 
     public void Dispose()

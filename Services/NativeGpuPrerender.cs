@@ -450,7 +450,7 @@ internal static class NativeGpuPrerender
                 var required=checked((long)bytes*frames.Length);
                 if(required>4L*1024*1024*1024 ||
                     new DriveInfo(Path.GetPathRoot(Path.GetFullPath(destination))!).AvailableFreeSpace<required+128L*1024*1024)
-                    throw new NotSupportedException("HDR alpha parity exceeds the bounded scratch allowance.");
+                    throw new NotSupportedException("Straight-alpha parity exceeds the bounded scratch allowance.");
                 using var stored=new FileStream(spool,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None,
                     1024*1024,FileOptions.DeleteOnClose|FileOptions.SequentialScan);
                 await NativeGpuExportService.ReadSamplesAsync(reference,"HDR alpha reference",frames.Length,bytes,
