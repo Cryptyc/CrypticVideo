@@ -20,6 +20,28 @@ internal static class ClipKeyframeMath
             _ => (0, 1)
         };
 
+    // Persist subframe trim boundaries rather than collapsing nearby
+    // authored keys into a 1/240-second bucket. Keep a microsecond identity
+    // consistently in model, clipboard and project validation.
+    public static long TimeSlot(double seconds) => (long)Math.Round(seconds*1_000_000);
+    public static bool ValidKeys(TimelineClip clip, IReadOnlyList<ClipKeyframe> keys)
+    {
+        if(keys.Count>2048)return false;
+        var slots=new HashSet<(ClipKeyframeProperty,long)>();
+        foreach(var k in keys)
+        {
+            if(k is null || !Enum.IsDefined(k.Property) || !Enum.IsDefined(k.Easing) ||
+                !double.IsFinite(k.Time) || k.Time<0 || k.Time>clip.Duration+1e-6 ||
+                !double.IsFinite(k.Value) || k.Value!=ClampValue(k.Property,k.Value) ||
+                clip.IsAdjustmentLayer!=(k.Property==ClipKeyframeProperty.AdjustmentStrength) ||
+                !double.IsFinite(k.BezierOut)||Math.Abs(k.BezierOut)>1 ||
+                !double.IsFinite(k.BezierIn)||Math.Abs(k.BezierIn)>1 ||
+                !ValidTimeControls(k.BezierTimeOut,k.BezierTimeIn) ||
+                !slots.Add((k.Property,TimeSlot(k.Time))))return false;
+        }
+        return true;
+    }
+
     public static double ClampValue(ClipKeyframeProperty property, double value)
     {
         var (min, max) = Range(property);
@@ -145,106 +167,102 @@ internal static class ClipKeyframeMath
         return duration <= 1e-9 ? 0 : SegmentVelocity(left, right, (time - left.Time) / duration);
     }
 
-    /// <summary>
-    /// Trim/rebase keyframes when a clip is split or a source-in changes.
-    /// For a partial ease segment, interpolate a small bounded number of
-    /// linear samples so the cropped fragment keeps the original curve shape
-    /// instead of restarting EaseIn/EaseOut at its new first frame.
-    /// Full segments retain their editable easing modes and points.
-    /// </summary>
-    public static IReadOnlyList<ClipKeyframe> CropAndRebase(
-        ClipEffects initial, IEnumerable<ClipKeyframe> original,
-        ClipKeyframeProperty property, double from, double to,
-        double frameRate = 30)
+    // Convert an eased segment to its equivalent cubic and restrict both
+    // time and value coordinates. No frame sampling or restart of easing.
+    internal static ClipKeyframe Subsegment(ClipKeyframe left, ClipKeyframe right,
+        double begin,double end,double newTime)
     {
-        var points = original.Where(k => k.Property == property)
-            .OrderBy(k => k.Time).ToArray();
-        if (points.Length == 0) return Array.Empty<ClipKeyframe>();
-
-        var rate = Math.Max(1, frameRate);
-        var duration = Math.Max(0, to - from);
-        var selected = new Dictionary<long, ClipKeyframe>();
-        // Preserve original high-frame-rate keys. The legacy crop samples
-        // use the requested frame rate, but identity matches project validation.
-        long Frame(double seconds) => (long)Math.Round(seconds * 240);
-        void Insert(ClipKeyframe keyframe) =>
-            selected[Frame(keyframe.Time)] = keyframe;
-
-        var startMode = points.LastOrDefault(k => k.Time <= from)?.Easing ??
-            KeyframeEasing.Linear;
-        Insert(new ClipKeyframe(property, 0,
-            Evaluate(initial, points, property, from), startMode));
-        foreach (var point in points.Where(k => k.Time >= from && k.Time <= to))
-            Insert(point with { Time = point.Time - from });
-        var endMode = points.FirstOrDefault(k => Math.Abs(k.Time - to) < 1e-8)?.Easing ??
-            KeyframeEasing.Linear;
-        if (!points.Any(k => k.Time == to && k.Time >= from))
-            Insert(new ClipKeyframe(property, duration,
-                Evaluate(initial, points, property, to), endMode));
-
-        for (var index = 0; index + 1 < points.Length; index++)
+        var duration=right.Time-left.Time;
+        var t0=Math.Clamp((begin-left.Time)/duration,0,1);
+        var t1=Math.Clamp((end-left.Time)/duration,0,1);
+        if(left.Easing is KeyframeEasing.Linear or KeyframeEasing.Hold)
+            return left with {Time=newTime,Value=Segment(left,right,t0)};
+        double x1=1d/3,x2=2d/3;
+        double b,c;
+        if(left.Easing==KeyframeEasing.Bezier)
         {
-            var left = points[index];
-            var right = points[index + 1];
-            if (left.Easing is KeyframeEasing.Linear or KeyframeEasing.Hold)
-                continue;
-            var begin = Math.Max(from, left.Time);
-            var end = Math.Min(to, right.Time);
-            if (end <= begin || (begin <= left.Time && end >= right.Time))
-                continue;
-
-            if (left.Easing == KeyframeEasing.Bezier)
-            {
-                // Restrict the original cubic exactly. For a subinterval the
-                // endpoint derivatives determine its new two control values.
-                var length = right.Time - left.Time;
-                var t0 = (begin - left.Time) / length;
-                var t1 = (end - left.Time) / length;
-                var u0 = TimeParameter(t0, left.BezierTimeOut, left.BezierTimeIn);
-                var u1 = TimeParameter(t1, left.BezierTimeOut, left.BezierTimeIn);
-                var (v1, v2) = BezierControls(left, right);
-                var (a, b, c, d) = Subcurve(left.Value, v1, v2, right.Value, u0, u1);
-                var (x0, x1, x2, x3) = Subcurve(0, left.BezierTimeOut, left.BezierTimeIn, 1, u0, u1);
-                var xSpan = x3 - x0;
-                var tx1 = xSpan>1e-14?Math.Clamp((x1-x0)/xSpan,0,1):1.0/3;
-                var tx2 = xSpan>1e-14?Math.Clamp((x2-x0)/xSpan,tx1,1):2.0/3;
-                var (min, max) = Range(property);
-                Insert(new ClipKeyframe(property, begin - from, a, KeyframeEasing.Bezier)
-                {
-                    BezierOut = Math.Clamp((b - a) / (max - min), -1, 1),
-                    BezierIn = Math.Clamp((c - d) / (max - min), -1, 1),
-                    BezierTimeOut = tx1,
-                    BezierTimeIn = tx2
-                });
-                continue;
-            }
-
-            // Preserve the exact original eased segment at frame boundaries
-            // with a bounded approximation only where it was cropped.
-            var steps = Math.Min(32, Math.Max(2,
-                (int)Math.Round((end - begin) * rate)));
-            var beginFrame = Frame(begin - from);
-            if (selected.TryGetValue(beginFrame, out var first))
-                selected[beginFrame] = first with { Easing = KeyframeEasing.Linear };
-            for (var step = 1; step < steps; step++)
-            {
-                var time = begin + (end - begin) * step / steps;
-                var localTime = Math.Clamp(Math.Round((time - from) * rate) / rate,
-                    0, duration);
-                Insert(new ClipKeyframe(property, localTime,
-                    Evaluate(initial, points, property, from + localTime)));
-            }
+            (b,c)=BezierControls(left,right);
+            x1=left.BezierTimeOut;x2=left.BezierTimeIn;
         }
-        // The last authored key's outgoing mode has no original segment.
-        // Extending a cropped curve past it must remain constant even if
-        // that key retained unused custom controls from an earlier edit.
-        if (to > points[^1].Time && points[^1].Time >= from)
+        else
         {
-            var slot=Frame(points[^1].Time-from);
-            if(selected.TryGetValue(slot,out var last) && last.Time < duration)
-                selected[slot]=last with {Easing=KeyframeEasing.Linear};
+            var delta=right.Value-left.Value;
+            (b,c)=left.Easing switch
+            {
+                KeyframeEasing.EaseIn => (left.Value,left.Value+delta/3),
+                KeyframeEasing.EaseOut => (left.Value+2*delta/3,right.Value),
+                _ => (left.Value,right.Value)
+            };
         }
-        return selected.Values.OrderBy(k => k.Time).ToArray();
+        var u0=TimeParameter(t0,x1,x2);var u1=TimeParameter(t1,x1,x2);
+        var (a,v1,v2,d)=Subcurve(left.Value,b,c,right.Value,u0,u1);
+        var (x0,tx1,tx2,x3)=Subcurve(0,x1,x2,1,u0,u1);
+        var span=x3-x0;
+        var outTime=span>1e-14?Math.Clamp((tx1-x0)/span,0,1):1d/3;
+        var inTime=span>1e-14?Math.Clamp((tx2-x0)/span,outTime,1):2d/3;
+        var (min,max)=Range(left.Property);
+        return new ClipKeyframe(left.Property,newTime,ClampValue(left.Property,a),KeyframeEasing.Bezier)
+        {
+            BezierOut=Math.Clamp((v1-a)/(max-min),-1,1),
+            BezierIn=Math.Clamp((v2-d)/(max-min),-1,1),
+            BezierTimeOut=outTime,BezierTimeIn=inTime
+        };
+    }
+
+    /// <summary>Exact restriction of each intersecting segment. Constant
+    /// extrapolation needs no synthetic keys outside the authored range.
+    /// Never round a trim boundary to a sequence frame.</summary>
+    public static IReadOnlyList<ClipKeyframe> CropAndRebase(
+        ClipEffects initial,IEnumerable<ClipKeyframe> original,
+        ClipKeyframeProperty property,double from,double to,double frameRate=30)
+    {
+        var points=original.Where(k=>k.Property==property).OrderBy(k=>k.Time).ToArray();
+        if(points.Length==0)return Array.Empty<ClipKeyframe>();
+        if(to<=from || to<=points[0].Time || from>=points[^1].Time)
+            return new[]{new ClipKeyframe(property,0,EvaluateSorted(BaseValue(initial,property),points,from))};
+        var selected=new SortedDictionary<long,ClipKeyframe>();
+        void Put(ClipKeyframe k)=>selected[TimeSlot(k.Time)]=k;
+        foreach(var k in points.Where(k=>k.Time>=from&&k.Time<=to))
+            Put(k with {Time=k.Time-from});
+        for(var i=0;i+1<points.Length;i++)
+        {
+            var left=points[i];var right=points[i+1];
+            var begin=Math.Max(from,left.Time);var end=Math.Min(to,right.Time);
+            if(end<=begin || (begin==left.Time&&end==right.Time))continue;
+            // At sub-microsecond separation the identity itself cannot
+            // represent two distinct points; retain the surviving boundary.
+            if(TimeSlot(begin-from)==TimeSlot(end-from))continue;
+            Put(Subsegment(left,right,begin,end,begin-from));
+            if(end<right.Time)Put(new ClipKeyframe(property,end-from,
+                ClampValue(property,Segment(left,right,(end-left.Time)/(right.Time-left.Time)))));
+        }
+        return selected.Values.ToArray();
+    }
+
+    // Inserting a key at its evaluated value must not alter the animation.
+    // Split the outgoing segment into two exact cubics when necessary.
+    internal static bool InsertEvaluated(TimelineClip clip,ClipKeyframeProperty property,double time)
+    {
+        if(!double.IsFinite(time)||time<0||time>clip.Duration)return false;
+        var keys=clip.Keyframes.Where(k=>k.Property==property).OrderBy(k=>k.Time).ToArray();
+        if(keys.Any(k=>TimeSlot(k.Time)==TimeSlot(time)))return true;
+        if(clip.Keyframes.Count>=2048)return false;
+        var left=keys.LastOrDefault(k=>k.Time<time);var right=keys.FirstOrDefault(k=>k.Time>time);
+        var value=clip.EffectValue(property,time);
+        var next=clip.Keyframes.ToList();
+        if(left is not null && right is not null)
+        {
+            next[next.IndexOf(left)]=Subsegment(left,right,left.Time,time,left.Time);
+            next.Add(Subsegment(left,right,time,right.Time,time));
+        }
+        else
+        {
+            if(left is not null)next[next.IndexOf(left)]=left with {Easing=KeyframeEasing.Linear};
+            next.Add(new ClipKeyframe(property,time,ClampValue(property,value)));
+        }
+        if(!ValidKeys(clip,next))return false;
+        clip.Keyframes.Clear();clip.Keyframes.AddRange(next.OrderBy(k=>k.Time));
+        return true;
     }
 
     public static double BaseValue(ClipEffects original, ClipKeyframeProperty property) =>

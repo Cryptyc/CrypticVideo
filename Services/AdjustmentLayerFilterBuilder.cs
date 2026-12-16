@@ -31,6 +31,8 @@ internal static class AdjustmentLayerFilterBuilder
         if (chain.Length == 0)
             return $"[base{layer}]null[base{layer + 1}];";
 
+        var customTiming=clip.Keyframes.Any(k=>k.Property==ClipKeyframeProperty.AdjustmentStrength &&
+            k.Easing==KeyframeEasing.Bezier);
         string Weight(string localClock)
         {
             var intensity = ClipEffectFilterBuilder.Curve(
@@ -51,7 +53,8 @@ internal static class AdjustmentLayerFilterBuilder
                 }
             }
 
-            return $"between({localClock}\\,0\\,{N(clip.Duration)})*({weight})";
+            var result=$"if(between({localClock}\\,0\\,{N(clip.Duration)})\\,({weight})\\,0)";
+            return customTiming?ClipEffectFilterBuilder.CachePerFrame(result,"T"):result;
         }
 
         var b = new StringBuilder();
@@ -71,7 +74,9 @@ internal static class AdjustmentLayerFilterBuilder
             var local = $"(T-{N(clip.Start)})";
             var opacity = Weight(local);
             b.Append($"[adjOriginal{layer}][video{layer}]");
-            b.Append($"blend=all_expr='A*(1-({opacity}))+B*({opacity})':shortest=1");
+            b.Append(customTiming
+                ? $"blend=all_expr='A+(B-A)*({opacity})':shortest=1"
+                : $"blend=all_expr='A*(1-({opacity}))+B*({opacity})':shortest=1");
             b.Append($"[base{layer + 1}];");
         }
         else

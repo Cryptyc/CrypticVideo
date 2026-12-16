@@ -492,9 +492,9 @@ internal static partial class ProjectFileService
         return range.Minimum >= -.02 && range.Maximum <= asset.DurationSeconds + .05;
     }
 
-    // 240 buckets/s separates distinct frames at every supported rate (≤60 fps).
+    // Subframe trim boundaries use the same identity as the live model.
     private static (ClipKeyframeProperty, long) KeyframeSlot(KeyframeEntry keyframe) =>
-        (keyframe.Property, (long)Math.Round(keyframe.Time * 240));
+        (keyframe.Property, ClipKeyframeMath.TimeSlot(keyframe.Time));
 
     private static string? KeyframeProblem(ClipEntry clip, KeyframeEntry? keyframe)
     {

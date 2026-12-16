@@ -17,7 +17,7 @@ internal static class UserAnimationPresets
             double.IsFinite(k.BezierOut) && Math.Abs(k.BezierOut)<=1 &&
             double.IsFinite(k.BezierIn) && Math.Abs(k.BezierIn)<=1 &&
             ClipKeyframeMath.ValidTimeControls(k.BezierTimeOut,k.BezierTimeIn)) &&
-        p.Keys.Select(k=>(k.Property,Math.Round(k.Time*240))).Distinct().Count()==p.Keys.Count;
+        p.Keys.Select(k=>(k.Property,ClipKeyframeMath.TimeSlot(k.Time))).Distinct().Count()==p.Keys.Count;
 
     internal static UserAnimationPreset Capture(TimelineClip clip,string name)
     {
@@ -51,7 +51,7 @@ internal static class UserAnimationPresets
             clip.Keyframes.Any(existing=>existing.Property==k.Property))) return Array.Empty<ClipKeyframe>();
         var end=Math.Floor(clip.Duration*fps+1e-6);
         var keys=preset.Keys.Select(k=>k with {Time=Math.Clamp(Math.Round(k.Time/preset.Duration*end),0,end)/fps}).ToArray();
-        return keys.Select(k=>(k.Property,Math.Round(k.Time*240))).Distinct().Count()==keys.Length
+        return keys.Select(k=>(k.Property,ClipKeyframeMath.TimeSlot(k.Time))).Distinct().Count()==keys.Length
             ? keys : Array.Empty<ClipKeyframe>();
     }
 }

@@ -718,7 +718,7 @@ public sealed class TimelineClip
     {
         time = Math.Clamp(time, 0, Duration);
         var existing = Keyframes.FirstOrDefault(k => k.Property == property &&
-            Math.Abs(k.Time - time) <= 1e-6);
+            ClipKeyframeMath.TimeSlot(k.Time) == ClipKeyframeMath.TimeSlot(time));
         if (existing is not null) Keyframes.Remove(existing);
         Keyframes.Add(new ClipKeyframe(property, time,
             ClipKeyframeMath.ClampValue(property, value),
@@ -745,9 +745,17 @@ public sealed class TimelineClip
         var next = neighbours.FirstOrDefault(k => k.Time > point.Time);
         var minimum = previous is null ? 0 : previous.Time + frame;
         var maximum = next is null ? Duration : next.Time - frame;
-        var time = Math.Round(Math.Clamp(newTime, minimum, Math.Max(minimum, maximum)) *
-            framesPerSecond) / framesPerSecond;
-        time = Math.Clamp(time, minimum, Math.Max(minimum, maximum));
+        // Trimmed subframe neighbours can be closer than one sequence
+        // frame. A value-only edit must never push the key past a neighbour.
+        var time = point.Time;
+        if(minimum<=maximum && double.IsFinite(newTime))
+        {
+            var snapped=Math.Round(newTime*framesPerSecond)/framesPerSecond;
+            time=Math.Clamp(snapped,minimum,maximum);
+            if(previous is not null && ClipKeyframeMath.TimeSlot(time)<=ClipKeyframeMath.TimeSlot(previous.Time) ||
+                next is not null && ClipKeyframeMath.TimeSlot(time)>=ClipKeyframeMath.TimeSlot(next.Time))
+                time=point.Time;
+        }
         var moved = point with
         {
             Time = time,

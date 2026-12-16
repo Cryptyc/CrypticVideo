@@ -86,6 +86,12 @@ internal static class ClipEffectFilterBuilder
         return $"root(ld(0)*(({p})+ld(0)*(({q})+ld(0)*({r})))-({fraction})\\,1)";
     }
 
+    // AVExpr state belongs to the filter's per-plane/per-slice expression.
+    // Cache by timestamp with an explicit initialized flag (T may be zero
+    // or negative). Registers 7–9 do not overlap root()'s register 0.
+    internal static string CachePerFrame(string expression,string clock) =>
+        $"if(eq(ld(9)\\,1)*eq(ld(7)\\,{clock})\\,ld(8)\\,st(8\\,({expression}));st(7\\,{clock});st(9\\,1);ld(8))";
+
     public static string Curve(ClipEffects values, IEnumerable<ClipKeyframe> keyframes,
         ClipKeyframeProperty property, string clock = "t")
     {

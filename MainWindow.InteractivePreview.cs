@@ -271,12 +271,17 @@ public partial class MainWindow
         if (!CanEditViewerTransform(clip)) return;
         var time = ClipRelativeTime(clip!);
         BeginEdit();
+        var before=clip!.Keyframes.ToArray();
         foreach (var property in new[]
         {
             ClipKeyframeProperty.Rotation, ClipKeyframeProperty.Zoom,
             ClipKeyframeProperty.PositionX, ClipKeyframeProperty.PositionY
         })
-            clip!.SetKeyframe(property, time, clip.EffectValue(property, time));
+            if(!ClipKeyframeMath.InsertEvaluated(clip,property,time))
+            {
+                clip.Keyframes.Clear();clip.Keyframes.AddRange(before);
+                CommitEdit();SetStatus("Cannot add all transform keys within the animation limit.");return;
+            }
         CommitEdit();
         QueueEffectRefresh(clip!);
         UpdateInspector();

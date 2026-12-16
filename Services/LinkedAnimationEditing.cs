@@ -17,9 +17,8 @@ internal static class LinkedAnimationEditing
         var current = clip.Keyframes.Where(k => k.Property == ClipKeyframeProperty.VolumeDb).ToArray();
         var removed = old.Except(current).ToArray();
         var added = current.Except(old).ToArray();
+        if (project.LockedTracks[clip.TrackIndex] || !ClipKeyframeMath.ValidKeys(clip,clip.Keyframes)) return false;
         if (removed.Length == 0 && added.Length == 0) return true;
-        if (project.LockedTracks[clip.TrackIndex] || clip.Keyframes.Count>2048 ||
-            current.Select(k=>Math.Round(k.Time*240)).Distinct().Count()!=current.Length) return false;
         var plans = new List<(TimelineClip Clip, List<ClipKeyframe> Keys)>();
         foreach (var target in Targets(project,clip).Where(c => c.Id != clip.Id))
         {
@@ -42,10 +41,10 @@ internal static class LinkedAnimationEditing
                 if (time < -1e-6 || time > target.Duration+1e-6) return false;
                 time = Math.Clamp(time,0,target.Duration);
                 if (keys.Any(k => k.Property==key.Property &&
-                    Math.Round(k.Time*240)==Math.Round(time*240))) return false;
+                    ClipKeyframeMath.TimeSlot(k.Time)==ClipKeyframeMath.TimeSlot(time))) return false;
                 keys.Add(key with {Time=time});
             }
-            if (keys.Count > 2048) return false;
+            if (!ClipKeyframeMath.ValidKeys(target,keys)) return false;
             plans.Add((target,keys));
         }
         foreach (var plan in plans)

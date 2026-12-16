@@ -461,11 +461,10 @@ internal sealed class KeyframePanel : UserControl
             return;
         }
         var time = EffectSlider.ClipTime(project, clip);
-        var value = clip.EffectValue(property, time);
         if (_host.Project.LockedTracks[clip.TrackIndex]) return;
         BeginLinkedGesture();
-        clip.SetKeyframe(property,time,value);
-        var accepted=LinkedGestureChanged();
+        var inserted=ClipKeyframeMath.InsertEvaluated(clip,property,time);
+        var accepted=inserted && LinkedGestureChanged();
         EndLinkedGesture();
         if(!accepted)return;
         _host.ClipChanged(clip);
@@ -476,11 +475,10 @@ internal sealed class KeyframePanel : UserControl
     {
         var clip = _host.SelectedClip;
         if (clip is null) return;
-        var property = ActiveProperty;
-        var time = EffectSlider.ClipTime(_host.Project, clip);
-        if (_host.Project.LockedTracks[clip.TrackIndex]) return;
+        var key=KeyAtPlayhead(clip);
+        if (key is null || _host.Project.LockedTracks[clip.TrackIndex]) return;
         BeginLinkedGesture();
-        var changed = clip.RemoveKeyframe(property,time);
+        var changed = clip.Keyframes.Remove(key);
         if (changed && !LinkedGestureChanged()) { EndLinkedGesture(); return; }
         EndLinkedGesture();
         if (changed) _host.ClipChanged(clip);
@@ -516,8 +514,8 @@ internal sealed class KeyframePanel : UserControl
         var time = EffectSlider.ClipTime(project, clip);
         var tolerance = 0.5 / project.FrameRate + 1e-6;
         var property = ActiveProperty;
-        return clip.Keyframes.FirstOrDefault(k =>
-            k.Property == property && Math.Abs(k.Time - time) <= tolerance);
+        return clip.Keyframes.Where(k=>k.Property==property && Math.Abs(k.Time-time)<=tolerance)
+            .OrderBy(k=>Math.Abs(k.Time-time)).FirstOrDefault();
     }
 
     private void ApplyEasing()

@@ -43,9 +43,10 @@ internal static class InspectorKeyframeWorkflow
         if (offset == 0) return Array.Empty<ClipKeyframe>();
         var moved = originals.Select(k => k with
         {
-            Time = (Frame(k.Time) + offset) / fps
+            Time = k.Time + offset / fps
         }).ToArray();
-        if (moved.Any(point => remaining.Any(k =>
+        if (!ClipKeyframeMath.ValidKeys(clip,remaining.Concat(moved).ToArray()) ||
+            moved.Any(point => remaining.Any(k =>
             k.Property == point.Property &&
             Math.Abs(k.Time - point.Time) < .5 / fps)))
             return Array.Empty<ClipKeyframe>();
@@ -135,7 +136,9 @@ internal sealed record InspectorCurveClipboard(
     {
         if (Points.Count == 0 ||
             !InspectorKeyframeWorkflow.Compatible(Source, target) ||
-            !double.IsFinite(at)) return false;
+            !double.IsFinite(at) || !double.IsFinite(fps) || fps<1 ||
+            clip.IsAdjustmentLayer!=(target==ClipKeyframeProperty.AdjustmentStrength) ||
+            clip.Keyframes.Count(k=>k.Property!=target)+Points.Count>2048) return false;
         var first = Points[0].Time;
         var startFrame = (long)Math.Round(at * fps);
         var frames = Points.Select(p =>

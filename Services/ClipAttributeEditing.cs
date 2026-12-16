@@ -121,7 +121,7 @@ internal static class ClipAttributeEditing
 
         // Build a validated, complete replacement BEFORE changing any
         // properties. Very short destinations may put multiple source keys
-        // into the same 1/240-second project-validation slot.
+        // into the same microsecond project-validation slot.
         var selectedKeys = new HashSet<ClipKeyframeProperty>();
         if (groups.HasFlag(ClipAttributeKinds.Transform))
         {
@@ -146,7 +146,7 @@ internal static class ClipAttributeEditing
                     selectedKeys.Contains(k.Property))
                 .Select(k => k with { Time =
                     Math.Clamp(k.Time * ratio, 0, target.Duration) })
-                .GroupBy(k => (k.Property, Slot: (long)Math.Round(k.Time * 240)))
+                .GroupBy(k => (k.Property, Slot: ClipKeyframeMath.TimeSlot(k.Time)))
                 .Select(g => g.Last());
             keys = preserved.Concat(copied).OrderBy(k => k.Time).ToArray();
             if (keys.Length > 2048)

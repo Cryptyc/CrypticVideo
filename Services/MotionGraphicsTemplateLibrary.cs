@@ -63,7 +63,7 @@ internal static class MotionGraphicsTemplateLibrary
             template.Graphic is null ||
             template.Keys is not { Count: <= MaxMotionKeys } ||
             template.Keys.Any(key => !ValidKey(key, template.Duration)) ||
-            template.Keys.GroupBy(key => (key.Property, Frame: (long)Math.Round(key.Time * 240)))
+            template.Keys.GroupBy(key => (key.Property, Frame: ClipKeyframeMath.TimeSlot(key.Time)))
                 .Any(group => group.Count() > 1))
             return false;
         try
