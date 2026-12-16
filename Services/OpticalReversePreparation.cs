@@ -186,13 +186,21 @@ internal sealed class OpticalReversePreparation : IAsyncDisposable
         var media=await FfmpegMediaService.ProbeAsync(source,token).ConfigureAwait(false);
         if(!media.HasVideo || media.Width<=0 || media.Height<=0)throw new InvalidDataException("Missing optical reverse source raster.");
         bool reverse=clip.TimeRemap.Reverse;
-        bool precision=NeedsHighPrecision(clip);
-        if(precision && media.RotationDegrees!=0)throw new NotSupportedException("Precision flow needs unrotated source planes.");
         // These are the planar formats shared by the interpolation filters
         // and FFV1. Fail closed instead of silently discarding precision/alpha.
         string pixels=PlanarStorageFormat(media.PixelFormat);
-        if(clip.ColourInfo is { BitDepth:>8 } && !pixels.EndsWith("le",StringComparison.Ordinal))
-            throw new NotSupportedException("Optical reverse proxy does not preserve source precision.");
+        int actualDepth=pixels.EndsWith("10le",StringComparison.Ordinal)?10:
+            pixels.EndsWith("12le",StringComparison.Ordinal)?12:
+            pixels.EndsWith("16le",StringComparison.Ordinal)?16:8;
+        if(clip.ColourInfo is { } originalColour && originalColour.BitDepth>actualDepth)
+            throw new NotSupportedException("Optical reverse source does not preserve the requested precision.");
+        // Older saved snapshots may underestimate source bit depth. The
+        // decoded layout is authoritative for staging; never send a high
+        // precision source through the eight-bit minterpolate filter.
+        if(actualDepth>8 && (clip.ColourInfo is null || clip.ColourInfo.BitDepth!=actualDepth))
+            clip=clip with {ColourInfo=(clip.ColourInfo??media.ColourInfo) with {BitDepth=actualDepth}};
+        bool precision=NeedsHighPrecision(clip);
+        if(precision && media.RotationDegrees!=0)throw new NotSupportedException("Precision flow needs unrotated source planes.");
         int chunk=ChunkFrames(media.Width,media.Height,pixels.EndsWith("le",StringComparison.Ordinal)?8:4);
         string folder=await NewClipFolderAsync(token).ConfigureAwait(false);
         long count=SequenceTimecode.LastExclusive(clip.Duration,rate);
