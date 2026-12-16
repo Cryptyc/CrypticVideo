@@ -49,14 +49,22 @@ inline bool MatchesReference(ID3D11Device* device,ID3D11DeviceContext* context,
     ComPtr<ID3D11Texture2D> staging;
     if(FAILED(device->CreateTexture2D(&td,nullptr,&staging)))return false;
     context->CopyResource(staging.Get(),texture);
+    context->Flush();
     D3D11_MAPPED_SUBRESOURCE map{};
-    if(FAILED(context->Map(staging.Get(),0,D3D11_MAP_READ,0,&map)))return false;
-    uint64_t error=0,high=0;
-    const uint64_t count=uint64_t(width)*height;
+    const auto deadline=GetTickCount64()+2000;
+    for(;;) {
+        const HRESULT hr=context->Map(staging.Get(),0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&map);
+        if(SUCCEEDED(hr))break;
+        if(hr!=DXGI_ERROR_WAS_STILL_DRAWING || GetTickCount64()>=deadline)return false;
+        Sleep(1);
+    }
+    uint64_t error=0,high=0,covered=0;
     for(UINT y=0;y<height;++y) {
         auto* actual=static_cast<const uint8_t*>(map.pData)+size_t(y)*map.RowPitch;
         auto* expected=reference+size_t(y)*stride;
         for(UINT x=0;x<width;++x,actual+=4,expected+=4) {
+            if(!actual[3] && !expected[3])continue;
+            ++covered;
             int worst=std::abs(int(actual[3])-int(expected[3]));
             for(int c=0;c<3;++c)worst=std::max(worst,std::abs(
                 (int(actual[c])*actual[3]+127)/255-(int(expected[c])*expected[3]+127)/255));
@@ -64,7 +72,8 @@ inline bool MatchesReference(ID3D11Device* device,ID3D11DeviceContext* context,
         }
     }
     context->Unmap(staging.Get(),0);
-    return error<=count*2 && high*1000<=count*5;
+    // Sparse artwork must not pass by diluting error over transparent pixels.
+    return error<=covered*2 && high*1000<=covered*5;
 }
 
 inline bool Required() noexcept {

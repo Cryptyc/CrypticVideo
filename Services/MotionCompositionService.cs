@@ -146,8 +146,8 @@ internal static class MotionCompositionService
         lanes is null || lanes.Count <= TransformLanes.Length &&
         lanes.Distinct().Count() == lanes.Count && lanes.All(TransformLanes.Contains);
 
-    // Text identities are logical, not visual. Repeated identical units
-    // are occurrence-qualified; ambiguous text edits retire text overrides.
+    // Text identities are logical, not visual. Segmented wording edits
+    // retire ambiguous text overrides rather than guessing a new identity.
     private static string[] LayerIds(TitleGraphic graphic, MotionTextUnit unit)
     {
         var ids = new List<string>();

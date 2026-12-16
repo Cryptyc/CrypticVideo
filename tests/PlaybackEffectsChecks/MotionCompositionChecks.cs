@@ -460,12 +460,23 @@ internal static class MotionCompositionChecks
         Require(deleted.Composition!.Settings.Overrides!.Count==1 &&
             deleted.Composition.Settings.Overrides.Single().Index==1,
             "deleted shape retained orphaned override");
+        var fastRecipe = new LayeredMotionSettings(Entrance: .49, Exit: MotionExitPreset.None);
+        var fastTitle = new TitleGraphic(Text: "Fast", Composition: new MotionComposition(fastRecipe,.5,0));
+        GraphicOverlayService.Validate(fastTitle);
+        Require(MotionCompositionService.Plan(fastTitle with { Composition = null },fastRecipe,.5,60,0).Length==1,
+            "30 FPS recipe validation rejected a valid 60 FPS composition");
         var lane = MotionCompositionService.Plan(new TitleGraphic(Text: "Lane"),
             new LayeredMotionSettings(Preset: MotionEntrancePreset.Slide, Overrides: new[] {
                 new MotionLayerOverride(0, ReplacedLanes: new[] { ClipKeyframeProperty.PositionY }) }),
             4, 60, .2).Single();
         Require(!MotionCompositionService.Keys(lane).Any(k=>k.Property==ClipKeyframeProperty.PositionY),
             "explicit empty lane resurrected preset animation");
+        var words = new TitleGraphic(Text: "First second",
+            Composition: new MotionComposition(new LayeredMotionSettings(MotionTextUnit.Word,
+                Overrides: new[] { new MotionLayerOverride(1, X: 80) }),4,.2));
+        var changed = MotionCompositionService.MigrateArtwork(words, words with { Text = "Different text" });
+        Require(changed.Composition!.Settings.Overrides!.Count==0,
+            "changed segmented text retained unrelated overrides");
         var styled = TitleStyleLibrary.Apply(new TitleGraphic(Layout: TitleLayout.Top),
             reordered with { ShapedTypography = true });
         Require(styled.ShapedTypography && styled.Composition == reordered.Composition &&

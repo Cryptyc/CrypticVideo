@@ -224,17 +224,28 @@ public partial class MainWindow
         detailPanel.Children.Add(new TextBlock
         {
             Text = "Layered modes create one editable composition clip by default. Expand to separate tracks " +
-                "only when you want individual timeline clips. Layer entrance settings replace the original motion keys.",
+                "only when you want individual timeline clips. Layer entrance settings replace the original motion keys. " +
+                "Changing segmented wording or segmentation resets its ambiguous text-layer overrides.",
             FontSize = 10, TextWrapping = TextWrapping.Wrap, Foreground = EditorTheme.Secondary
         });
-        LayeredMotionSettings? CompositionSettings() => compositionMode.SelectedIndex <= 0 ? null :
-            new LayeredMotionSettings((MotionTextUnit)(compositionMode.SelectedIndex - 1),
+        LayeredMotionSettings? CompositionSettings(TitleGraphic graphic)
+        {
+            if (compositionMode.SelectedIndex <= 0) return null;
+            var template = SelectedTemplate();
+            var old = template?.Composition;
+            var recipe = new LayeredMotionSettings((MotionTextUnit)(compositionMode.SelectedIndex - 1),
                 ParseNumber(stagger, 0, 2, "Stagger"), ParseNumber(entrance, .05, 3, "Entrance"),
                 ParseNumber(travel, -540, 540, "Travel"),
                 (MotionEntrancePreset)Math.Max(0, preset.SelectedIndex),
                 (MotionExitPreset)Math.Max(0, exit.SelectedIndex),
-                SelectedTemplate()?.Composition?.Easing ?? KeyframeEasing.EaseOut,
-                SelectedTemplate()?.Composition?.Overrides);
+                old?.Easing ?? KeyframeEasing.EaseOut, old?.Overrides);
+            if (old is null || template is null) return recipe;
+            // Browser wording/segmentation edits are another authoring
+            // boundary: never reuse old positional text overrides blindly.
+            var before = template.Graphic with { Composition = new MotionComposition(old, template.Duration, template.FadeOut) };
+            var after = graphic with { Composition = new MotionComposition(recipe, template.Duration, template.FadeOut) };
+            return MotionCompositionService.MigrateArtwork(before, after).Composition!.Settings;
+        }
         var strengthLabel = new TextBlock
         {
             Text = "Motion strength · 100%", FontSize = 11,
@@ -471,7 +482,7 @@ public partial class MainWindow
             try
             {
                 var values = Parameters(template);
-                var composition = CompositionSettings();
+                var composition = CompositionSettings(values.Graphic);
                 if (composition is not null && template.MotionOnly)
                     throw new InvalidDataException("Choose a full graphics template for layered composition.");
                 var layers = composition is null ? null : MotionCompositionService.Plan(values.Graphic,
@@ -731,7 +742,7 @@ public partial class MainWindow
                 BeginEdit();
                 try
                 {
-                    var composition = CompositionSettings();
+                    var composition = CompositionSettings(values.Graphic);
                     TimelineClip[] inserted;
                     if (composition is not null)
                     {
@@ -793,7 +804,7 @@ public partial class MainWindow
                 BeginEdit();
                 try
                 {
-                    if (CompositionSettings() is { } composition)
+                    if (CompositionSettings(values.Graphic) is { } composition)
                     {
                         if (template.MotionOnly || separateTracks.IsChecked == true || clip.Title.Layout == TitleLayout.Caption)
                             throw new InvalidOperationException("Apply grouped artwork to an ordinary title, or insert separate layers.");
@@ -864,7 +875,7 @@ public partial class MainWindow
                     FadeIn = original.FadeIn * values.Duration / original.Duration,
                     FadeOut = original.FadeOut * values.Duration / original.Duration,
                     Keys = scaledKeys,
-                    Composition = CompositionSettings(),
+                    Composition = CompositionSettings(values.Graphic),
                     MotionOnly = false
                 };
                 StoreCustom(saved);
