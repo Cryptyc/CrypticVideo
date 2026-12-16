@@ -42,12 +42,14 @@ internal static class NativeMotionResidentPlan
         {
             if (parent.NestedSequence is not { TransparentComposition: true } child)
             { root.Add(parent); continue; }
-            // Full authored source interval only. A trimmed or retimed
-            // group keeps the isolated intermediate/software source clock.
+            // Keep the authored child clock. Trims/splits gate the parent
+            // interval without rebasing the child's animation or masks.
             if (!Equals(scene.Settings, child.Settings) || child.VideoPrerollFrames != 0 ||
                 child.VideoHistoryOrigin is not null || parent.IsAudio || parent.HasAudio ||
-                parent.IsAdjustmentLayer || parent.TimeRemap.Enabled || parent.SourceIn != 0 ||
-                Math.Abs(parent.Duration - child.DurationSeconds) > 1e-7 ||
+                parent.IsAdjustmentLayer || parent.TimeRemap.Enabled ||
+                !double.IsFinite(parent.SourceIn) || parent.SourceIn < 0 ||
+                !double.IsFinite(parent.Duration) || parent.Duration <= 0 ||
+                parent.SourceIn + parent.Duration > child.DurationSeconds + 1e-7 ||
                 parent.Fit != CanvasFit.Fit || parent.PreviewIntermediate is not null ||
                 parent.PreviewVideoPath is not null || parent.StableVideoClock ||
                 (child.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709) != VideoColourSpace.Rec709 ||
@@ -73,8 +75,22 @@ internal static class NativeMotionResidentPlan
     {
         var root = Root(scene, width, height);
         var children = scene.Clips.Where(c => c.NestedSequence?.TransparentComposition == true)
-            .SelectMany(parent => parent.NestedSequence!.Clips.Select(c => c with
-            { Start = parent.Start + c.Start, TrackIndex = parent.TrackIndex }));
+            .SelectMany(parent => parent.NestedSequence!.Clips.Select(c =>
+            {
+                var start = parent.Start + c.Start - parent.SourceIn;
+                var begin = Math.Max(parent.Start, start);
+                var end = Math.Min(parent.Start + parent.Duration, start + c.Duration);
+                var skipped = begin - start;
+                return c with { Start = begin, Duration = Math.Max(0, end - begin),
+                    TrackIndex = parent.TrackIndex,
+                    Keyframes = c.Keyframes.Select(k => k with { Time = k.Time - skipped }).ToArray(),
+                    MaskLocalStart = c.MaskLocalStart + skipped,
+                    MaskTimelineDuration = c.FullMaskDuration,
+                    VideoFadeOutAt = (c.VideoFadeOutAt ?? c.Duration - c.VideoFadeOut) - skipped };
+            }).Where(c => c.Duration > 1e-8));
+        // Probe even fully trimmed-out child sources because the native
+        // topology deliberately remains fixed over a live edit. Zero-length
+        // stages are not parity witnesses; the caller probes original leaves.
         return root with { Clips = root.Clips.Concat(children).ToArray() };
     }
 }

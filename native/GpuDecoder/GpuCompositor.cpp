@@ -2488,6 +2488,10 @@ class Compositor {
         if(pressure || count<2)DropPrefixes();
         if(pressure)DropScrubCache();
         if(pressure || count==0)DropEffectCache();
+        if(pressure || count==0) {
+            for(auto& target:_motionPingpong)target=RenderTexture{};
+            for(auto& workspace:_motionDeliveryScratch)workspace=DeliveryScratch{};
+        }
         if(_historyView) _historyIdle=0;
         else _historyIdle=std::min(_historyIdle+1,120u);
         if(pressure || count==0 || _historyIdle>=120) DropHistoryScratch();
@@ -3205,7 +3209,7 @@ class Compositor {
         const auto& params=suffix?*suffix:originalParams;
         const bool delivery=params.operation.y==-2;
         if(delivery) {
-            if(!_deliveryMode || (!_exportEncoder && !_hdrProfile) || source.adjustment || !source.exportWidth ||
+            if(!_deliveryMode || (!_exportEncoder && !_hdrProfile && !_residentMotion) || source.adjustment || !source.exportWidth ||
                 params.operation.z<0 || params.operation.z>4 ||
                 !std::isfinite(params.polygon[1].z) || params.polygon[1].z<=0)
                 throw std::runtime_error("Invalid native delivery geometry stage.");
@@ -3697,7 +3701,7 @@ public:
     // fenced frames. A fresh immutable raster is loaded before replacing
     // the old source. Video decoder and output pool ownership is unchanged.
     void ReplaceStill(int index,const wchar_t* path) {
-        if(!_poolHealthy || _hdrProfile || _exportEncoder || index<0 ||
+        if(!_poolHealthy || _hdrProfile || _exportEncoder || _residentMotion || index<0 ||
             index>=Count() || !_sources[index]->still || !path)
             throw std::runtime_error("Invalid live PNG stage replacement.");
         const std::wstring replacement(path);

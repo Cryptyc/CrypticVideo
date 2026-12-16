@@ -164,6 +164,12 @@ internal sealed class NativeGpuCompositor : IDisposable
     {
         if (_handle == IntPtr.Zero)
             throw new ObjectDisposedException(nameof(NativeGpuCompositor));
+        if (_sourcePaths.Any(NativeMotionResidentPlan.IsMarker) || paths.Any(NativeMotionResidentPlan.IsMarker))
+        {
+            if (prepared is null && reservation is null &&
+                _sourcePaths.SequenceEqual(paths, StringComparer.OrdinalIgnoreCase)) return 0;
+            throw new NotSupportedException("Resident group bindings require a new compositor.");
+        }
         if (rolling)
         {
             if (prepared is null && reservation is null &&
@@ -195,7 +201,7 @@ internal sealed class NativeGpuCompositor : IDisposable
     internal static NativeGpuCompositor OpenHdrMonitor(GpuCompositePlan plan, int width, int height)
     {
         if (plan.NativeHdrProfile is not (VideoColourSpace.Rec2020Pq or VideoColourSpace.Rec2020Hlg) ||
-            plan.Layers.Any(layer => !layer.IsAdjustment && layer.DeliveryGeometry is null))
+            plan.Layers.Any(layer => !layer.IsAdjustment && layer.MotionRole != 1 && layer.DeliveryGeometry is null))
             throw new NotSupportedException("Unified HDR monitoring requires an original HDR delivery-raster plan.");
         var rasters = plan.Layers.SelectMany(layer => new[]
         {

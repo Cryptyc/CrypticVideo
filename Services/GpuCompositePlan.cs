@@ -16,7 +16,7 @@ internal sealed record GpuCompositeLayer(RenderClip Clip,
     IReadOnlyList<int[]>? MaskPlans = null, ClipMask? CornerPin = null,
     bool OrderedEffects = false, bool ExactClock = false,
     GpuDeliveryGeometry? DeliveryGeometry = null,int SourceWidth=0,int SourceHeight=0,
-    IReadOnlyDictionary<string,GpuOrderedEffect>? GradeLuts=null, int MotionRole = 0);
+    IReadOnlyDictionary<string,GpuOrderedEffect>? GradeLuts=null, int MotionRole = 0, double MotionWindowStart = 0, double MotionWindowDuration = 0);
 
 // All rectangles are origin.xy / size.zw, normalized to their enclosing
 // raster. Dedicated source textures contain only the visible fitted image.
@@ -182,7 +182,8 @@ internal sealed class GpuCompositePlan
     internal static GpuCompositePlan BuildHdrMonitor(RenderSequence sequence,
         IReadOnlyList<MediaAsset> media, int width, int height)
     {
-        sequence=NativeHdrNestedPlan.Flatten(sequence);
+        var resident = NativeMotionResidentPlan.Enabled && NativeMotionResidentPlan.HasGroups(sequence);
+        if (!resident) sequence=NativeHdrNestedPlan.Flatten(sequence);
         if (!sequence.FrameRate.IsValid || sequence.Clips.Where(c => !c.IsAudio).Any(c =>
             !NativeGpuExportService.IsFrameAligned(c.Start, sequence.FrameRate) ||
             !NativeGpuExportService.IsFrameAligned(c.Duration, sequence.FrameRate) ||
@@ -195,6 +196,9 @@ internal sealed class GpuCompositePlan
         // not: do not silently display unqualified transfer/effect kernels.
         foreach(var layer in plan.Layers)
         {
+            // Resident groups have an explicit experimental opt-in, not
+            // blanket admission for ordinary unqualified HDR stills/effects.
+            if (resident && layer.MotionRole != 0) continue;
             if(layer.IsAdjustment || layer.OrderedEffects || layer.Masks.Count!=0 ||
                 layer.Clip.IsStillImage || layer.Clip.ColourInfo?.Profile!=plan.NativeHdrProfile)
                 throw new NotSupportedException("Live HDR transfer/effects require independent parity qualification; use colour-managed preview or a validated HDR cache.");
@@ -208,6 +212,8 @@ internal sealed class GpuCompositePlan
         IReadOnlyList<GpuCompositePlan> cached)
     {
         if(cached.Count==0)throw new ArgumentException("No cached HDR stages.");
+        if(live?.HasResidentMotion == true || cached.Any(p => p.HasResidentMotion))
+            throw new NotSupportedException("Resident motion requires an independent live HDR session.");
         var basis=live??cached[0];
         var layers=(live?.Layers??Array.Empty<GpuCompositeLayer>()).Concat(cached.SelectMany(p=>p.Layers)).ToArray();
         if(cached.Any(p=>p.NativeHdrProfile!=basis.NativeHdrProfile || p._positionSpace!=basis._positionSpace ||
@@ -702,7 +708,8 @@ internal sealed class GpuCompositePlan
                 throw new NotSupportedException("Unsupported resident child shader operation.");
             foreach (var layer in child.Layers)
                 layers.Add(layer with { MotionRole = 1,
-                    Clip = layer.Clip with { Start = original.Start + layer.Clip.Start } });
+                    MotionWindowStart = original.Start, MotionWindowDuration = original.Duration,
+                    Clip = layer.Clip with { Start = original.Start + layer.Clip.Start - original.SourceIn } });
             if (parent.DeliveryGeometry is { } raster &&
                 (raster.RasterWidth != width || raster.RasterHeight != height))
                 throw new NotSupportedException("Resident parent raster must match group output.");
@@ -851,6 +858,17 @@ internal sealed class GpuCompositePlan
                         sourceTime = SequenceTimecode.SecondsAt(
                             (long)Math.Round(clip.SourceIn * rate.Value) + localFrame, rate);
                 }
+            }
+            if (l.MotionRole == 1)
+            {
+                if (exportIndex is { } groupFrame && exportRate is { } groupRate)
+                {
+                    var startFrame = (long)Math.Round(l.MotionWindowStart * groupRate.Value);
+                    var endFrame = (long)Math.Round((l.MotionWindowStart + l.MotionWindowDuration) * groupRate.Value);
+                    active &= groupFrame >= startFrame && groupFrame < endFrame;
+                }
+                else active &= timelineTime >= l.MotionWindowStart &&
+                    timelineTime < l.MotionWindowStart + l.MotionWindowDuration;
             }
             if(cachedActive && i<_liveLayerCount)active=false;
             times[i] = active

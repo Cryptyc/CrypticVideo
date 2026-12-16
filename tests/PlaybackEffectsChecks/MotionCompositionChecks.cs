@@ -301,6 +301,31 @@ internal static class MotionCompositionChecks
         var opaqueBackdrop = new byte[] { 192, 64, 128, 255 };
         MotionPreviewBlend.Composite(opaqueBackdrop, new byte[] { 64, 192, 64, 255 }, ClipBlendMode.Subtract);
         Require(opaqueBackdrop.SequenceEqual(new byte[] { 128, 0, 64, 255 }), "subtract preview did not match render semantics");
+        var oldResident = Environment.GetEnvironmentVariable(NativeMotionResidentPlan.OptInVariable);
+        try
+        {
+            Environment.SetEnvironmentVariable(NativeMotionResidentPlan.OptInVariable, "1");
+            var resident = GpuCompositePlan.Build(snapshot, Array.Empty<MediaAsset>());
+            Require(resident.HasResidentMotion && resident.Layers.Select(l => l.MotionRole)
+                .SequenceEqual(new[] { 1, 1, 2 }), "resident group boundary was flattened");
+            Require(resident.SourcePaths[0].StartsWith(NativeMotionResidentPlan.ChildPrefix) &&
+                resident.SourcePaths[^1].StartsWith(NativeMotionResidentPlan.ParentPrefix),
+                "native bindings lost group roles");
+            var shifted = snapshot with { DurationSeconds = 5, Clips = new[] {
+                snapshot.Clips.Single() with { Start = 1, SourceIn = 1, Duration = 2 } } };
+            var trimmed = GpuCompositePlan.Build(shifted, Array.Empty<MediaAsset>());
+            Require(trimmed.Evaluate(.5).Times.All(t => t < 0) &&
+                trimmed.Evaluate(1.5).Times.All(t => t >= 0) &&
+                trimmed.Evaluate(3).Times.All(t => t < 0), "resident trim leaked child outside group");
+            var originalFrame = resident.Evaluate(1.5);
+            var trimmedFrame = trimmed.Evaluate(1.5);
+            Require(originalFrame.Layers[1].Transform == trimmedFrame.Layers[1].Transform &&
+                originalFrame.Layers[1].Colour == trimmedFrame.Layers[1].Colour,
+                "resident trim restarted authored child transform or opacity");
+            Require(!NativeMotionResidentPlan.Root(shifted, 960, 540).Clips.Any(c => c.NestedSequence is not null),
+                "resident planning surrogate retained recursive video");
+        }
+        finally { Environment.SetEnvironmentVariable(NativeMotionResidentPlan.OptInVariable, oldResident); }
         Console.WriteLine("PASS advanced motion composition contracts");
     }
 }

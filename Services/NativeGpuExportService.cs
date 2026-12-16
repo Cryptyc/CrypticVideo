@@ -565,7 +565,8 @@ internal static class NativeGpuExportService
                 throw new IOException("Native delivery exceeds the reserved parity scratch budget.");
             // WIC converts PNGs to BGRA8. Reject high-precision originals
             // even when a still's captured colour metadata was absent.
-            foreach (var still in admission.Clips.Where(c => !c.IsAudio &&
+            var stillInputs = resident ? TimelineNestedGraph.LeafInputs(sequence) : admission.Clips;
+            foreach (var still in stillInputs.Where(c => !c.IsAudio &&
                          c.IsStillImage && !c.IsAdjustmentLayer)
                      .Select(c => c.SourcePath).Distinct(StringComparer.OrdinalIgnoreCase))
             {
