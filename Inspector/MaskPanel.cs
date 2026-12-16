@@ -88,7 +88,7 @@ internal sealed class MaskPanel : UserControl
         _rotoscopeSubject=new Button {Content="AI polygon roto (up to 120 s)"};
         _rotoscopeSubject.Click+=async (_,_)=>await _host.RotoscopeSubjectAsync();
         root.Children.Add(_rotoscopeSubject);
-        _denseSubject=new Button {Content="AI soft alpha matte (software)"};
+        _denseSubject=new Button {Content="AI soft alpha matte"};
         _denseSubject.Click+=async (_,_)=>await _host.DenseSubjectAsync();
         root.Children.Add(_denseSubject);
         _picker = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
@@ -346,7 +346,7 @@ internal sealed class MaskPanel : UserControl
         if(chosen.DenseMatte is { } matte)
         {
             _settings.Children.Add(new TextBlock {
-                Text=$"{DenseSubjectCodec.Count(matte)} soft-alpha samples · 320 × 320 · software rendering. "+
+                Text=$"{DenseSubjectCodec.Count(matte)} soft-alpha samples · 320 × 320 · native GPU with software fallback. "+
                     "Use another polygon mask to refine coverage. Reanalyse to replace the AI matte.",
                 TextWrapping=TextWrapping.Wrap,FontSize=11 });
             return;

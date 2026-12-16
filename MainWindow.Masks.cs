@@ -240,7 +240,7 @@ public partial class MainWindow
                 CommitEdit();
                 QueueEffectRefresh(clip);
                 SetStatus(mask.DenseMatte is { } matte
-                    ? $"Dense subject matte: {DenseSubjectCodec.Count(matte)} soft-alpha samples. Software compositing."
+                    ? $"Dense subject matte: {DenseSubjectCodec.Count(matte)} soft-alpha samples. Native GPU when supported."
                     : $"Subject isolated: {mask.RingCount} contour(s), {mask.PolygonVertices!.Count} editable vertices, "+
                     $"{mask.PolygonKeys?.Count??0} animation keys. Refine or track the mask.");
             }

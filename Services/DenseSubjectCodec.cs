@@ -114,6 +114,14 @@ internal static class DenseSubjectCodec
             if(i!=j && _phase>0 && _phase<1 && _entries[j].Motion is { } motion)
                 _warped=motion.Warp(_a,_b,_phase);
         }
+        // Preserve linear interpolation to 16 bits before GPU bilinear sampling.
+        internal void CopyPlane16(Span<ushort> destination)
+        {
+            if(destination.Length!=Pixels || _i<0)throw new ArgumentException("Unprepared dense alpha plane.");
+            for(int i=0;i<Pixels;i++)
+                destination[i]=(ushort)Math.Clamp((int)Math.Round(257*(_warped is { } p?p[i]:
+                    _a[i]*(1-_phase)+_b[i]*_phase)),0,65535);
+        }
         internal float Coverage(double u,double v)
         {
             double x=Math.Clamp(u*Side-.5,0,Side-1),y=Math.Clamp(v*Side-.5,0,Side-1);

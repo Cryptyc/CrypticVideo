@@ -23,6 +23,19 @@ GPU admission is cooperative, not a hard VRAM cap or isolated process watchdog.
 
 ## Qualification still required
 Run PlaybackEffectsChecks and actual Windows CPU/DirectML inference and preview/export
-parity tests. Native GPU dense-mask compositing and fully GPU-resident alpha warping remain
-unimplemented (software fallback). Interactive prompts/identity tracking, high-resolution
+parity tests. Fully GPU-resident alpha warping remains unimplemented. Interactive prompts/identity tracking, high-resolution
 matting, arbitrary-length analysis and confidence overlays remain future work.
+
+## Native dense-alpha compositing
+The optional native DLL now exports cv_composite_render_dense (additive ABI 31).
+Rebuild it with -p:BuildNativeGpuDecoder=true. The existing preview/delivery worker
+samples the embedded matte at the original clip clock, expands to R16_UNORM, and
+uploads a bounded array of up to 48 planes (9.375 MiB maximum texture storage).
+The native shader applies visibility, effects coverage, inversion and ordered mask
+combination using the same mask group logic. The source-space delivery pass handles
+HDR on the unified delivery backend. Legacy HDR and unsupported native graphs retain
+software fallback. Dense-containing stages are stamped per submission to prevent stale
+prefix/scrub results; dense geometry bypasses the analytic mask raster cache. The array
+is reused while active and released during idle trim. CPU temporal alpha reconstruction
+is intentionally unchanged. Native GPU warping and actual Windows pixel qualification
+remain outstanding. Managed and native smoke contracts were added but not executed here.

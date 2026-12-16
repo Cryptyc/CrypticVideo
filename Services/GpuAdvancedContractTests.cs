@@ -108,6 +108,21 @@ internal static class GpuAdvancedContractTests
             "each HDR delivery plane must independently pass ten-bit fidelity");
 
         var adjustment = Adjustment();
+        using(var writer=new DenseSubjectCodec.Writer())
+        {
+            writer.Add(0,Enumerable.Repeat((byte)0,DenseSubjectCodec.Pixels).ToArray());
+            writer.Add(2,Enumerable.Repeat((byte)255,DenseSubjectCodec.Pixels).ToArray());
+            var dense=adjustment with { Effects=adjustment.Effects with { Masks=new[]{
+                new ClipMask("dense",ClipMaskShape.DenseSubject,Feather:0,DenseMatte:writer.Finish()) } } };
+            var evaluated=GpuCompositePlan.Build(Sequence(dense),Array.Empty<MediaAsset>()).Evaluate(1);
+            var payload=GpuDenseMaskFrame.Get(evaluated.Layers,evaluated.Times);
+            Require(payload?.Count==1 && evaluated.Layers[0].MaskBank[0].X==4 &&
+                payload.Pack().All(v=>v==32768),"Dense alpha plan packing and 16-bit interpolation.");
+            bool rejected=false;
+            try { GpuDenseMaskFrame.Get(evaluated.Layers.ToArray(),evaluated.Times); }
+            catch(InvalidOperationException){rejected=true;}
+            Require(rejected,"Copied native constants cannot silently lose dense alpha.");
+        }
         var graph = GpuCompositePlan.Build(Sequence(adjustment),
             Array.Empty<MediaAsset>());
         Require(graph.Layers.Count == 1 &&

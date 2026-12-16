@@ -460,8 +460,6 @@ internal sealed class GpuCompositePlan
 
             var activeMasks = fx.Masks?.Where(m => m.Enabled).ToArray() ??
                 Array.Empty<ClipMask>();
-            if(activeMasks.Any(m=>m.DenseMatte is not null))
-                throw new NotSupportedException("Dense AI matte requires software compositing.");
             if (activeMasks.Length > ClipMask.MaxPerClip || activeMasks.Any(m =>
                 m.LegacyFeather ||
                 !ClipMask.IsValid(m, clip.FullMaskDuration) ||
@@ -858,6 +856,7 @@ internal sealed class GpuCompositePlan
                 ci<SequenceTimecode.FrameAt(l.Clip.Start+l.Clip.Duration,cr));
         var times = new double[Layers.Count];
         var output = new GpuLayerConstants[Layers.Count];
+        var densePlanes=new List<GpuDenseMaskFrame.Plane>();
         for (var i = 0; i < Layers.Count; i++)
         {
             var l = Layers[i];
@@ -1123,7 +1122,13 @@ internal sealed class GpuCompositePlan
                 param.MaskBank[offset+4+maskIndex] = new Vector4((float)position.X,(float)position.Y,
                     (float)item.Width,(float)item.Height);
                 var first = offset+8+maskIndex*GpuLayerConstants.MaskVertexBudget;
-                if (item.Shape == ClipMaskShape.Polygon)
+                if(item.DenseMatte is { } dense)
+                {
+                    if(sample!=0)throw new InvalidOperationException("Dense matte shutter sampling is unsupported.");
+                    param.MaskBank[first]=new Vector4(densePlanes.Count,0,0,0);
+                    densePlanes.Add(new(dense,sampleTime));
+                }
+                else if (item.Shape == ClipMaskShape.Polygon)
                 {
                     // Conservative feather-expanded bounds reject pixels
                     // that cannot contribute without evaluating every edge.
@@ -1338,6 +1343,7 @@ internal sealed class GpuCompositePlan
             if(hasPrefix)param.FlowControl.Z=2+prefixDescriptors;
             output[i] = param;
         }
+        GpuDenseMaskFrame.Attach(output,densePlanes);
         return (times, output);
     }
 }

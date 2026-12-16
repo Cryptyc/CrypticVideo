@@ -76,6 +76,8 @@ __declspec(dllimport) int __cdecl cv_composite_open(
     const wchar_t* const*, int, int, int, void**) noexcept;
 __declspec(dllimport) int __cdecl cv_composite_render(
     void*, const double*, const LayerConstants*, int, int*) noexcept;
+__declspec(dllimport) int __cdecl cv_composite_render_dense(
+    void*,const double*,const LayerConstants*,int,const uint16_t*,int,int,int,int*) noexcept;
 __declspec(dllimport) void* __cdecl cv_composite_shared_handle(
     void*, int) noexcept;
 __declspec(dllimport) const wchar_t* __cdecl cv_composite_error(
@@ -1079,6 +1081,30 @@ int wmain(int argc, wchar_t** argv) {
                                 cv_composite_mask_cache_stats(known,&trimmed)!=0 ||
                                 trimmed.rasterBytes!=0 || !render(modified)))result=40;
                         }
+                    }
+                    if(result==0) {
+                        // Same source PTS and constants, different dense payloads.
+                        // The second render must not reuse the first alpha.
+                        LayerConstants dense=neutral;
+                        dense.additional={};dense.operation.z=1;
+                        dense.maskBank[0]={4,0,0,1};dense.maskBank[8]={0,0,0,0};
+                        std::vector<uint16_t> alpha(320*320,0);
+                        std::vector<unsigned char> black(bgra.size()),visible(bgra.size()),half(bgra.size());
+                        auto renderDense=[&](std::vector<unsigned char>& pixels) {
+                            int active=0;
+                            return cv_composite_render_dense(known,sourceTime,&dense,1,alpha.data(),
+                                1,static_cast<int>(alpha.size()),0,&active)==0 && active==1 &&
+                                cv_composite_capture(known,0,pixels.data(),static_cast<int>(pixels.size()))==0;
+                        };
+                        bool pass=renderDense(black);
+                        std::fill(alpha.begin(),alpha.end(),65535);
+                        pass=pass && renderDense(visible) && visible!=black;
+                        std::fill(alpha.begin(),alpha.end(),32768);
+                        pass=pass && renderDense(half) && half!=black && half!=visible;
+                        std::fill(alpha.begin(),alpha.end(),65535);
+                        dense.maskBank[0].w=-1;
+                        pass=pass && renderDense(bgra) && bgra==black;
+                        if(!pass) {std::fputs("Dense alpha upload/cache/inversion regression.\n",stderr);result=44;}
                     }
                     if(result==0) {
                         LayerConstants rings=neutral;

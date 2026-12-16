@@ -321,8 +321,18 @@ internal sealed class NativeGpuCompositor : IDisposable
         using var nativeFrame=GpuWorkloadAdmission.Shared.EnterNativeFrame();
         using var times = new PinnedArray<double>(sourceTimes);
         using var constants = new PinnedArray<GpuLayerConstants>(layers);
-        var status = _api.Render(_handle, times.Pointer, constants.Pointer,
-            slot, out activeLayers);
+        var dense=GpuDenseMaskFrame.Get(layers,sourceTimes);
+        int status;
+        if(dense is null)
+            status=_api.Render(_handle,times.Pointer,constants.Pointer,slot,out activeLayers);
+        else
+        {
+            _api.RequireDenseMasks();
+            var planes=dense.Pack();
+            using var pinned=new PinnedArray<ushort>(planes);
+            status=_api.RenderDense(_handle,times.Pointer,constants.Pointer,layers.Length,
+                pinned.Pointer,dense.Count,planes.Length,slot,out activeLayers);
+        }
         if (status == 1) return FrameStatus.Busy;
         if (status != 0)
             throw new InvalidOperationException(
@@ -548,6 +558,20 @@ internal sealed class NativeGpuCompositor : IDisposable
         private delegate int HdrValidateDelegate(IntPtr handle);
         private readonly HdrValidateDelegate? _hdrValidate;
         private readonly FrameDelegate _frame;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int DenseFrameDelegate(IntPtr handle,IntPtr times,IntPtr parameters,int stages,
+            IntPtr alpha,int slices,int samples,int slot,out int active);
+        private readonly DenseFrameDelegate? _denseFrame;
+        internal void RequireDenseMasks()
+        {
+            if(_denseFrame is null)throw new NotSupportedException("Rebuild the native GPU DLL for dense AI masks.");
+        }
+        internal int RenderDense(IntPtr handle,IntPtr times,IntPtr parameters,int stages,
+            IntPtr alpha,int slices,int samples,int slot,out int active)
+        {
+            RequireDenseMasks();
+            return _denseFrame!(handle,times,parameters,stages,alpha,slices,samples,slot,out active);
+        }
         private readonly DiscardDelegate _discard;
         private readonly CaptureDelegate _capture;
         private readonly CaptureDelegate? _captureForPngTest;
@@ -805,6 +829,8 @@ internal sealed class NativeGpuCompositor : IDisposable
             if(NativeLibrary.TryGetExport(dll,"cv_composite_hdr_display_policy",out var hdrDisplayPolicy))
                 _hdrDisplayPolicy=Marshal.GetDelegateForFunctionPointer<HdrDisplayPolicyDelegate>(hdrDisplayPolicy);
             _frame = Get<FrameDelegate>("cv_composite_render");
+            if(NativeLibrary.TryGetExport(dll,"cv_composite_render_dense",out var denseFrame))
+                _denseFrame=Marshal.GetDelegateForFunctionPointer<DenseFrameDelegate>(denseFrame);
             _discard = Get<DiscardDelegate>("cv_composite_discard");
             _capture = Get<CaptureDelegate>("cv_composite_capture");
             if (NativeLibrary.TryGetExport(dll, "cv_composite_capture_for_png_test", out var captureForPng))
