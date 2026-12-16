@@ -14,8 +14,17 @@ internal sealed class OpticalReversePreparation : IAsyncDisposable
     internal const int InlineFrames=4;
     private const long MaximumSpoolBytes=64L*1024*1024*1024;
     private const long FreeSpaceReserve=256L*1024*1024;
+    // Serialize staging writers, not consumers of completed intermediates.
+    // Retained output bytes remain reserved until the owning render retires.
+    private static readonly SemaphoreSlim SpoolWriter = new(1,1);
+    private static readonly object SpoolGate = new();
+    private static long _reservedBytes;
     private string? _folder;
     private long _budget;
+    private bool _ownsWriter;
+    internal static long ReservedSpoolBytes { get { lock(SpoolGate) return _reservedBytes; } }
+    internal static long AvailableSpoolBudget(long reserved,long freeBytes) =>
+        Math.Max(0,Math.Min(MaximumSpoolBytes-reserved,freeBytes-FreeSpaceReserve));
     internal RenderSequence Sequence {get;private set;}
     internal bool Changed=>_folder is not null;
     private OpticalReversePreparation(RenderSequence sequence)=>Sequence=sequence;
@@ -40,9 +49,11 @@ internal sealed class OpticalReversePreparation : IAsyncDisposable
         try
         {
             lease.Sequence=await lease.PrepareSequenceAsync(sequence,preview,token,0).ConfigureAwait(false);
+            lease.RetainCompletedBytes();
             return lease;
         }
         catch {await lease.DisposeAsync().ConfigureAwait(false);throw;}
+        finally {lease.ReleaseWriter();}
     }
     private async Task<RenderSequence> PrepareSequenceAsync(RenderSequence sequence,bool preview,CancellationToken token,int depth)
     {
@@ -54,7 +65,10 @@ internal sealed class OpticalReversePreparation : IAsyncDisposable
             token.ThrowIfCancellationRequested();
             var next=clip;
             if(clip.NestedSequence is {} nested)
-                next=next with {NestedSequence=await PrepareSequenceAsync(nested,preview,token,depth+1).ConfigureAwait(false)};
+            {
+                var prepared=await PrepareSequenceAsync(nested,preview,token,depth+1).ConfigureAwait(false);
+                if(!ReferenceEquals(prepared,nested))next=next with {NestedSequence=prepared};
+            }
             if(NeedsHighPrecision(next) || (TimeRemapFilterBuilder.NeedsOpticalReverse(next) &&
                 SequenceTimecode.LastExclusive(next.Duration,sequence.FrameRate)>InlineFrames))
             {
@@ -66,26 +80,59 @@ internal sealed class OpticalReversePreparation : IAsyncDisposable
         }
         return changed?sequence with {Clips=clips.ToArray()}:sequence;
     }
-    private string NewClipFolder()
+    private async Task<string> NewClipFolderAsync(CancellationToken token)
     {
         if(_folder is null)
         {
-            _folder=Path.Combine(Path.GetTempPath(),"cv-optical-reverse-"+Guid.NewGuid().ToString("N"));
+            await SpoolWriter.WaitAsync(token).ConfigureAwait(false);
+            _ownsWriter=true;
+            string root=Path.GetTempPath();
+            lock(SpoolGate)
+            {
+                long available=AvailableSpoolBudget(_reservedBytes,
+                    new DriveInfo(Path.GetPathRoot(root)!).AvailableFreeSpace);
+                if(available<16*1024*1024)
+                    throw new IOException("Insufficient shared disk budget for optical flow staging.");
+                _budget=available;
+                _reservedBytes+=_budget;
+            }
+            _folder=Path.Combine(root,"cv-optical-reverse-"+Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(_folder);
-            _budget=Math.Min(MaximumSpoolBytes,new DriveInfo(Path.GetPathRoot(_folder)!).AvailableFreeSpace-FreeSpaceReserve);
-            if(_budget<16*1024*1024)throw new IOException("Insufficient disk space for bounded optical reverse.");
         }
+        token.ThrowIfCancellationRequested();
         string folder=Path.Combine(_folder,Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(folder);return folder;
+    }
+    private long StagedBytes()
+    {
+        if(_folder is null)return 0;
+        long bytes=0;
+        foreach(string path in Directory.EnumerateFiles(_folder,"*",SearchOption.AllDirectories))
+            bytes=checked(bytes+new FileInfo(path).Length);
+        return bytes;
     }
     private void CheckDisk()
     {
         if(_folder is null)return;
-        long bytes=0;
-        foreach(string path in Directory.EnumerateFiles(_folder,"*",SearchOption.AllDirectories))
-            bytes=checked(bytes+new FileInfo(path).Length);
-        if(bytes>_budget || new DriveInfo(Path.GetPathRoot(_folder)!).AvailableFreeSpace<FreeSpaceReserve)
-            throw new IOException("Optical reverse staging exceeded its disk budget.");
+        if(StagedBytes()>_budget || new DriveInfo(Path.GetPathRoot(_folder)!).AvailableFreeSpace<FreeSpaceReserve)
+            throw new IOException("Optical flow staging exceeded its reserved disk budget.");
+    }
+    private void RetainCompletedBytes()
+    {
+        if(_folder is null)return;
+        CheckDisk();
+        long retained=StagedBytes();
+        lock(SpoolGate)
+        {
+            _reservedBytes-=_budget-retained;
+            _budget=retained;
+        }
+    }
+    private void ReleaseWriter()
+    {
+        if(!_ownsWriter)return;
+        _ownsWriter=false;
+        SpoolWriter.Release();
     }
     private static ProcessStartInfo Tool(string tool,params string[] args)
     {
@@ -140,7 +187,7 @@ internal sealed class OpticalReversePreparation : IAsyncDisposable
         if(clip.ColourInfo is { BitDepth:>8 } && !pixels.EndsWith("le",StringComparison.Ordinal))
             throw new NotSupportedException("Optical reverse proxy does not preserve source precision.");
         int chunk=ChunkFrames(media.Width,media.Height,pixels.EndsWith("le",StringComparison.Ordinal)?8:4);
-        string folder=NewClipFolder();
+        string folder=await NewClipFolderAsync(token).ConfigureAwait(false);
         long count=SequenceTimecode.LastExclusive(clip.Duration,rate);
         var (seek,span)=TimeRemapFilterBuilder.InputSpan(clip,rate.Value);
         string tb=rate.Denominator+"/"+rate.Numerator;
@@ -235,12 +282,22 @@ internal sealed class OpticalReversePreparation : IAsyncDisposable
     }
     public ValueTask DisposeAsync()
     {
+        // A failed deletion must not advertise its occupied bytes as free
+        // to another preparation. Keep the reservation and allow a retry.
         if(_folder is not null)
         {
-            try {Directory.Delete(_folder,true);}
+            try {if(Directory.Exists(_folder))Directory.Delete(_folder,true);}
             catch(Exception ex) when(ex is IOException or UnauthorizedAccessException)
-            {DiagnosticsLog.LogIgnored("Optical reverse temporary cleanup",ex);}
+            {
+                DiagnosticsLog.LogIgnored("Optical reverse temporary cleanup",ex);
+                return ValueTask.CompletedTask;
+            }
             _folder=null;
+        }
+        lock(SpoolGate)
+        {
+            _reservedBytes-=_budget;
+            _budget=0;
         }
         return ValueTask.CompletedTask;
     }
