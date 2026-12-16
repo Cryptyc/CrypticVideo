@@ -51,6 +51,7 @@ using Microsoft::WRL::ComPtr;
 #include "GpuExportEncoder.h"
 #include "GpuScopes.h"
 #include "GpuOpticalFlow.h"
+#include "GpuVectorRaster.h"
 
 extern "C" {
 int __cdecl cv_gpu_open_compositor(const wchar_t*, int, int, void**) noexcept;
@@ -1707,6 +1708,25 @@ class Compositor {
             }
         } apartment;
 
+        // Optional vector recipe is part of the exact leased PNG file. If
+        // unsupported or a driver rejects Direct2D, keep the established WIC
+        // upload path; native delivery still compares against software pixels.
+        if(cvgraphics::Enabled()) {
+            try {
+                auto recipe=cvgraphics::ReadRecipe(path);
+                if(!recipe.empty()) {
+                    const auto w=static_cast<UINT>(source.exportWidth?source.exportWidth:_width);
+                    const auto h=static_cast<UINT>(source.exportHeight?source.exportHeight:_height);
+                    CheckNewScratchBytes(uint64_t(w)*h*12);
+                    auto texture=cvgraphics::Render(_device.Get(),_context.Get(),recipe,w,h);
+                    ComPtr<ID3D11ShaderResourceView> view;
+                    Check(_device->CreateShaderResourceView(texture.Get(),nullptr,&view),
+                        "Cannot sample native vector graphics");
+                    source.texture=std::move(texture);source.view=std::move(view);
+                    return;
+                }
+            } catch(...) { /* optional GPU artwork: ordinary PNG remains authoritative */ }
+        }
         ComPtr<IWICImagingFactory> factory;
         Check(CoCreateInstance(CLSID_WICImagingFactory,nullptr,
             CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory)),

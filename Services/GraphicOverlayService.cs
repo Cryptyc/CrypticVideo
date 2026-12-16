@@ -49,7 +49,7 @@ internal static class GraphicOverlayService
             throw new InvalidOperationException("Animated compositions must use their render sequence, not a still.");
         // Keep historic cache keys for the original 16:9 raster.
         var recipe = (width == CanvasWidth && height == CanvasHeight
-            ? "titles-1920x1080-v5|" : $"titles-{width}x{height}-v5|") +
+            ? "titles-1920x1080-v6|" : $"titles-{width}x{height}-v6|") +
             JsonSerializer.Serialize(title with { Composition = null });
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(recipe)))
             .ToLowerInvariant();
@@ -66,12 +66,14 @@ internal static class GraphicOverlayService
             {
                 if (surface is null)
                     throw new InvalidOperationException("Could not allocate transparent title artwork.");
-                PaintTitle(surface.Canvas, title, width, height);
+                var vectors = title.ShapedTypography && title.RasterMask is null
+                    ? new MotionVectorRecipe(width, height) : null;
+                PaintTitle(surface.Canvas, title, width, height, vectors: vectors);
                 using var image = surface.Snapshot();
                 using var data = image.Encode(SKEncodedImageFormat.Png, 100) ??
                     throw new InvalidOperationException("Could not encode title artwork.");
                 using var stream = File.Create(temporary);
-                data.SaveTo(stream);
+                if (vectors is null || !vectors.WritePng(stream, data.ToArray())) data.SaveTo(stream);
             }
             try { File.Move(temporary, path); }
             catch (IOException) when (File.Exists(path))
@@ -309,7 +311,7 @@ internal static class GraphicOverlayService
     }
 
     private static void PaintTitle(SKCanvas canvas, TitleGraphic title,
-        int canvasWidth, int canvasHeight, bool clear = true)
+        int canvasWidth, int canvasHeight, bool clear = true, MotionVectorRecipe? vectors = null)
     {
         if (clear) canvas.Clear(SKColors.Transparent);
         canvas.Save();
@@ -324,12 +326,13 @@ internal static class GraphicOverlayService
                 else path.AddRect(rect);
                 canvas.ClipPath(path, mask.Invert ? SKClipOperation.Difference : SKClipOperation.Intersect, true);
             }
-            PaintTitleCore(canvas, title, canvasWidth, canvasHeight);
+            PaintTitleCore(canvas, title, canvasWidth, canvasHeight, vectors);
         }
         finally { canvas.Restore(); }
     }
 
-    private static void PaintTitleCore(SKCanvas canvas, TitleGraphic title, int canvasWidth, int canvasHeight)
+    private static void PaintTitleCore(SKCanvas canvas, TitleGraphic title, int canvasWidth, int canvasHeight,
+        MotionVectorRecipe? vectors)
     {
         // Layout constants were authored for 1920x1080. Vertical anchors are
         // measured from the nearest edge; shapes keep their offset from centre.
@@ -351,7 +354,7 @@ internal static class GraphicOverlayService
         canvas.Save();
         canvas.Translate((canvasWidth - CanvasWidth) / 2f, (canvasHeight - CanvasHeight) / 2f);
         foreach (var shape in title.Shapes ?? Array.Empty<MotionShape>())
-            PaintShape(canvas, shape);
+            PaintShape(canvas, shape, vectors);
         canvas.Restore();
 
         float bottomInset = canvasHeight - CanvasHeight;
@@ -414,11 +417,20 @@ internal static class GraphicOverlayService
             var top = baseline - (float)title.FontSize - 28;
             var bottom = baseline + (lines.Length - 1) * lineHeight + 44;
             using var panel = new SKPaint { Color = Color(title.PanelColor), IsAntialias = true };
-            canvas.DrawRoundRect(new SKRect(130, top, canvasWidth - 130,
-                Math.Min(canvasHeight - 40, bottom)), 22, 22, panel);
+            var panelRect = new SKRect(130, top, canvasWidth - 130, Math.Min(canvasHeight - 40, bottom));
+            canvas.DrawRoundRect(panelRect, 22, 22, panel);
             using var accent = new SKPaint { Color = Color(title.Color), IsAntialias = true };
-            canvas.DrawRect(new SKRect(130, top, 144,
-                Math.Min(canvasHeight - 40, bottom)), accent);
+            var accentRect = new SKRect(130, top, 144, Math.Min(canvasHeight - 40, bottom));
+            canvas.DrawRect(accentRect, accent);
+            if (vectors is not null)
+            {
+                using var panelPath = new SKPath();
+                panelPath.AddRoundRect(panelRect, 22, 22);
+                vectors.Add(panelPath, panel, canvas.TotalMatrix);
+                using var accentPath = new SKPath();
+                accentPath.AddRect(accentRect);
+                vectors.Add(accentPath, accent, canvas.TotalMatrix);
+            }
         }
 
         if (title.SuppressText) return;
@@ -461,6 +473,7 @@ internal static class GraphicOverlayService
                 var shaped = Shape(line);
                 var glyphs = new List<ushort>();
                 var points = new List<SKPoint>();
+                var whitespace = new List<bool>();
                 var visualCluster = -1;
                 uint? previous = null;
                 for (var j = 0; j < shaped.Codepoints.Length; j++)
@@ -470,6 +483,7 @@ internal static class GraphicOverlayService
                     if (title.TextUnit != MotionTextUnit.Whole &&
                         (cluster >= logical.Length || logical[(int)cluster] != title.TextUnitIndex)) continue;
                     glyphs.Add((ushort)shaped.Codepoints[j]);
+                    whitespace.Add(cluster < logical.Length && logical[(int)cluster] < 0);
                     points.Add(new SKPoint(shaped.Points[j].X + visualCluster * trackingAmount,
                         shaped.Points[j].Y));
                 }
@@ -483,6 +497,26 @@ internal static class GraphicOverlayService
                     canvas.DrawText(blob, x + (float)title.ShadowX, y + (float)title.ShadowY, shadowPaint);
                 if (title.OutlineWidth > 0) canvas.DrawText(blob, x, y, outlinePaint);
                 canvas.DrawText(blob, x, y, textPaint);
+                if (vectors is not null)
+                {
+                    using var outline = new SKPath();
+                    for (var j = 0; j < glyphs.Count; j++)
+                    {
+                        if (whitespace[j]) continue;
+                        using var glyphPath = font.GetGlyphPath(glyphs[j]);
+                        if (glyphPath is null || glyphPath.IsEmpty)
+                        { vectors.Reject(); break; } // colour/bitmap-only glyph: use PNG
+                        outline.AddPath(glyphPath, x + points[j].X, y + points[j].Y);
+                    }
+                    if (shadowPaint.Color.Alpha > 0)
+                    {
+                        using var shadow = new SKPath(outline);
+                        shadow.Offset((float)title.ShadowX, (float)title.ShadowY);
+                        vectors.Add(shadow, shadowPaint, canvas.TotalMatrix, (float)title.ShadowBlur);
+                    }
+                    if (title.OutlineWidth > 0) vectors.Add(outline, outlinePaint, canvas.TotalMatrix);
+                    vectors.Add(outline, textPaint, canvas.TotalMatrix);
+                }
             }
             return;
         }
@@ -593,7 +627,7 @@ internal static class GraphicOverlayService
         }
     }
 
-    private static void PaintShape(SKCanvas canvas, MotionShape shape)
+    private static void PaintShape(SKCanvas canvas, MotionShape shape, MotionVectorRecipe? vectors = null)
     {
         canvas.Save();
         try
@@ -622,6 +656,24 @@ internal static class GraphicOverlayService
                     case MotionShapeKind.Line:
                         canvas.DrawLine(rect.Left, 0, rect.Right, 0, paint);
                         break;
+                }
+                if (vectors is not null)
+                {
+                    using var path = new SKPath();
+                    switch (shape.Kind)
+                    {
+                        case MotionShapeKind.Rectangle:
+                            path.AddRoundRect(rect, (float)shape.CornerRadius, (float)shape.CornerRadius);
+                            break;
+                        case MotionShapeKind.Ellipse:
+                            path.AddOval(rect);
+                            break;
+                        case MotionShapeKind.Line:
+                            path.MoveTo(rect.Left, 0);
+                            path.LineTo(rect.Right, 0);
+                            break;
+                    }
+                    vectors.Add(path, paint, canvas.TotalMatrix);
                 }
             }
             if (shape.Kind != MotionShapeKind.Line && fill.Color.Alpha > 0)
