@@ -163,7 +163,7 @@ internal sealed class MotionTextLayout : IDisposable
         }
         // Standard level reversal, also usable for portable model checks.
         logical = Enumerable.Range(0, levels.Length).ToArray();
-        var lowestOdd = levels.Where(l => (l & 1) != 0).Select(l => (int)l).DefaultIfEmpty(32).Min();
+        var lowestOdd = levels.Where(l => (l & 1) != 0).Select(l => (int)l).DefaultIfEmpty(127).Min();
         for (var level = (int)levels.Max(); level >= lowestOdd; level--)
         {
             for (var i = 0; i < levels.Length;)

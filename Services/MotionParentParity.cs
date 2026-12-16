@@ -101,6 +101,12 @@ internal static class MotionParentParity
         }
         catch(OperationCanceledException) when(!token.IsCancellationRequested)
         { throw new TimeoutException("Final parent parity timed out."); }
-        finally { File.Delete(reference); File.Delete(staged); }
+        finally
+        {
+            foreach(var path in new[]{reference,staged})
+                try { File.Delete(path); }
+                catch(IOException ex) { DiagnosticsLog.LogIgnored("Motion parent proof cleanup",ex); }
+                catch(UnauthorizedAccessException ex) { DiagnosticsLog.LogIgnored("Motion parent proof cleanup",ex); }
+        }
     }
 }

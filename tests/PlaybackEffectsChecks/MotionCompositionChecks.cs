@@ -111,6 +111,30 @@ internal static class MotionCompositionChecks
         var hiddenFrame = await Render(hiddenScene, 1);
         Require(hiddenFrame.Where((_, i) => i % 4 != 3).All(v => v <= 3),
             "hidden grouped title left pixels or unconnected FFmpeg output");
+        // A final-parent proof must reject a changed parent even though
+        // the child artwork is identical. Run without any native hardware.
+        var proofDirectory=Path.Combine(Path.GetTempPath(),"cv-motion-parent-test-"+Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(proofDirectory);
+        var oldFfmpegDirectory=Environment.GetEnvironmentVariable("CRYPTICVIDEO_FFMPEG_DIR");
+        try
+        {
+            Environment.SetEnvironmentVariable("CRYPTICVIDEO_FFMPEG_DIR",Path.GetDirectoryName(Path.GetFullPath(ffmpeg)));
+            using var proofTimeout=new CancellationTokenSource(TimeSpan.FromMinutes(2));
+            await MotionParentParity.ValidateAsync(sequence,sequence,settings,proofDirectory,proofTimeout.Token);
+            var changedParent=sequence.Clips.Single();
+            var changedScene=sequence with { Clips=new[]{changedParent with
+                { Effects=changedParent.Effects with { Opacity=.25 } }} };
+            bool rejected=false;
+            try { await MotionParentParity.ValidateAsync(sequence,changedScene,settings,proofDirectory,proofTimeout.Token); }
+            catch(InvalidDataException) { rejected=true; }
+            Require(rejected,"final-parent proof accepted a changed parent");
+            Require(!Directory.EnumerateFiles(proofDirectory).Any(),"parent parity leaked scratch files");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("CRYPTICVIDEO_FFMPEG_DIR",oldFfmpegDirectory);
+            Directory.Delete(proofDirectory,true);
+        }
         Console.WriteLine($"Motion graphics software pixel checks: {timer.Elapsed.TotalMilliseconds:0} ms");
         if (!native) return;
         Require(NativeGpuDecoder.IsInstalled, "Windows rebuilt native runtime is required");
@@ -118,7 +142,7 @@ internal static class MotionCompositionChecks
             "CRYPTICVIDEO_EXPERIMENTAL_NATIVE_VECTOR_RASTER", "CRYPTICVIDEO_REQUIRE_NATIVE_VECTOR_RASTER",
             NativeMotionCompositionPreparation.OptInVariable, NativeMotionResidentPlan.OptInVariable,
             NativeGpuExportService.OptInVariable, NativeGpuExportService.HdrOptInVariable,
-            "CRYPTICVIDEO_FFMPEG_DIR" };
+            NativeMotionHdrQualification.OptInVariable, "CRYPTICVIDEO_FFMPEG_DIR" };
         var old = names.Select(Environment.GetEnvironmentVariable).ToArray();
         try
         {
@@ -126,6 +150,7 @@ internal static class MotionCompositionChecks
             Environment.SetEnvironmentVariable(names[^1], Path.GetDirectoryName(Path.GetFullPath(ffmpeg)));
             // First qualify the existing flattened and intermediate routes.
             Environment.SetEnvironmentVariable(NativeMotionResidentPlan.OptInVariable, null);
+            Environment.SetEnvironmentVariable(NativeMotionHdrQualification.OptInVariable,null);
             timer.Restart();
             var plan = GpuCompositePlan.Build(sequence, Array.Empty<MediaAsset>());
             using (var renderer = NativeGpuCompositor.Open(plan, width, height))
@@ -225,6 +250,17 @@ internal static class MotionCompositionChecks
                         try { _ = GpuCompositePlan.BuildHdrMonitor(scene, Array.Empty<MediaAsset>(), width, height); }
                         catch (NotSupportedException) { refused = true; }
                         Require(refused, "unqualified resident HDR confidence monitor was admitted");
+                        Environment.SetEnvironmentVariable(NativeMotionHdrQualification.OptInVariable,"1");
+                        try
+                        {
+                            var monitor=GpuCompositePlan.BuildHdrMonitor(scene,Array.Empty<MediaAsset>(),width,height);
+                            using var qualified=NativeGpuCompositor.OpenHdrMonitor(monitor,width,height,exportTimeout.Token);
+                            var evaluated=monitor.Evaluate(1);
+                            Require(qualified.Render(evaluated.Times,evaluated.Layers,0,out _)==NativeGpuCompositor.FrameStatus.Presented,
+                                "qualified HDR monitor failed to render");
+                            qualified.DiscardFrame(0);
+                        }
+                        finally { Environment.SetEnvironmentVariable(NativeMotionHdrQualification.OptInVariable,null); }
                         var deliveryPlan = GpuCompositePlan.Build(scene, Array.Empty<MediaAsset>(),
                             nativeHdr: true, exactFramePlayback: true, deliveryCanvas: true,
                             deliveryWidth: width, deliveryHeight: height);
@@ -482,6 +518,44 @@ internal static class MotionCompositionChecks
         Require(styled.ShapedTypography && styled.Composition == reordered.Composition &&
             styled.Shapes == reordered.Shapes && styled.Layout == reordered.Layout,
             "style replaced structural composition metadata");
+        foreach(var canvas in new[]{new SequenceSettings { Width=8192,Height=128 },
+            new SequenceSettings { Width=128,Height=8192 },new SequenceSettings { Width=8192,Height=8192 },
+            new SequenceSettings { Width=3840,Height=2160 }})
+        {
+            var raster=GraphicOverlayService.TitleCanvas(canvas);
+            var logical=GraphicOverlayService.TitleLayoutCanvas(canvas);
+            Require(raster.Width<=GraphicOverlayService.MaximumArtworkDimension &&
+                raster.Height<=GraphicOverlayService.MaximumArtworkDimension &&
+                (long)raster.Width*raster.Height*4*MotionCompositionService.MaxLayers<=GraphicOverlayService.MaximumCompositionRasterBytes &&
+                Math.Abs(raster.Width/(double)raster.Height/logical.Width*logical.Height-1)<.02,
+                "extreme artwork raster exceeded its bound or distorted the canvas");
+        }
+        // Black/white/neutral Rec.2020 code patches independently check
+        // packed DXGI channel ordering and limited-range YUV conversion.
+        foreach(var (word,y,u,v) in new[]{(0xC0000000u,64,512,512),(0xFFFFFFFFu,940,512,512),
+            (0xC00003FFu,294,387,960),(0xFFF00000u,116,960,476)})
+        {
+            var packed=new byte[16];
+            for(int i=0;i<4;i++)System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(packed.AsSpan(i*4),word);
+            var yuv=new byte[12];
+            NativeMotionHdrQualification.ConvertToYuv420(packed,yuv,2,2);
+            int Code(int at)=>System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(yuv.AsSpan(at,2));
+            Require(Enumerable.Range(0,4).All(i=>Math.Abs(Code(i*2)-y)<=1) &&
+                Math.Abs(Code(8)-u)<=1 && Math.Abs(Code(10)-v)<=1,"HDR packed signal conversion mismatch");
+        }
+        // A child entrance lasting 1s is retained from source .6s to .9s.
+        // Its witness must lie in the retained interval, not at .5s.
+        var witnessParent=snapshot.Clips.Single();
+        var witnessChild=witnessParent.NestedSequence!;
+        witnessChild=witnessChild with { Clips=witnessChild.Clips.Select(c=>c with
+            { Start=0,Duration=4,VideoFadeIn=1,VideoFadeOut=0,Keyframes=Array.Empty<ClipKeyframe>() }).ToArray() };
+        var witnessScene=snapshot with { DurationSeconds=4,Clips=new[]{witnessParent with
+            { Start=2,SourceIn=.6,Duration=.3,NestedSequence=witnessChild }} };
+        Require(NativeMotionResidentPlan.ParityFrames(witnessScene,960,540).Any(f=>f==64 || f==65),
+            "trimmed incoming fade lost its visible midpoint witness");
+        Require(MotionParentParity.Witnesses(witnessScene,960,540).Any(f=>f==64 || f==65),
+            "final-parent proof lost nested visible fade witness");
+        MotionTypographyReferenceChecks.Run();
         var wrapped = "abc אבג   123";
         if (MotionTextLayout.TryResolveIcuLevels(wrapped, 0, 10, out var lineLevels))
             Require(lineLevels.Length==10 && lineLevels[^1]==0,

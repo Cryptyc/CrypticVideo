@@ -217,8 +217,14 @@ internal static class NativeGpuExportService
                 var a = Math.Max(0, localStart);
                 var b = Math.Min(clip.Duration, localStart + length);
                 if(b <= a) return;
-                Around(clip.Start + a);
-                Around(clip.Start + b);
+                // Preserve the ordinary delivery witness budget for
+                // untrimmed fades; clipped fades additionally sample their
+                // retained boundaries where the original clock differs.
+                if(clip.VideoFadeLead>0 || localStart<0 || localStart+length>clip.Duration+1e-8)
+                {
+                    Around(clip.Start+a);
+                    Around(clip.Start+b);
+                }
                 Around(clip.Start + (a+b)/2);
             }
             if (clip.VideoTransition != VideoTransitionKind.None)

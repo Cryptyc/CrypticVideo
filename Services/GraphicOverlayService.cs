@@ -65,10 +65,8 @@ internal static class GraphicOverlayService
         var (layoutWidth,layoutHeight)=TitleLayoutCanvas(settings);
         if (title.Composition is not null)
             throw new InvalidOperationException("Animated compositions must use their render sequence, not a still.");
-        // Keep historic cache keys for the original 16:9 raster.
-        var recipe = (width == CanvasWidth && height == CanvasHeight
-            ? $"titles-1920x1080-v10-{layoutWidth}x{layoutHeight}|" :
-                $"titles-{width}x{height}-v10-{layoutWidth}x{layoutHeight}|") +
+        // Physical raster and logical layout are both part of the identity.
+        var recipe = $"titles-{width}x{height}-v10-{layoutWidth}x{layoutHeight}|" +
             JsonSerializer.Serialize(title with { Composition = null });
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(recipe)))
             .ToLowerInvariant();
