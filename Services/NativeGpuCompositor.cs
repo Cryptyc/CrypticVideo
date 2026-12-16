@@ -125,11 +125,11 @@ internal sealed class NativeGpuCompositor : IDisposable
         _sourcePaths = paths.ToArray();
     }
 
-    internal bool SupportsStillRebinding => _api.SupportsStillRebinding;
+    internal bool SupportsStillRebinding => !_sourcePaths.Any(NativeMotionResidentPlan.IsMarker) && _api.SupportsStillRebinding;
 
     // The render worker applies exactly the source snapshot associated
     // with its evaluated uniforms, never the mutable current UI plan.
-    internal bool SupportsRollingRebinding => _api.SupportsRollingRebinding;
+    internal bool SupportsRollingRebinding => !_sourcePaths.Any(NativeMotionResidentPlan.IsMarker) && _api.SupportsRollingRebinding;
 
     internal sealed class DecoderReservation : IDisposable
     {

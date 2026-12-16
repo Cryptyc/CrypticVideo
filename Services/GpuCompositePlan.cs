@@ -16,7 +16,7 @@ internal sealed record GpuCompositeLayer(RenderClip Clip,
     IReadOnlyList<int[]>? MaskPlans = null, ClipMask? CornerPin = null,
     bool OrderedEffects = false, bool ExactClock = false,
     GpuDeliveryGeometry? DeliveryGeometry = null,int SourceWidth=0,int SourceHeight=0,
-    IReadOnlyDictionary<string,GpuOrderedEffect>? GradeLuts=null);
+    IReadOnlyDictionary<string,GpuOrderedEffect>? GradeLuts=null, int MotionRole = 0);
 
 // All rectangles are origin.xy / size.zw, normalized to their enclosing
 // raster. Dedicated source textures contain only the visible fitted image.
@@ -118,6 +118,7 @@ internal sealed class GpuCompositePlan
     public bool PreparedByFfmpeg { get; }
     internal bool ExactFramePlayback { get; }
     public VideoColourSpace NativeHdrProfile { get; }
+    internal bool HasResidentMotion => Layers.Any(l => l.MotionRole != 0);
     private readonly Vector2 _positionSpace;
     private int _liveLayerCount=-1;
 
@@ -127,8 +128,7 @@ internal sealed class GpuCompositePlan
     {
         _positionSpace = positionSpace;
         Layers = Array.AsReadOnly(layers.ToArray());
-        SourcePaths = Array.AsReadOnly(layers.Select(l =>
-            l.IsAdjustment ? "" : l.Clip.SourcePath).ToArray());
+        SourcePaths = Array.AsReadOnly(layers.Select(NativeMotionResidentPlan.Binding).ToArray());
         Graph = graph;
         VideoOutputNode = graph.VideoOutput ?? throw new InvalidOperationException("Typed graph video output is absent.");
         PreparedByFfmpeg = preparedByFfmpeg;
@@ -244,6 +244,9 @@ internal sealed class GpuCompositePlan
         bool deliveryCanvas = false, int deliveryWidth = 0, int deliveryHeight = 0)
     {
         using var timing = RendererProfiler.Measure("GPU native advanced graph planning");
+        if (NativeMotionResidentPlan.Enabled && NativeMotionResidentPlan.HasGroups(sequence))
+            return BuildResidentMotion(sequence, media, preparedByFfmpeg, nativeHdr,
+                exactFramePlayback, deliveryCanvas, deliveryWidth, deliveryHeight);
         if (!nativeHdr || deliveryCanvas)
             sequence = NativeMotionCompositionPlan.Flatten(sequence, allowHdrSingleLayer: nativeHdr && deliveryCanvas);
         if(nativeHdr && deliveryCanvas) sequence=NativeHdrNestedPlan.Flatten(sequence);
@@ -670,6 +673,49 @@ internal sealed class GpuCompositePlan
         return new GpuCompositePlan(list, graph, preparedByFfmpeg, nativeHdr ? working : VideoColourSpace.Rec709, exactFramePlayback,
             deliveryCanvas ? new Vector2(positionSpace.Width,
                 positionSpace.Width * (float)outputCanvas.Height / outputCanvas.Width) : new Vector2(960, 540));
+    }
+
+    private static GpuCompositePlan BuildResidentMotion(RenderSequence sequence,
+        IReadOnlyList<MediaAsset> media, bool preparedByFfmpeg, bool nativeHdr,
+        bool exactFramePlayback, bool deliveryCanvas, int deliveryWidth, int deliveryHeight)
+    {
+        if (preparedByFfmpeg || nativeHdr && !deliveryCanvas)
+            throw new NotSupportedException("Resident HDR motion requires explicit delivery geometry.");
+        var width = deliveryCanvas ? (deliveryWidth == 0 ? sequence.Settings.Width : deliveryWidth) : 960;
+        var height = deliveryCanvas ? (deliveryHeight == 0 ? sequence.Settings.Height : deliveryHeight) : 540;
+        var surrogate = NativeMotionResidentPlan.Root(sequence, width, height);
+        var root = Build(surrogate, media, nativeHdr: nativeHdr, exactFramePlayback: exactFramePlayback,
+            deliveryCanvas: deliveryCanvas, deliveryWidth: width, deliveryHeight: height);
+        var groups = sequence.Clips.Where(c => c.NestedSequence?.TransparentComposition == true)
+            .ToDictionary(c => c.ClipId, StringComparer.Ordinal);
+        var layers = new List<GpuCompositeLayer>();
+        foreach (var parent in root.Layers)
+        {
+            if (!groups.TryGetValue(parent.Clip.ClipId, out var original))
+            { layers.Add(parent); continue; }
+            // Child signal is SDR, even for HDR output. Only the completed
+            // transparent texture is converted at the parent's source edge.
+            var child = Build(original.NestedSequence!, media, exactFramePlayback: exactFramePlayback,
+                deliveryCanvas: deliveryCanvas, deliveryWidth: width, deliveryHeight: height);
+            if (child.Layers.Any(l => l.IsAdjustment || l.OrderedEffects ||
+                l.Clip.TimeRemap.Enabled || l.Clip.Effects.EffectStack?.Any(e => e.Enabled) == true))
+                throw new NotSupportedException("Unsupported resident child shader operation.");
+            foreach (var layer in child.Layers)
+                layers.Add(layer with { MotionRole = 1,
+                    Clip = layer.Clip with { Start = original.Start + layer.Clip.Start } });
+            if (parent.DeliveryGeometry is { } raster &&
+                (raster.RasterWidth != width || raster.RasterHeight != height))
+                throw new NotSupportedException("Resident parent raster must match group output.");
+            layers.Add(parent with { MotionRole = 2 });
+        }
+        if (layers.Count is < 1 or > MaximumStages ||
+            layers.Sum(l => l.DeliveryGeometry is { } g ? (long)g.RasterWidth * g.RasterHeight : 0L) > 67_108_864)
+            throw new NotSupportedException("Resident groups exceed the native stage/raster budget.");
+        // Retain the actual snapshot for audio, clocks, invalidation and
+        // diagnostics; the surrogate is only used to validate shader stages.
+        var graph = RenderExecutionGraphBuilder.Build(sequence, root.Graph.Request);
+        return new GpuCompositePlan(layers, graph, false, root.NativeHdrProfile,
+            exactFramePlayback, root._positionSpace);
     }
 
     // Mirrors the native size-keyed scratch slots. Reserve the maximum

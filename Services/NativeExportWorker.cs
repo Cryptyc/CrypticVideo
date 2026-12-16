@@ -354,7 +354,8 @@ internal static class NativeExportWorker
             {
                 peak=reader.ReadInt32(); white=reader.ReadInt32();
                 if(hdrProfile is not (1 or 2) || peak is < 400 or > 10000 || white is < 80 or > 300 ||
-                    rasters.Select((r,i)=>(r,i)).Any(x=>(x.r.Width==0 || x.r.Height==0) && !string.IsNullOrEmpty(paths[x.i])))
+                    rasters.Select((r,i)=>(r,i)).Any(x=>(x.r.Width==0 || x.r.Height==0) &&
+                        !string.IsNullOrEmpty(paths[x.i]) && !paths[x.i].StartsWith(NativeMotionResidentPlan.ChildPrefix, StringComparison.Ordinal)))
                     throw new InvalidDataException("Invalid HDR delivery colour contract.");
                 hdrSourceProfiles=new int[stages];
                 for(int i=0;i<stages;i++)

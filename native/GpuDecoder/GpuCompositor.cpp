@@ -1419,6 +1419,7 @@ struct Source {
     int64_t scrubPts=std::numeric_limits<int64_t>::min();
     bool adjustment{};
     bool still{};
+    int motionRole{}; // 1: group child, 2: isolated parent
     int exportWidth{},exportHeight{},hdrProfile{};
     ComPtr<ID3D11Texture2D> texture;
     ComPtr<ID3D11ShaderResourceView> view;
@@ -1577,7 +1578,9 @@ class Compositor {
     ComPtr<ID3D11Device> _device;
     ComPtr<ID3D11DeviceContext> _context;
     ComPtr<ID3D11VertexShader> _vs;
-    ComPtr<ID3D11PixelShader> _ps, _maskPs, _stackPs, _deliveryMaskPs;
+    ComPtr<ID3D11PixelShader> _ps, _maskPs, _stackPs, _deliveryMaskPs, _motionSdrPs;
+    bool _residentMotion{};
+    std::array<RenderTexture,2> _motionPingpong;
     int _hdrProfile{};
     bool _deliveryMode{};
     bool _mixedHdrSources{};
@@ -1643,7 +1646,7 @@ class Compositor {
         RenderTexture mask,normalized;
         int width{},height{};
     };
-    std::array<DeliveryScratch,kMaxStages> _deliveryScratch;
+    std::array<DeliveryScratch,kMaxStages> _deliveryScratch, _motionDeliveryScratch;
     static constexpr uint64_t kDeliveryScratchBytes=128ull*1024*1024;
     static constexpr uint64_t kOrderedScratchBytes=256ull*1024*1024;
     static constexpr DXGI_FORMAT kOrderedFormat=DXGI_FORMAT_R16G16B16A16_UNORM;
@@ -3338,7 +3341,7 @@ public:
         // All source decoders must be GPU-shareable with this device. This
         // fails cleanly on multi-adapter laptops if cross-GPU sharing is
         // unavailable; the FFmpeg graph remains the fallback.
-        int hardwareDecoders=0;
+        int hardwareDecoders=0, groupChildren=0;
         for(int i=0;i<count;i++) {
             if(!paths[i])
                 throw std::runtime_error("GPU render plan contains null source path.");
@@ -3347,6 +3350,18 @@ public:
             if(source->hdrProfile<0 || source->hdrProfile>2)
                 throw std::runtime_error("Invalid HDR source transfer profile.");
             std::wstring path(paths[i]);
+            const std::wstring childMarker=L"cv-motion-child|",parentMarker=L"cv-motion-parent|";
+            if(path.rfind(childMarker,0)==0) {
+                source->motionRole=1;path.erase(0,childMarker.size());++groupChildren;
+                _residentMotion=true;
+            } else if(path.rfind(parentMarker,0)==0) {
+                source->motionRole=2;path.erase(0,parentMarker.size());
+                if(!groupChildren)throw std::runtime_error("Resident motion parent has no child stages.");
+                groupChildren=0;_residentMotion=true;
+            } else if(groupChildren)throw std::runtime_error("Interrupted resident motion group.");
+            if(source->motionRole && (_transparent || source->hdrProfile!=0 ||
+                path.size()<4 || _wcsicmp(path.c_str()+path.size()-4,L".png")!=0))
+                throw std::runtime_error("Invalid resident motion source binding.");
             if(rasters) {
                 source->exportWidth=rasters[i*2]; source->exportHeight=rasters[i*2+1];
                 if(source->exportWidth)CheckNewScratchBytes(uint64_t(source->exportWidth)*source->exportHeight*4);
@@ -3387,6 +3402,7 @@ public:
             _sources.push_back(std::move(source));
         }
 
+        if(groupChildren)throw std::runtime_error("Unterminated resident motion group.");
         // Bytecode is device-independent; cache the two fixed shader
         // variants once per process, but create device-local shader objects.
         static const auto vertexBytecode=CompileShader("VSMain","vs_4_0");
@@ -3398,6 +3414,10 @@ public:
         Check(_device->CreatePixelShader(selectedBytecode->GetBufferPointer(),
             selectedBytecode->GetBufferSize(),nullptr,&_ps),
             "Cannot create HLSL composite shader");
+        if(_residentMotion) {
+            Check(_device->CreatePixelShader(pixelBytecode->GetBufferPointer(),
+                pixelBytecode->GetBufferSize(),nullptr,&_motionSdrPs),"Create resident SDR group shader");
+        }
         if(_hdrProfile) {
             auto displayBytecode=CompileShader("PSHdrDisplay","ps_4_0");
             Check(_device->CreatePixelShader(displayBytecode->GetBufferPointer(),
@@ -3714,7 +3734,7 @@ public:
     // new media opens lazily in Render under its existing memory budget.
     int RebindSources(const wchar_t* const* paths,int count,Compositor* prepared=nullptr,
         DecoderReservation* reservation=nullptr) {
-        if(!_poolHealthy || _hdrProfile || _transparent || _exportEncoder || _pngEncoder ||
+        if(!_poolHealthy || _hdrProfile || _transparent || _exportEncoder || _pngEncoder || _residentMotion ||
            !paths || count<1 || count>kMaxStages)
             throw std::runtime_error("Invalid rolling SDR source plan.");
         Check(_device->GetDeviceRemovedReason(),"GPU device removed before source rebind");
@@ -3727,6 +3747,8 @@ public:
         for(int i=0;i<count;++i) {
             if(!paths[i]) throw std::runtime_error("Null rolling source.");
             std::wstring path(paths[i]);
+            if(path.rfind(L"cv-motion-child|",0)==0 || path.rfind(L"cv-motion-parent|",0)==0)
+                throw std::runtime_error("Resident motion requires a fresh compositor.");
             const bool still=path.size()>=4 && _wcsicmp(path.c_str()+path.size()-4,L".png")==0;
             if(!path.empty() && !still && ++videos>kMaxDecoders)
                 throw std::runtime_error("Rolling plan exceeds native decoder budget.");
@@ -3913,7 +3935,7 @@ public:
         return _textureEvictions-before;
     }
     void SetScrubCache(bool enabled) noexcept {
-        if(_transparent && _hdrProfile)enabled=false;
+        if((_transparent && _hdrProfile) || _residentMotion)enabled=false;
         if(_scrubEnabled==enabled)return;
         _scrubEnabled=enabled;
         DropPrefixes();
@@ -3997,6 +4019,67 @@ public:
         _context->Flush();
     }
     bool ReadScopes(UINT* bins,int capacity) noexcept { return _scopes.Read(_context.Get(),bins,capacity); }
+    // Child stages are evaluated in their own SDR signal and alpha target.
+    // The ordinary parent Draw samples that texture exactly once. Root
+    // checkpoints cannot cross group boundaries, so this path deliberately
+    // disables prefix/history reuse until group-aware cache identities exist.
+    void DrawResidentMotion(const LayerConstants* layers,
+        const std::array<bool,kMaxStages>& active,RenderTexture& dest) {
+        const uint64_t groupBytes=uint64_t(_width)*_height*4;
+        if(groupBytes*2>64ull*1024*1024)throw std::runtime_error("Resident motion scratch budget exceeded.");
+        uint64_t missing=0;
+        for(const auto& target:_motionPingpong)if(!target.texture)missing+=groupBytes;
+        CheckNewScratchBytes(missing);
+        for(auto& target:_motionPingpong)if(!target.texture)
+            InitTarget(target,false,DXGI_FORMAT_B8G8R8A8_UNORM);
+        const FLOAT opaque[]={0,0,0,1},transparent[]={0,0,0,0};
+        RenderTexture* root=&_pingpong[0];
+        _context->ClearRenderTargetView(root->target.Get(),opaque);
+        int remaining=0;
+        for(int i=0;i<Count();++i)if(active[i] && _sources[i]->motionRole!=1)++remaining;
+        if(!remaining) {_context->ClearRenderTargetView(dest.target.Get(),opaque);return;}
+        int first=-1;
+        for(int i=0;i<Count();++i) {
+            const auto& stage=*_sources[i];
+            if(stage.motionRole==1) {if(first<0)first=i;continue;}
+            if(stage.motionRole==2 && first<0)throw std::runtime_error("Missing resident group boundary.");
+            if(!active[i]) {first=-1;continue;}
+            RenderTexture* target=--remaining==0?&dest:
+                (root==&_pingpong[0]?&_pingpong[1]:&_pingpong[0]);
+            auto params=layers[i];
+            if(_hdrProfile)params.additional.z=remaining==0?1.f:0.f;
+            if(stage.motionRole==2) {
+                RenderTexture* group=&_motionPingpong[0];
+                _context->ClearRenderTargetView(group->target.Get(),transparent);
+                const int profile=_hdrProfile;
+                auto rootShader=_ps;
+                // SDR source effects must not share HDR raster formats.
+                std::swap(_deliveryScratch,_motionDeliveryScratch);
+                _hdrProfile=0;_ps=_motionSdrPs;
+                try {
+                    for(int j=first;j<i;++j)if(active[j]) {
+                        auto child=layers[j];child.additional.x=0;child.additional.z=0;
+                        auto* next=group==&_motionPingpong[0]?&_motionPingpong[1]:&_motionPingpong[0];
+                        Draw(*_sources[j],child,*group,*next,nullptr,false);
+                        group=next;
+                    }
+                } catch(...) {
+                    _ps=rootShader;_hdrProfile=profile;
+                    std::swap(_deliveryScratch,_motionDeliveryScratch);
+                    throw;
+                }
+                _ps=rootShader;_hdrProfile=profile;
+                std::swap(_deliveryScratch,_motionDeliveryScratch);
+                Source isolated;
+                isolated.still=true;isolated.hdrProfile=0;
+                isolated.exportWidth=stage.exportWidth;isolated.exportHeight=stage.exportHeight;
+                isolated.texture=group->texture;isolated.view=group->view;
+                Draw(isolated,params,*root,*target,nullptr,false);
+            } else Draw(stage,params,*root,*target,nullptr,false);
+            root=target;first=-1;
+        }
+    }
+
     int Render(const double* times,const LayerConstants* layers,
         int slot,int* convertedCount,bool retryAllowed=true) {
         const bool scopeRequested=_scopeRequested;
@@ -4071,9 +4154,9 @@ public:
                 _identityFresh[i]=FreshIdentity(source.identity);
             }
             ReleaseOptionalForMandatory(PrefixReserve(layers,times,scopeRequested),false);
-            int reuse=PlanPrefixes(times,layers,count,scopeRequested,wanted);
-            const int eligibleEnd=ScrubEligibleEnd(times,layers,scopeRequested);
-            auto* scrubHit=count?FindScrub(times,layers,eligibleEnd,lastActive):nullptr;
+            int reuse=_residentMotion?-1:PlanPrefixes(times,layers,count,scopeRequested,wanted);
+            const int eligibleEnd=_residentMotion?-1:ScrubEligibleEnd(times,layers,scopeRequested);
+            auto* scrubHit=count && !_residentMotion?FindScrub(times,layers,eligibleEnd,lastActive):nullptr;
             if(scrubHit && !scrubHit->final && scrubHit->end<=reuse)scrubHit=nullptr;
             const bool fullHit=scrubHit && scrubHit->final;
             if(scrubHit) {
@@ -4086,7 +4169,7 @@ public:
             }
             for(int i=0;i<=reuse;++i)if(active[i])
                 _framePts[i]=scrubHit?scrubHit->actualPts[i]:_sources[i]->scrubPts;
-            PlanEffects(times,layers,scopeRequested,effectWanted,effectHits);
+            if(!_residentMotion)PlanEffects(times,layers,scopeRequested,effectWanted,effectHits);
             _effectSnapshotValid=false;
             int reusedCount=0;
             for(int i=0;i<=reuse;++i)if(active[i])++reusedCount;
@@ -4547,7 +4630,7 @@ public:
             // if every optional checkpoint allocation fails. A cached
             // prefix replaces the initial clear; one final draw needs no
             // ping-pong texture at all. Allocate before shader submission.
-            const int scratchNeeded=fullHit?0:
+            const int scratchNeeded=_residentMotion && count?2:fullHit?0:
                 std::clamp(count-reusedCount-(reuse>=0?1:0),0,2);
             try {
                 for(int i=0;i<scratchNeeded;++i)
@@ -4565,7 +4648,7 @@ public:
             ScrubCheckpoint* pendingPrefix=nullptr;
             ScrubCheckpoint* pendingFinal=nullptr;
             bool prefixCopied=false;
-            if(!fullHit && _metrics.budgetBytes && !MemoryPressured()) {
+            if(!_residentMotion && !fullHit && _metrics.budgetBytes && !MemoryPressured()) {
                 AllocatePrefixes(wanted,layers,times,scopeRequested,reuse);
                 AllocateEffectCache(times,layers,scopeRequested,reuse,effectWanted);
                 if(eligibleEnd>=0 && count) {
@@ -4600,6 +4683,9 @@ public:
                 const FLOAT darkBand[]={.28f,.06f,.46f,1};
                 _context->ClearRenderTargetView(dest.target.Get(),
                     Count()>0 && layers[0].additional.x==2.0f ? darkBand : clear);
+            } else if(_residentMotion) {
+                DrawResidentMotion(layers,active,dest);
+                scratchUsed[0]=scratchUsed[1]=true;
             } else {
                 RenderTexture* below=&_pingpong[0];
                 if(scrubHit)below=&scrubHit->raster;
