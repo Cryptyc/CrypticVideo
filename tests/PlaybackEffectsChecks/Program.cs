@@ -2596,6 +2596,38 @@ Check("VST3 streaming delay compensation: serial and parallel chains", () =>
     Expect(Vst3RealtimePreview.CanStream(masterOnly), "master-only streaming should preserve ducking");
 });
 
+Check("advanced true peak captures intersample peaks and reset", () =>
+{
+    var meter = new AudioTruePeakMeter();
+    for (var i = 0; i < 4800; i++)
+    {
+        var sample = .9 * Math.Sin(i * Math.PI / 2 + Math.PI / 4);
+        meter.Add(sample, -sample);
+    }
+    Expect(meter.Peak > .88 && meter.Peak < .93, "four-times intersample peak was not reconstructed");
+    Expect(new AudioTruePeakMeter().Peak == 0, "true peak inherited previous session");
+});
+
+Check("advanced dialogue repair settings validated and shared filter syntax", () =>
+{
+    var settings = new DialogueCleanupSettings(RemoveClicks: true, RepairClipping: true,
+        ReduceNoise: true, AdaptiveNoise: true, NoiseSmoothing: 8);
+    Expect(DialogueCleanupSettings.IsValid(settings), "valid restoration rejected");
+    Expect(!DialogueCleanupSettings.IsValid(settings with { ClickThreshold = double.NaN }),
+        "invalid click threshold accepted");
+    Expect(!DialogueCleanupSettings.IsValid(settings with { NoiseSmoothing = 51 }),
+        "unbounded smoothing accepted");
+    var filter = DialogueCleanupFilterBuilder.Audio(settings);
+    Expect(filter.Contains("adeclip=w=20:o=75:t=10") &&
+        filter.Contains("adeclick=w=20:o=75:t=2") &&
+        filter.Contains(":tn=1:gs=8"), "restoration controls not emitted");
+    Expect(DialogueCleanupFilterBuilder.Audio(new DialogueCleanupSettings()) == "",
+        "legacy cleanup now alters audio");
+    var gain = AudioMixerFilterBuilder.TrackFader(new AudioTrackSettings(
+        GainAutomation: new[] { new AudioAutomationPoint(0, 0), new AudioAutomationPoint(1, -12) }));
+    Expect(gain.Contains("aeval=exprs=") && !gain.Contains("eval=frame"), "gain not sample-accurate");
+});
+
 Check("advanced audio automation cursor preserves sample-clock interpolation", () =>
 {
     var points = Enumerable.Range(0, 256).Select(i =>

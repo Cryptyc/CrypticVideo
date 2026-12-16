@@ -76,13 +76,14 @@ internal sealed class AudioGraphLease
             TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
         var cancel = CancellationTokenSource.CreateLinkedTokenSource(parent);
         var meters = mix is null && AudioRoutingGraph.ActiveHere(sequence) ? new StreamBusMeters(sequence) : null;
-        var output = new RealtimeAudioOutputProvider(buffers, mix, start, end, meters);
+        var managedStart = mix is null ? start : Vst3RealtimePreview.WarmStart(sequence, start);
+        var output = new RealtimeAudioOutputProvider(buffers, mix, managedStart, end, meters);
         async Task Produce(int i)
         {
             try
             {
                 if (mix is not null)
-                    await Vst3RealtimePreview.ProduceFloatStemAsync(stems[i], start, end,
+                    await Vst3RealtimePreview.ProduceFloatStemAsync(stems[i], managedStart, end,
                         buffers[i], primed[i], cancel.Token);
                 else if (hasPlugins)
                     await Vst3RealtimePreview.ProduceAsync(sequence, start, end, buffers[0],
@@ -101,8 +102,15 @@ internal sealed class AudioGraphLease
         }
         var worker = Task.WhenAll(Enumerable.Range(0, stems.Length)
             .Select(i => Task.Run(() => Produce(i))));
+        async Task<bool[]> PrimeAsync()
+        {
+            var ready = await Task.WhenAll(primed.Select(p => p.Task)).ConfigureAwait(false);
+            if (mix is not null && ready.All(r => r))
+                await output.PrimeHistoryAsync(managedStart, start, cancel.Token).ConfigureAwait(false);
+            return ready;
+        }
         return (new AudioGraphLease(output, buffers, mix, plugins, cancel, worker, true, admission),
-            Task.WhenAll(primed.Select(p => p.Task)));
+            PrimeAsync());
     }
 }
 

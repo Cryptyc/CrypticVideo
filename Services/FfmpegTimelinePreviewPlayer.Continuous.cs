@@ -56,8 +56,9 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         }).ToArray();
         var meters = realtimeMix is null && AudioRoutingGraph.ActiveHere(sequence) &&
             (streamVst3 || Vst3RealtimePreview.CanStageReference(sequence)) ? new StreamBusMeters(sequence) : null;
+        var managedStart = realtimeMix is null ? origin : Vst3RealtimePreview.WarmStart(sequence, origin);
         var renderAudio = new RealtimeAudioOutputProvider(buffers, realtimeMix,
-            origin, playbackEnd, meters);
+            managedStart, playbackEnd, meters);
         using var workersCancel = CancellationTokenSource.CreateLinkedTokenSource(token);
         using var audioCancel = CancellationTokenSource.CreateLinkedTokenSource(
             workersCancel.Token);
@@ -122,7 +123,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                 wholeLoop: loop, live: vstControls, meters: meters), audioPrimed[0])) :
             realtimeMix is not null
                 ? Task.WhenAll(audioSequences.Select((stem, index) => Task.Run(() =>
-                    RunAudio(() => Vst3RealtimePreview.ProduceFloatStemAsync(stem, origin, playbackEnd,
+                    RunAudio(() => Vst3RealtimePreview.ProduceFloatStemAsync(stem, managedStart, playbackEnd,
                         buffers[index], audioPrimed[index], audioCancel.Token), audioPrimed[index]))))
                 : referenceAudio
                     ? Task.Run(() => RunAudio(() => Vst3RealtimePreview.ProduceReferenceAsync(sequence,
@@ -192,6 +193,9 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                                 TimeSpan.FromSeconds(streamVst3 || loop || referenceAudio || realtimeMix is not null
                                     ? 30 : 8), playbackToken);
                             ready = results.All(result => result);
+                            if (ready && realtimeMix is not null)
+                                await renderAudio.PrimeHistoryAsync(managedStart, origin, playbackToken)
+                                    .WaitAsync(TimeSpan.FromSeconds(30), playbackToken);
                         }
                         catch (TimeoutException)
                         {

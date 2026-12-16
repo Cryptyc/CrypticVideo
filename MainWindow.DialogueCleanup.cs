@@ -206,11 +206,29 @@ public partial class MainWindow
         body.Children.Add(ControlSlider("De-esser intensity", 0, 1, .05, "×",
             s => s.DeEssStrength, (s, v) => s with { DeEssStrength = v }));
 
+        body.Children.Add(SectionTitle("IMPULSE & CLIPPING RESTORATION"));
+        body.Children.Add(Toggle("Repair clipped waveform (de-clip)",
+            s => s.RepairClipping, (s, v) => s with { RepairClipping = v }));
+        body.Children.Add(ControlSlider("Clipping threshold", 1, 100, 1, "",
+            s => s.ClipThreshold, (s, v) => s with { ClipThreshold = v }));
+        body.Children.Add(Toggle("Remove clicks and short impulses",
+            s => s.RemoveClicks, (s, v) => s with { RemoveClicks = v }));
+        body.Children.Add(ControlSlider("Click threshold", 1, 100, 1, "",
+            s => s.ClickThreshold, (s, v) => s with { ClickThreshold = v }));
+        body.Children.Add(new TextBlock
+        {
+            Text = "Lower thresholds are more aggressive. Compare with the original: repair cannot recover every damaged sample.",
+            Foreground = Brush.Parse("#AEBFD5"), TextWrapping = TextWrapping.Wrap, FontSize = 11
+        });
         body.Children.Add(SectionTitle("NOISE REDUCTION & SPECTRAL PROFILING"));
         body.Children.Add(Toggle("Apply FFT noise reduction to this clip",
             s => s.ReduceNoise, (s, enabled) => s with { ReduceNoise = enabled }));
         body.Children.Add(ControlSlider("Noise reduction", 1, 30, 1, "dB",
             s => s.NoiseReductionDb, (s, v) => s with { NoiseReductionDb = v }));
+        body.Children.Add(Toggle("Track changing noise floor",
+            s => s.AdaptiveNoise, (s, v) => s with { AdaptiveNoise = v }));
+        body.Children.Add(ControlSlider("Spectral smoothing", 0, 50, 1, "bins",
+            s => s.NoiseSmoothing, (s, v) => s with { NoiseSmoothing = (int)Math.Round(v) }));
         var profileStatus = new TextBlock
         {
             Foreground = Brush.Parse("#B4DAEF"), TextWrapping = TextWrapping.Wrap

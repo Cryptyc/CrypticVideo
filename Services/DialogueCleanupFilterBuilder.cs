@@ -20,6 +20,13 @@ internal static class DialogueCleanupFilterBuilder
         var s = settings ?? new DialogueCleanupSettings();
         var filters = new List<string>();
 
+        // Overlap-add repair filters preserve the programme sample count;
+        // timestamps remain unchanged. Repair before noise profiling/EQ.
+        if (s.RepairClipping)
+            filters.Add("adeclip=w=20:o=75:t=" + N(s.ClipThreshold));
+        if (s.RemoveClicks)
+            filters.Add("adeclick=w=20:o=75:t=" + N(s.ClickThreshold));
+
         if (s.RemoveHum)
         {
             // Narrow fundamental + harmonic notches. Hz-width rather than Q
@@ -36,6 +43,8 @@ internal static class DialogueCleanupFilterBuilder
             if (s.NoiseBands is { Length: 15 } bands)
                 denoise += ":nt=c:bn='" + string.Join(" ",
                     bands.Select(N)) + "'";
+            if (s.AdaptiveNoise) denoise += ":tn=1";
+            if (s.NoiseSmoothing != 0) denoise += ":gs=" + s.NoiseSmoothing;
             filters.Add(AudioMixerFilterBuilder.CompensatedDenoise(denoise));
         }
 

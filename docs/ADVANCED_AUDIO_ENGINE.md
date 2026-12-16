@@ -12,3 +12,11 @@ New regression cases cover dense automation, reverse access, loudness range and 
 
 ## Remaining roadmap
 Native multichannel monitoring and surround panning, multichannel VST3 hosting, full-history stateful seeking, larger latency-change recovery, calibrated true-peak measurement, advanced restoration and complete processing/export parity are not implemented here. The existing stereo monitor, isolated worker, offline 5.1 routing and reference restoration paths remain unchanged. Do not treat this change as final roadmap acceptance.
+
+## Follow-up: state restoration, intersample peak and clip restoration
+
+- Managed primary and replacement graphs consume up to one second of real programme through the same DSP and limiter before publication; retained lookahead and exact rounded sample counts preserve the requested playhead. This does not restore arbitrarily long plug-in tails or entire history.
+- Live estimated true peak uses a fixed 24-tap, four-phase windowed-sinc estimator on post-quantization 48 kHz stereo PCM. It is not certified BS.1770 or calibrated endpoint measurement. Export QC remains authoritative.
+- Dialogue cleanup adds opt-in de-click, de-clip, adaptive noise tracking and spectral smoothing, with typed bounded parameters and shared preview/export/analysis filter generation. Existing projects default to disabled. De-reverberation remains outstanding.
+- Reference gain automation evaluates at sample time via aeval rather than FFmpeg frame-level volume evaluation. Managed and reference envelope timing now agree by construction, not necessarily their complete DSP transfer functions.
+- FFmpeg 7.1.5 standalone tests confirmed de-click/de-clip output lengths and unchanged impulse location on 100, 1200, 48001 and 96000 sample input, and acceptance of the sample-time aeval syntax. Full application tests remain unexecuted.

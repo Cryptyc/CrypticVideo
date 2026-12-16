@@ -19,7 +19,7 @@ public partial class MainWindow
     private AudioSpectrumView? _audioSpectrum;
     private ComboBox? _audioAutomationModePicker;
     private TextBlock? _audioAutomationTitle, _audioMeterLeft, _audioMeterRight,
-        _audioMomentary, _audioShort, _audioIntegrated, _audioRange, _audioPeakHold;
+        _audioMomentary, _audioShort, _audioIntegrated, _audioRange, _audioPeakHold, _audioTruePeak;
     private ProgressBar? _audioWorkspacePeakLeft, _audioWorkspacePeakRight;
     private Button? _audioKeyAdd, _audioKeyDelete, _audioKeyPrev,
         _audioKeyNext;
@@ -301,6 +301,8 @@ public partial class MainWindow
         _audioPeakHold = new TextBlock { Text = "Sample peak hold  —", Foreground = Brush.Parse("#E3EEFC") };
         body.Children.Add(_audioRange);
         body.Children.Add(_audioPeakHold);
+        _audioTruePeak = new TextBlock { Text = "True peak estimate (4×)  —", Foreground = Brush.Parse("#E3EEFC") };
+        body.Children.Add(_audioTruePeak);
         body.Children.Add(new TextBlock
         {
             Text = "K-weighted, gated LUFS from actual output PCM. " +
@@ -561,6 +563,10 @@ public partial class MainWindow
         if (_audioPeakHold is not null)
             _audioPeakHold.Text = snapshot.SessionPeak > 0
                 ? $"Sample peak hold  {20 * Math.Log10(snapshot.SessionPeak):0.0} dBFS" : "Sample peak hold  −∞ dBFS";
+        if (_audioTruePeak is not null)
+            _audioTruePeak.Text = snapshot.TruePeakEstimate > 0
+                ? $"True peak estimate (4×)  {20 * Math.Log10(snapshot.TruePeakEstimate):0.0} dBTP"
+                : "True peak estimate (4×)  −∞ dBTP";
         var l = snapshot.LeftPeak <= 0 ? -60 : 20 * Math.Log10(snapshot.LeftPeak);
         var r = snapshot.RightPeak <= 0 ? -60 : 20 * Math.Log10(snapshot.RightPeak);
         if (_audioWorkspacePeakLeft is not null)
@@ -584,6 +590,7 @@ public partial class MainWindow
             _audioIntegrated.Text = "Integrated (this play)  —";
         if (_audioRange is not null) _audioRange.Text = "Loudness range  —";
         if (_audioPeakHold is not null) _audioPeakHold.Text = "Sample peak hold  —";
+        if (_audioTruePeak is not null) _audioTruePeak.Text = "True peak estimate (4×)  —";
         if (_audioWorkspacePeakLeft is not null) _audioWorkspacePeakLeft.Value = 0;
         if (_audioWorkspacePeakRight is not null) _audioWorkspacePeakRight.Value = 0;
         if (_audioMeterLeft is not null) _audioMeterLeft.Text = "−∞ dBFS";

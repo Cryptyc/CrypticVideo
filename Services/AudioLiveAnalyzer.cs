@@ -11,7 +11,7 @@ internal sealed record AudioMonitorSnapshot(
     double LeftPeak, double RightPeak,
     double MomentaryLufs, double ShortTermLufs,
     double IntegratedLufs, double[] Spectrum,
-    double? LoudnessRangeLu = null, double SessionPeak = 0);
+    double? LoudnessRangeLu = null, double SessionPeak = 0, double TruePeakEstimate = 0);
 
 internal sealed class AudioLiveAnalyzer
 {
@@ -50,6 +50,7 @@ internal sealed class AudioLiveAnalyzer
     private static readonly double[] Hann = Enumerable.Range(0, 1024)
         .Select(i => .5 - .5 * Math.Cos(2 * Math.PI * i / 1023)).ToArray();
     private double _sessionPeak;
+    private readonly AudioTruePeakMeter _truePeak = new();
     private readonly double[] _energyBins = new double[900];
     private readonly long[] _countBins = new long[900];
     private readonly double[] _sampleHistory = new double[1024];
@@ -70,6 +71,7 @@ internal sealed class AudioLiveAnalyzer
             _peakLeft = Math.Max(_peakLeft, Math.Abs(left));
             _peakRight = Math.Max(_peakRight, Math.Abs(right));
             _sessionPeak = Math.Max(_sessionPeak, Math.Max(Math.Abs(left), Math.Abs(right)));
+            _truePeak.Add(left, right);
             var l = _leftHighPass.Process(_leftShelf.Process(left));
             var r = _rightHighPass.Process(_rightShelf.Process(right));
             _blockEnergy += l * l + r * r;
@@ -108,7 +110,7 @@ internal sealed class AudioLiveAnalyzer
             var m = Lufs(momentaryEnergy);
             var st = Lufs(shortEnergy);
             result = new AudioMonitorSnapshot(_peakLeft, _peakRight,
-                m, st, Integrated(), Spectrum(), LoudnessRange(), _sessionPeak);
+                m, st, Integrated(), Spectrum(), LoudnessRange(), _sessionPeak, _truePeak.Peak);
             _peakLeft = _peakRight = _blockEnergy = 0;
             _blockSamples = 0;
         }

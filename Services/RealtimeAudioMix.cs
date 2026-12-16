@@ -189,6 +189,40 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
         if (mix?.Parameters.Routing is { } routing) _busMixer = new RealtimeBusMixer(routing);
     }
 
+    /// <summary>Consume a bounded preceding programme before publication to
+    /// the device. The producer supplies real history, not synthetic silence.
+    /// Include limiter lookahead so no hidden sample is lost at the seek.
+    /// Only call once, before handing ownership to the output callback.</summary>
+    internal async Task PrimeHistoryAsync(double start, double presentation,
+        CancellationToken token)
+    {
+        var frames = Math.Max(0, (long)Math.Round(presentation * RealtimeAudioMix.Rate) -
+            (long)Math.Round(start * RealtimeAudioMix.Rate));
+        if (_mix is null || frames == 0) return;
+        if (_position != 0 || _delivered != 0 || frames > _length)
+            throw new InvalidOperationException("Invalid managed audio history range.");
+        var scratch = new byte[BlockFrames * 4];
+        while (frames > 0)
+        {
+            token.ThrowIfCancellationRequested();
+            var count = (int)Math.Min(BlockFrames, frames);
+            var lookahead = _mix.Parameters.LimiterEnabled || _usingLookahead
+                ? RealtimeAudioDsp.LookaheadLimiter.Frames : 0;
+            var needed = Math.Max(0, Math.Min(_length, _delivered + count + lookahead) - _position);
+            while (_buffers.Any(b => b.BufferedBytes < needed * 8))
+                await Task.Delay(5, token).ConfigureAwait(false);
+            Read(scratch, 0, count * 4);
+            if (UnderrunFrames != 0) throw new IOException("Managed audio history underrun.");
+            frames -= count;
+        }
+        // Ensure there is an audible prime after discarded history, not
+        // merely a prime from samples which have already been consumed.
+        var remaining = Math.Max(0, _length - _position);
+        var prime = Math.Min(remaining, RealtimeAudioMix.Rate / 5);
+        while (_buffers.Any(b => b.BufferedBytes < prime * 8))
+            await Task.Delay(5, token).ConfigureAwait(false);
+    }
+
     private static void WriteSample(byte[] output, int offset, double value)
     {
         value = double.IsFinite(value) ? Math.Clamp(value, -1, 1) : 0;

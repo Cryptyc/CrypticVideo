@@ -76,7 +76,12 @@ internal static class AudioMixerFilterBuilder
     {
         var filters = new List<string>();
         if (strip.GainAutomation is { Count: > 0 } gain)
-            filters.Add("volume=pow(10\\,(" + Envelope(gain, sequenceOffset) + ")/20):eval=frame");
+        {
+            // volume:eval=frame steps once per decoder block. Evaluate each
+            // sample instead, matching managed preview's timeline envelope.
+            var expression = "pow(10\\,(" + Envelope(gain, sequenceOffset) + ")/20)";
+            filters.Add("aeval=exprs='val(0)*" + expression + "|val(1)*" + expression + "'");
+        }
         else if (strip.GainDb != 0)
             filters.Add($"volume={Linear(strip.GainDb)}");
 
