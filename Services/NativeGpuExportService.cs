@@ -103,6 +103,11 @@ internal static class NativeGpuExportService
             try { sequence=NativeHdrNestedPlan.Flatten(sequence); }
             catch(NotSupportedException) { return false; }
         }
+        if (!hdr)
+        {
+            try { sequence = NativeMotionCompositionPlan.Flatten(sequence); }
+            catch (NotSupportedException) { return false; }
+        }
         if (background || !Enum.IsDefined(settings.AudioLayout) || settings.Format != ProfessionalExportFormat.Mp4 ||
             settings.Mode is not (ExportEncoderMode.Automatic or ExportEncoderMode.HardwareOnly) ||
             settings.Codec is not (ExportVideoCodec.H264 or ExportVideoCodec.Hevc or ExportVideoCodec.Av1) ||
@@ -522,7 +527,7 @@ internal static class NativeGpuExportService
         {
             progress?.Report(new RenderProgress(0, "Checking native GPU export sources…"));
             var hdr = VideoColourManagement.Hdr(settings.OutputColour);
-            var videoSequence=hdr?NativeHdrNestedPlan.Flatten(sequence):sequence;
+            var videoSequence=hdr?NativeHdrNestedPlan.Flatten(sequence):NativeMotionCompositionPlan.Flatten(sequence);
             var samples = ParityFrames(videoSequence, settings.Width, settings.Height);
             using var sourceLease = new SourceReadLease(sequence, token);
             // Probe originals rather than using UI media/proxy metadata or

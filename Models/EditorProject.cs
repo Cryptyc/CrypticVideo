@@ -277,7 +277,8 @@ public sealed record TitleGraphic(
     bool SuppressText = false,
     bool SuppressPanel = false,
     MotionComposition? Composition = null,
-    MotionLayerMask? RasterMask = null);
+    MotionLayerMask? RasterMask = null,
+    bool ShapedTypography = false);
 
 public enum ClipKeyframeProperty
 {

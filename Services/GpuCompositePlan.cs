@@ -245,6 +245,7 @@ internal sealed class GpuCompositePlan
     {
         using var timing = RendererProfiler.Measure("GPU native advanced graph planning");
         if(nativeHdr && deliveryCanvas) sequence=NativeHdrNestedPlan.Flatten(sequence);
+        if (!nativeHdr) sequence = NativeMotionCompositionPlan.Flatten(sequence);
         if (sequence.Clips.Any(c => c.PreviewIntermediate is not null))
             throw new NotSupportedException("Alpha-preserving FFV1 clip intermediates use software video preview.");
         if (sequence.VideoPrerollFrames != 0)

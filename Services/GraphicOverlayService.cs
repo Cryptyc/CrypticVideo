@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using CrypticVideo.Models;
 using SkiaSharp;
+using SkiaSharp.HarfBuzz;
 
 namespace CrypticVideo.Services;
 
@@ -48,7 +49,7 @@ internal static class GraphicOverlayService
             throw new InvalidOperationException("Animated compositions must use their render sequence, not a still.");
         // Keep historic cache keys for the original 16:9 raster.
         var recipe = (width == CanvasWidth && height == CanvasHeight
-            ? "titles-1920x1080-v4|" : $"titles-{width}x{height}-v4|") +
+            ? "titles-1920x1080-v5|" : $"titles-{width}x{height}-v5|") +
             JsonSerializer.Serialize(title with { Composition = null });
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(recipe)))
             .ToLowerInvariant();
@@ -354,7 +355,26 @@ internal static class GraphicOverlayService
         canvas.Restore();
 
         float bottomInset = canvasHeight - CanvasHeight;
-        var lines = Wrap(title.Text, textPaint, canvasWidth - 280, (float)title.Tracking);
+        using var shaper = title.ShapedTypography && title.Layout != TitleLayout.Caption
+            ? new SKShaper(textPaint.Typeface) : null;
+        var trackingAmount = (float)title.Tracking;
+        var widths = new Dictionary<string, float>(StringComparer.Ordinal);
+        SKShaper.Result Shape(string text)
+        {
+            using var buffer = new HarfBuzzSharp.Buffer();
+            buffer.AddUtf16(text);
+            buffer.GuessSegmentProperties();
+            return shaper!.Shape(buffer, textPaint);
+        }
+        float Measure(string text)
+        {
+            if (shaper is null) return MeasuredTextWidth(textPaint, text, trackingAmount);
+            if (text.Length == 0) return 0;
+            if (widths.TryGetValue(text, out var cached)) return cached;
+            var shaped = Shape(text);
+            return widths[text] = shaped.Width + trackingAmount * Math.Max(0, shaped.Clusters.Distinct().Count() - 1);
+        }
+        var lines = Wrap(title.Text, textPaint, canvasWidth - 280, trackingAmount, Measure);
         var lineHeight = (float)title.FontSize * 1.22f;
         var total = lines.Length * lineHeight;
         var baseline = title.Layout switch
@@ -367,7 +387,7 @@ internal static class GraphicOverlayService
         };
         float TextX(string line)
         {
-            var width = MeasuredTextWidth(textPaint, line, (float)title.Tracking);
+            var width = Measure(line);
             return title.Alignment switch
             {
                 TitleTextAlignment.Left => 160,
@@ -413,6 +433,59 @@ internal static class GraphicOverlayService
         if (title.ShadowBlur > 0)
             shadowPaint.MaskFilter = SKMaskFilter.CreateBlur(
                 SKBlurStyle.Normal, (float)title.ShadowBlur);
+
+        if (shaper is not null)
+        {
+            // Shape the entire line before partitioning glyph clusters.
+            // Ligatures belong to the first logical grapheme of the cluster.
+            using var font = new SKFont(textPaint.Typeface, textPaint.TextSize);
+            var map = MotionCompositionService.UnitMap(title.Text, title.TextUnit);
+            var cursor = 0;
+            for (var i = 0; i < lines.Length; i++)
+            {
+                var line = lines[i];
+                if (line.Length == 0) continue;
+                var logical = new int[line.Length];
+                Array.Fill(logical, -1);
+                var at = 0;
+                foreach (var element in MotionCompositionService.Graphemes(line))
+                {
+                    if (!string.IsNullOrWhiteSpace(element))
+                    {
+                        var unit = cursor < map.Length ? map[cursor] : -1;
+                        cursor++;
+                        for (var c = 0; c < element.Length; c++) logical[at + c] = unit;
+                    }
+                    at += element.Length;
+                }
+                var shaped = Shape(line);
+                var glyphs = new List<ushort>();
+                var points = new List<SKPoint>();
+                var visualCluster = -1;
+                uint? previous = null;
+                for (var j = 0; j < shaped.Codepoints.Length; j++)
+                {
+                    var cluster = shaped.Clusters[j];
+                    if (previous != cluster) { visualCluster++; previous = cluster; }
+                    if (title.TextUnit != MotionTextUnit.Whole &&
+                        (cluster >= logical.Length || logical[(int)cluster] != title.TextUnitIndex)) continue;
+                    glyphs.Add((ushort)shaped.Codepoints[j]);
+                    points.Add(new SKPoint(shaped.Points[j].X + visualCluster * trackingAmount,
+                        shaped.Points[j].Y));
+                }
+                if (glyphs.Count == 0) continue;
+                using var builder = new SKTextBlobBuilder();
+                builder.AddPositionedRun(glyphs.ToArray(), font, points.ToArray());
+                using var blob = builder.Build();
+                var x = TextX(line);
+                var y = baseline + i * lineHeight;
+                if (shadowPaint.Color.Alpha > 0)
+                    canvas.DrawText(blob, x + (float)title.ShadowX, y + (float)title.ShadowY, shadowPaint);
+                if (title.OutlineWidth > 0) canvas.DrawText(blob, x, y, outlinePaint);
+                canvas.DrawText(blob, x, y, textPaint);
+            }
+            return;
+        }
 
         if (title.TextUnit != MotionTextUnit.Whole)
         {
@@ -560,8 +633,9 @@ internal static class GraphicOverlayService
     }
 
     private static string[] Wrap(string text, SKPaint paint, float maxWidth,
-        float tracking)
+        float tracking, Func<string, float>? measure = null)
     {
+        measure ??= value => MeasuredTextWidth(paint, value, tracking);
         if (string.IsNullOrWhiteSpace(text)) return new[] { " " };
         var result = new List<string>();
         foreach (var paragraph in text.Replace("\r", "").Split('\n'))
@@ -570,7 +644,7 @@ internal static class GraphicOverlayService
             foreach (var word in paragraph.Split(' ', StringSplitOptions.RemoveEmptyEntries))
             {
                 var candidate = line.Length == 0 ? word : line + " " + word;
-                if (MeasuredTextWidth(paint, candidate, tracking) <= maxWidth)
+                if (measure(candidate) <= maxWidth)
                 {
                     line = candidate;
                     continue;
@@ -580,7 +654,7 @@ internal static class GraphicOverlayService
                     result.Add(line);
                     line = "";
                 }
-                if (MeasuredTextWidth(paint, word, tracking) <= maxWidth)
+                if (measure(word) <= maxWidth)
                 {
                     line = word;
                     continue;
@@ -590,7 +664,7 @@ internal static class GraphicOverlayService
                 foreach (var character in MotionCompositionService.Graphemes(word))
                 {
                     var extended = line + character;
-                    if (line.Length > 0 && MeasuredTextWidth(paint, extended, tracking) > maxWidth)
+                    if (line.Length > 0 && measure(extended) > maxWidth)
                     {
                         result.Add(line);
                         line = "";

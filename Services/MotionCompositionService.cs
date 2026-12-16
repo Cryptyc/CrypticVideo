@@ -122,7 +122,8 @@ internal static class MotionCompositionService
             graphic.SuppressText || graphic.SuppressPanel || graphic.HighlightWordIndex != -1)
             throw new InvalidDataException("Invalid layered composition. Use an ordinary non-caption title.");
         var art = new List<(string Name, TitleGraphic Graphic)>();
-        var empty = graphic with { Shapes = null, SuppressPanel = true, Composition = null };
+        var empty = graphic with { Shapes = null, SuppressPanel = true, Composition = null,
+            ShapedTypography = true };
         foreach (var shape in graphic.Shapes ?? Array.Empty<MotionShape>())
             art.Add(("Shape " + (art.Count + 1),
                 empty with { Shapes = new[] { shape }, SuppressText = true }));

@@ -106,6 +106,19 @@ internal static class MotionCompositionChecks
         var blend = BlendFilterBuilder.Composite(ClipBlendMode.Screen, 1, "x=0:y=0:", 960, 540,
             "30", "4", "eval=frame:format=auto:repeatlast=0:eof_action=pass", transparentBase: true);
         Require(blend.Contains("maskedmerge") && blend.Contains("[blendbackmask1]"), "transparent backdrop blend correction");
+        var flatProject = new EditorProject();
+        var neutral = flatProject.AddTitle(new TitleGraphic(Text: "AV office", Composition:
+            new MotionComposition(new LayeredMotionSettings(MotionTextUnit.Word), 4, .2)), 0, 0);
+        neutral.Duration = 4;
+        var flatSnapshot = TimelineRenderService.Capture(flatProject);
+        var native = NativeMotionCompositionPlan.Flatten(flatSnapshot, requireOptIn: false);
+        Require(native.Clips.Count == 2 && native.Clips.All(c => c.IsStillImage && c.NestedSequence is null),
+            "native neutral group expansion");
+        var rejected = false;
+        try { NativeMotionCompositionPlan.Flatten(flatSnapshot with { Clips = new[] {
+            flatSnapshot.Clips[0] with { Effects = new ClipEffects(Opacity: .5) } } }, requireOptIn: false); }
+        catch (NotSupportedException) { rejected = true; }
+        Require(rejected, "non-neutral group admitted to flattened native path");
         Console.WriteLine("PASS advanced motion composition contracts");
     }
 }

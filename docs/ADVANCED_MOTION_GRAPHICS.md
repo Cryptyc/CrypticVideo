@@ -1,35 +1,39 @@
 # PR 13 — Advanced motion graphics
 
-Choose a layered template in the motion browser. By default it inserts one
-ordinary title clip containing an inert composition recipe. Select the optional
-separate-track checkbox to expand into independent timeline clips instead.
-The grouped inspector exposes shared typography, shapes, stagger, timing,
-travel, exit duration and per-layer visibility, position, zoom, rotation and
-opacity. Entrance presets: slide, fade, pop and spin. Exit presets: fade, slide,
-shrink and none. Editing a grouped title changes all of its logical text units.
-The existing clip-wide effects, masks, transforms, opacity, and undo transaction
-remain authoritative. The composition is a source with its own clock: left
-trims/splits use SourceIn; right extensions beyond the authored duration are
-transparent. Template format v4 imports v1–v3.
+Grouped templates insert one ordinary title clip by default, or can expand to
+separate timeline clips. Shared typography, shapes, stagger, easing and entrance/
+exit presets are editable. Layer overrides include visibility, opacity,
+position, zoom, rotation, blend mode, normalized source-space rectangle/ellipse
+masks (including inversion) and up to 128 normalized transform keyframes per
+layer. The layer curve dialog uses the existing value/velocity Bézier graph.
+Custom lanes replace preset lanes; clear custom curves to restore the preset.
+The inspector contains a scrubbable composition preview. Template package v5
+imports v1–v4. A grouped clip can be trimmed/split through its source clock,
+and normal clip-level effects/masks remain outside the internal composition.
+The browser caches low-resolution layer artwork.
 
-The capture stage expands the grouped clip into a render-only child with a
-transparent SDR RGBA canvas. The child uses cached PNG artwork and regular
-keyframes; the parent is composited after its own effects. For HDR projects
-the SDR graphic is converted by the existing RGB source colour pipeline
-at the parent boundary. Software graph is the authoritative grouped path;
-hardware graph paths must reject unsupported nested alpha compositions and
-fall back. Existing independent PNG layers remain eligible for the native
-compositor. No claim of new GPU vector/text rasterisation or native HDR parity.
+Generated composition text uses HarfBuzz full-line shaping before splitting
+glyph clusters into editable word/grapheme layers. A ligature is assigned to
+its first logical grapheme; it is not torn apart. This improves joining and
+kerning for single-script runs. Full mixed-direction Unicode bidi, font fallback
+and precise cross-platform typography qualification are not complete.
 
-Limits: 12 internal layers, 120 seconds authored duration, no layered captions.
-Current text segmentation is grapheme-aware but complex shaping, kerning,
-ligature and bidi parity is unqualified. Advanced per-layer masks, arbitrary
-curve editing, native D3D graphics and full performance qualification remain outstanding.
-The browser caches a small raster for each layer during animation and disposes
-all images on template changes or close.
-The software browser thumbnail is an approximation of frame rendering.
+Rendering: the authoritative child is a transparent SDR software graph.
+The existing RGB colour pipeline converts its result into the parent working
+space for HDR. Per-layer blends account for backdrop coverage. The Skia
+thumbnail is approximate; subtract currently previews as normal.
+The experimental native route (set
+CRYPTICVIDEO_EXPERIMENTAL_NATIVE_MOTION_COMPOSITION=1 in addition to the
+existing GPU controls) flattens only full-duration neutral SDR groups with
+normal internal blending into at most twelve ordered native stages. Existing
+native export parity checks still compare the original software reference.
+Group effects, masks on the parent, trim windows, non-normal internal blends
+and HDR reject flattening. PNG raster artwork remains CPU-generated; native
+D3D vector/text rasterisation and isolated native alpha groups remain open.
 
-Windows validation: run PlaybackEffectsChecks; verify transparency over moving
-video, save/load and undo, trim/split/extend, portrait, 29.97/59.94 fps, HDR PQ
-and HLG, native rejection and fallback, and preview/export pixel parity.
-Compilation and Windows hardware testing were not performed. No CI added.
+Validation: run PlaybackEffectsChecks on Windows, check the complete
+application build and native hardware, measure actual GPU/software parity and
+performance, test preview/export, transparent composites, portrait, trim/split,
+undo, custom curves and masks, import/reopen, SDR/HDR PQ/HLG. No CI added.
+A standalone FFmpeg filter smoke exercised the transparent blend arithmetic;
+application compilation and Windows hardware tests were not run here.
