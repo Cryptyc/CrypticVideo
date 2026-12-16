@@ -233,6 +233,7 @@ public enum TitleLayout { Center, LowerThird, Top, Caption }
 
 public enum TitleTextAlignment { Center, Left, Right }
 public enum MotionShapeKind { Rectangle, Ellipse, Line }
+public enum MotionTextUnit { Whole, Word, Grapheme }
 
 /// <summary>Canvas-relative, independently editable graphics behind title
 /// typography. Immutable positional records are safe for undo and clipboard.</summary>
@@ -244,7 +245,7 @@ public sealed record MotionShape(
     string Stroke = "#FFFFFFFF",
     double StrokeWidth = 0,
     double CornerRadius = 20,
-    double Rotation = 0);
+    double Rotation = 0, string? LayerId = null);
 
 /// <summary>
 /// Font size and anchors are expressed in a 1920x1080 title canvas. Clip
@@ -270,7 +271,14 @@ public sealed record TitleGraphic(
     double Tracking = 0,
     IReadOnlyList<MotionShape>? Shapes = null,
     int HighlightWordIndex = -1,
-    string HighlightColor = "#FFFFD45A");
+    string HighlightColor = "#FFFFD45A",
+    MotionTextUnit TextUnit = MotionTextUnit.Whole,
+    int TextUnitIndex = -1,
+    bool SuppressText = false,
+    bool SuppressPanel = false,
+    MotionComposition? Composition = null,
+    MotionLayerMask? RasterMask = null,
+    bool ShapedTypography = false);
 
 public enum ClipKeyframeProperty
 {

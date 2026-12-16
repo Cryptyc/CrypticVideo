@@ -69,9 +69,28 @@ internal static class BlendFilterBuilder
     /// </summary>
     public static string Composite(ClipBlendMode mode, int layer, string placement,
         int canvasWidth, int canvasHeight, string frameRate, string seconds,
-        string overlayOptions)
+        string overlayOptions, bool transparentBase = false)
     {
         var l = layer;
+        if (transparentBase)
+        {
+            // W3C source-over blend: C's = (1-ab)*Cs + ab*B(Cb,Cs).
+            // Interpolate straight RGB by the backdrop alpha, then apply
+            // the original top coverage using ordinary straight-alpha overlay.
+            return
+                $"color=c=black@0:s={canvasWidth}x{canvasHeight}:r={frameRate}:d={seconds},format=rgba[blendcanvas{l}];" +
+                $"[blendcanvas{l}][video{l}]overlay={placement}{overlayOptions},split=2[blendtop{l}][blendalpha{l}];" +
+                $"[blendalpha{l}]alphaextract[blendmask{l}];" +
+                $"[base{l}]split=3[blendunder{l}][blendbelow{l}][blendbackalpha{l}];" +
+                $"[blendbackalpha{l}]alphaextract,format=gbrp[blendbackmask{l}];" +
+                $"[blendbelow{l}]format=gbrp[blendbelowrgb{l}];" +
+                $"[blendtop{l}]format=gbrp,split=2[blendtoprgb{l}][blendoriginal{l}];" +
+                (LayerFirst(mode) ? $"[blendtoprgb{l}][blendbelowrgb{l}]" : $"[blendbelowrgb{l}][blendtoprgb{l}]") +
+                $"blend=all_mode={FfmpegMode(mode)}:shortest=1[blendmixed{l}];" +
+                $"[blendoriginal{l}][blendmixed{l}][blendbackmask{l}]maskedmerge,format=rgba[blendcorrected{l}];" +
+                $"[blendcorrected{l}][blendmask{l}]alphamerge[blendlayer{l}];" +
+                $"[blendunder{l}][blendlayer{l}]overlay=x=0:y=0:{overlayOptions}[base{l+1}];";
+        }
         return
             // The layer, positioned on a transparent canvas the size of the sequence.
             $"color=c=black@0:s={canvasWidth}x{canvasHeight}:r={frameRate}:d={seconds},format=rgba[blendcanvas{l}];" +

@@ -413,14 +413,14 @@ internal static class NativeGpuPrerender
         return new[] { 0, count / 2, count - 1 }.Distinct().ToArray();
     }
 
-    private static async Task ValidateSamplesAsync(BackgroundPreviewCache.Segment segment,
-        ProcessStartInfo softwareInputs, string script, string destination, CancellationToken token,bool hdrAlpha=false,IReadOnlyList<long>? requiredFrames=null)
+    internal static async Task ValidateSamplesAsync(BackgroundPreviewCache.Segment segment,
+        ProcessStartInfo softwareInputs, string script, string destination, CancellationToken token,bool hdrAlpha=false,IReadOnlyList<long>? requiredFrames=null, bool fullResolution=false)
     {
         var frames = requiredFrames is not null?requiredFrames.Select(i=>checked((int)i)).ToArray():hdrAlpha ? NativeGpuExportService.ParityFrames(segment.Slice,segment.Width,segment.Height)
             .Select(f=>checked((int)f)).ToArray() : SampleFrames(segment.FrameCount);
         var expression = string.Join("+", frames.Select(f =>
             "eq(n," + f.ToString(CultureInfo.InvariantCulture) + ")"));
-        int width=hdrAlpha?segment.Width:960, height=hdrAlpha?segment.Height:540;
+        int width=hdrAlpha||fullResolution?segment.Width:960, height=hdrAlpha||fullResolution?segment.Height:540;
         var format=hdrAlpha?"yuva444p10le":"bgra";
         var filter = hdrAlpha?$"select='{expression}',format={format}":
             $"select='{expression}',scale={width}:{height}:flags=bilinear,format={format}";
@@ -442,7 +442,7 @@ internal static class NativeGpuPrerender
                 "-i", destination, "-vf", filter }) actual.ArgumentList.Add(arg);
             Finish(actual,format);
             var bytes=checked(width*height*(hdrAlpha?8:4));
-            if(hdrAlpha)
+            if(hdrAlpha || fullResolution)
             {
                 // One frame per buffer, sequential scheduled decoders. The
                 // reference spool is bounded and deleted even on rejection.
@@ -450,7 +450,7 @@ internal static class NativeGpuPrerender
                 var required=checked((long)bytes*frames.Length);
                 if(required>4L*1024*1024*1024 ||
                     new DriveInfo(Path.GetPathRoot(Path.GetFullPath(destination))!).AvailableFreeSpace<required+128L*1024*1024)
-                    throw new NotSupportedException("HDR alpha parity exceeds the bounded scratch allowance.");
+                    throw new NotSupportedException("Straight-alpha parity exceeds the bounded scratch allowance.");
                 using var stored=new FileStream(spool,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None,
                     1024*1024,FileOptions.DeleteOnClose|FileOptions.SequentialScan);
                 await NativeGpuExportService.ReadSamplesAsync(reference,"HDR alpha reference",frames.Length,bytes,
@@ -460,8 +460,11 @@ internal static class NativeGpuPrerender
                 await NativeGpuExportService.ReadSamplesAsync(actual,"HDR alpha intermediate",frames.Length,bytes,(i,pixels)=>
                 {
                     stored.ReadExactly(expectedFrame);
-                    if(!HdrScopeMath.PassesTenBitAlphaParity(expectedFrame,pixels,width,height))
-                        throw new InvalidDataException($"Native HDR straight-alpha parity failed at frame {frames[i]}.");
+                    var pass = hdrAlpha ? HdrScopeMath.PassesTenBitAlphaParity(expectedFrame,pixels,width,height) :
+                        RenderingFidelityService.Compare(expectedFrame,pixels,RenderingFidelityService.Limits.Native).Passed &&
+                        AlphaMatches(expectedFrame,pixels);
+                    if(!pass)
+                        throw new InvalidDataException($"Native straight-alpha parity failed at frame {frames[i]}.");
                 },token).ConfigureAwait(false);
                 return;
             }

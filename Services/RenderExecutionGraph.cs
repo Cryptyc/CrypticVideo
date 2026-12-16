@@ -62,11 +62,13 @@ internal sealed record RenderOutputOperation(
 /// uses the owning sequence's rational FPS and absolute automation origin.</summary>
 internal sealed record RenderNodeContext(SequenceSettings Settings,
     double DurationSeconds, double AudioAutomationStart,
-    ColourManagementSettings? ColourSettings, int VideoPrerollFrames = 0)
+    ColourManagementSettings? ColourSettings, int VideoPrerollFrames = 0,
+    bool TransparentComposition = false)
 {
     public static RenderNodeContext From(RenderSequence sequence) =>
         new(sequence.Settings, sequence.DurationSeconds,
-            sequence.AudioAutomationStart, sequence.ColourSettings, sequence.VideoPrerollFrames);
+            sequence.AudioAutomationStart, sequence.ColourSettings, sequence.VideoPrerollFrames,
+            sequence.TransparentComposition);
 }
 
 internal sealed record RenderGraphNode(string Id, RenderStage Stage,
@@ -507,7 +509,8 @@ internal static class RenderExecutionGraphBuilder
                             _request.OutputColour;
                     var colourFormat = RenderStreamFormat.Video(outputProfile,
                         VideoColourManagement.Hdr(outputProfile)
-                            ? RenderPixelFormat.Yuv420P10 : RenderPixelFormat.Yuv420P8,
+                            ? RenderPixelFormat.Yuv420P10 : sequence.TransparentComposition
+                                ? RenderPixelFormat.Rgba8 : RenderPixelFormat.Yuv420P8,
                         nestedOutput ? canvasWidth : _request.Width,
                         nestedOutput ? canvasHeight : _request.Height);
                     previous = Add(prefix + "colour-out", RenderStage.VideoOutputColour,

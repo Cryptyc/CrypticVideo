@@ -152,10 +152,17 @@ internal sealed class TitleEditor : UserControl
     {
         if (_host.IsSyncing) return;
         var clip = _host.SelectedClip;
-        if (clip?.Title is not { } current) return;
+        if (clip?.Title is not { } current || _host.Project.LockedTracks[clip.TrackIndex]) return;
         var updated = update(current);
         if (updated == current) return;
-        try { GraphicOverlayService.Validate(updated); }
+        try
+        {
+            updated = MotionCompositionService.MigrateArtwork(current, updated);
+            GraphicOverlayService.Validate(updated);
+            if (updated.Composition is { } composition)
+                MotionCompositionService.Plan(updated with { Composition = null }, composition.Settings,
+                    composition.SourceDuration, _host.Project.FrameRate, composition.ExitDuration);
+        }
         catch (InvalidDataException ex)
         {
             _host.SetStatus(ex.Message);

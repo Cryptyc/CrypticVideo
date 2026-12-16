@@ -16,7 +16,7 @@ internal sealed record GpuCompositeLayer(RenderClip Clip,
     IReadOnlyList<int[]>? MaskPlans = null, ClipMask? CornerPin = null,
     bool OrderedEffects = false, bool ExactClock = false,
     GpuDeliveryGeometry? DeliveryGeometry = null,int SourceWidth=0,int SourceHeight=0,
-    IReadOnlyDictionary<string,GpuOrderedEffect>? GradeLuts=null);
+    IReadOnlyDictionary<string,GpuOrderedEffect>? GradeLuts=null, int MotionRole = 0, double MotionWindowStart = 0, double MotionWindowDuration = 0);
 
 // All rectangles are origin.xy / size.zw, normalized to their enclosing
 // raster. Dedicated source textures contain only the visible fitted image.
@@ -118,6 +118,7 @@ internal sealed class GpuCompositePlan
     public bool PreparedByFfmpeg { get; }
     internal bool ExactFramePlayback { get; }
     public VideoColourSpace NativeHdrProfile { get; }
+    internal bool HasResidentMotion => Layers.Any(l => l.MotionRole != 0);
     private readonly Vector2 _positionSpace;
     private int _liveLayerCount=-1;
 
@@ -127,8 +128,7 @@ internal sealed class GpuCompositePlan
     {
         _positionSpace = positionSpace;
         Layers = Array.AsReadOnly(layers.ToArray());
-        SourcePaths = Array.AsReadOnly(layers.Select(l =>
-            l.IsAdjustment ? "" : l.Clip.SourcePath).ToArray());
+        SourcePaths = Array.AsReadOnly(layers.Select(NativeMotionResidentPlan.Binding).ToArray());
         Graph = graph;
         VideoOutputNode = graph.VideoOutput ?? throw new InvalidOperationException("Typed graph video output is absent.");
         PreparedByFfmpeg = preparedByFfmpeg;
@@ -182,7 +182,10 @@ internal sealed class GpuCompositePlan
     internal static GpuCompositePlan BuildHdrMonitor(RenderSequence sequence,
         IReadOnlyList<MediaAsset> media, int width, int height)
     {
-        sequence=NativeHdrNestedPlan.Flatten(sequence);
+        var resident = NativeMotionResidentPlan.Enabled && NativeMotionResidentPlan.HasGroups(sequence);
+        if (resident && !NativeMotionHdrQualification.Enabled)
+            throw new NotSupportedException("Resident HDR confidence monitoring requires explicit runtime qualification.");
+        if (!resident) sequence=NativeHdrNestedPlan.Flatten(sequence);
         if (!sequence.FrameRate.IsValid || sequence.Clips.Where(c => !c.IsAudio).Any(c =>
             !NativeGpuExportService.IsFrameAligned(c.Start, sequence.FrameRate) ||
             !NativeGpuExportService.IsFrameAligned(c.Duration, sequence.FrameRate) ||
@@ -193,9 +196,14 @@ internal sealed class GpuCompositePlan
             deliveryCanvas: true, deliveryWidth: width, deliveryHeight: height);
         // Offline delivery has independent pixel proof. Live monitoring does
         // not: do not silently display unqualified transfer/effect kernels.
+        if (resident)
+        {
+            NativeMotionHdrQualification.ValidateAdmission(plan,width,height);
+            return plan; // OpenHdrMonitor must prove this exact session before returning.
+        }
         foreach(var layer in plan.Layers)
         {
-            if(layer.IsAdjustment || layer.OrderedEffects || layer.Masks.Count!=0 ||
+             if(layer.IsAdjustment || layer.OrderedEffects || layer.Masks.Count!=0 ||
                 layer.Clip.IsStillImage || layer.Clip.ColourInfo?.Profile!=plan.NativeHdrProfile)
                 throw new NotSupportedException("Live HDR transfer/effects require independent parity qualification; use colour-managed preview or a validated HDR cache.");
         }
@@ -208,6 +216,8 @@ internal sealed class GpuCompositePlan
         IReadOnlyList<GpuCompositePlan> cached)
     {
         if(cached.Count==0)throw new ArgumentException("No cached HDR stages.");
+        if(live?.HasResidentMotion == true || cached.Any(p => p.HasResidentMotion))
+            throw new NotSupportedException("Resident motion requires an independent live HDR session.");
         var basis=live??cached[0];
         var layers=(live?.Layers??Array.Empty<GpuCompositeLayer>()).Concat(cached.SelectMany(p=>p.Layers)).ToArray();
         if(cached.Any(p=>p.NativeHdrProfile!=basis.NativeHdrProfile || p._positionSpace!=basis._positionSpace ||
@@ -225,6 +235,10 @@ internal sealed class GpuCompositePlan
     internal GpuCompositePlan ResizeHdrMonitor(int width,int height)
     {
         if(NativeHdrProfile==VideoColourSpace.Rec709)throw new NotSupportedException("HDR resize requires native HDR.");
+        if (HasResidentMotion && Math.Abs(width / (double)height - 16d / 9d) > .001)
+            throw new NotSupportedException("Resident motion resize requires a matching canvas.");
+        if(HasResidentMotion)
+            return BuildHdrMonitor(Graph.Snapshot,Array.Empty<MediaAsset>(),width,height);
         var settings=Graph.Snapshot.Settings;
         var layers=Layers.Select(l=>l.IsAdjustment?l:l with {
             DeliveryGeometry=GpuDeliveryGeometry.Create(settings,width,height,l.SourceWidth,l.SourceHeight,l.Clip.Fit)
@@ -244,6 +258,12 @@ internal sealed class GpuCompositePlan
         bool deliveryCanvas = false, int deliveryWidth = 0, int deliveryHeight = 0)
     {
         using var timing = RendererProfiler.Measure("GPU native advanced graph planning");
+        if (NativeMotionResidentPlan.Enabled && NativeMotionResidentPlan.HasGroups(sequence))
+            return BuildResidentMotion(sequence, media, preparedByFfmpeg, nativeHdr,
+                exactFramePlayback, deliveryCanvas, deliveryWidth, deliveryHeight);
+        var authoritative = sequence;
+        if (!nativeHdr || deliveryCanvas)
+            sequence = NativeMotionCompositionPlan.Flatten(sequence, allowHdrSingleLayer: nativeHdr && deliveryCanvas);
         if(nativeHdr && deliveryCanvas) sequence=NativeHdrNestedPlan.Flatten(sequence);
         if (sequence.Clips.Any(c => c.PreviewIntermediate is not null))
             throw new NotSupportedException("Alpha-preserving FFV1 clip intermediates use software video preview.");
@@ -279,7 +299,8 @@ internal sealed class GpuCompositePlan
             new RenderGraphRequest(deliveryCanvas ? positionSpace.Width : 960,
                 deliveryCanvas ? positionSpace.Height : 540, working,
                 IncludeVideo: true, IncludeAudio: false),
-            previous?.PreparedByFfmpeg == false && !preparedByFfmpeg ? previous.Graph : null);
+            ReferenceEquals(authoritative, sequence) && previous?.PreparedByFfmpeg == false && !preparedByFfmpeg
+                ? previous.Graph : null);
         var nodes = graph.Nodes.Where(node => node.Stage is
             RenderStage.VideoComposite or RenderStage.VideoAdjustment).ToArray();
         if (nodes.Length is < 1 or > MaximumStages)
@@ -665,9 +686,61 @@ internal sealed class GpuCompositePlan
         RendererProfiler.Observe("Incremental graph reused nodes", graph.Delta.ReusedNodes);
         RendererProfiler.Observe("Incremental graph reused subtrees", graph.ReusedSubtrees);
         RendererProfiler.Observe("Incremental graph dirty nodes", graph.Delta.DirtyNodes.Count);
+        // Native flattening is video-only execution lowering, never the
+        // timeline snapshot exposed to audio/master and invalidation callers.
+        if (!ReferenceEquals(authoritative, sequence))
+            graph = RenderExecutionGraphBuilder.Build(authoritative, graph.Request);
         return new GpuCompositePlan(list, graph, preparedByFfmpeg, nativeHdr ? working : VideoColourSpace.Rec709, exactFramePlayback,
             deliveryCanvas ? new Vector2(positionSpace.Width,
                 positionSpace.Width * (float)outputCanvas.Height / outputCanvas.Width) : new Vector2(960, 540));
+    }
+
+    private static GpuCompositePlan BuildResidentMotion(RenderSequence sequence,
+        IReadOnlyList<MediaAsset> media, bool preparedByFfmpeg, bool nativeHdr,
+        bool exactFramePlayback, bool deliveryCanvas, int deliveryWidth, int deliveryHeight)
+    {
+        if (preparedByFfmpeg || nativeHdr && !deliveryCanvas)
+            throw new NotSupportedException("Resident HDR motion requires explicit delivery geometry.");
+        var width = deliveryCanvas ? (deliveryWidth == 0 ? sequence.Settings.Width : deliveryWidth) : 960;
+        var height = deliveryCanvas ? (deliveryHeight == 0 ? sequence.Settings.Height : deliveryHeight) : 540;
+        var surrogate = NativeMotionResidentPlan.Root(sequence, width, height);
+        media = NativeMotionResidentPlan.WithArtworkMedia(sequence, media);
+        var root = Build(surrogate, media, nativeHdr: nativeHdr, exactFramePlayback: exactFramePlayback,
+            deliveryCanvas: deliveryCanvas, deliveryWidth: width, deliveryHeight: height);
+        if (root.Layers.Any(l => GpuOpticalFlowTiming.WantsFlow(l.Clip) ||
+            l.Clip.Effects.EffectStack?.Any(e => e.Enabled && StackEffectRules.IsTemporal(e.Kind)) == true))
+            throw new NotSupportedException("Resident group sessions do not yet admit temporal or optical flow root stages.");
+        var groups = sequence.Clips.Where(c => c.NestedSequence?.TransparentComposition == true)
+            .ToDictionary(c => c.ClipId, StringComparer.Ordinal);
+        var layers = new List<GpuCompositeLayer>();
+        foreach (var parent in root.Layers)
+        {
+            if (!groups.TryGetValue(parent.Clip.ClipId, out var original))
+            { layers.Add(parent); continue; }
+            // Child signal is SDR, even for HDR output. Only the completed
+            // transparent texture is converted at the parent's source edge.
+            var child = Build(original.NestedSequence!, media, exactFramePlayback: exactFramePlayback,
+                deliveryCanvas: deliveryCanvas, deliveryWidth: width, deliveryHeight: height);
+            if (child.Layers.Any(l => l.IsAdjustment || l.OrderedEffects ||
+                l.Clip.TimeRemap.Enabled || l.Clip.Effects.EffectStack?.Any(e => e.Enabled) == true))
+                throw new NotSupportedException("Unsupported resident child shader operation.");
+            foreach (var layer in child.Layers)
+                layers.Add(layer with { MotionRole = 1,
+                    MotionWindowStart = original.Start, MotionWindowDuration = original.Duration,
+                    Clip = layer.Clip with { Start = original.Start + layer.Clip.Start - original.SourceIn } });
+            if (parent.DeliveryGeometry is { } raster &&
+                (raster.RasterWidth != width || raster.RasterHeight != height))
+                throw new NotSupportedException("Resident parent raster must match group output.");
+            layers.Add(parent with { MotionRole = 2 });
+        }
+        if (layers.Count is < 1 or > MaximumStages ||
+            layers.Sum(l => l.DeliveryGeometry is { } g ? (long)g.RasterWidth * g.RasterHeight : 0L) > 67_108_864)
+            throw new NotSupportedException("Resident groups exceed the native stage/raster budget.");
+        // Retain the actual snapshot for audio, clocks, invalidation and
+        // diagnostics; the surrogate is only used to validate shader stages.
+        var graph = RenderExecutionGraphBuilder.Build(sequence, root.Graph.Request);
+        return new GpuCompositePlan(layers, graph, false, root.NativeHdrProfile,
+            exactFramePlayback, root._positionSpace);
     }
 
     // Mirrors the native size-keyed scratch slots. Reserve the maximum
@@ -803,6 +876,17 @@ internal sealed class GpuCompositePlan
                         sourceTime = SequenceTimecode.SecondsAt(
                             (long)Math.Round(clip.SourceIn * rate.Value) + localFrame, rate);
                 }
+            }
+            if (l.MotionRole == 1)
+            {
+                if (exportIndex is { } groupFrame && exportRate is { } groupRate)
+                {
+                    var startFrame = (long)Math.Round(l.MotionWindowStart * groupRate.Value);
+                    var endFrame = (long)Math.Round((l.MotionWindowStart + l.MotionWindowDuration) * groupRate.Value);
+                    active &= groupFrame >= startFrame && groupFrame < endFrame;
+                }
+                else active &= timelineTime >= l.MotionWindowStart &&
+                    timelineTime < l.MotionWindowStart + l.MotionWindowDuration;
             }
             if(cachedActive && i<_liveLayerCount)active=false;
             times[i] = active

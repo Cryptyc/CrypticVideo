@@ -23,7 +23,7 @@ internal static class TimelineNestedGraph
         IReadOnlyList<PlannedClip> Clips);
 
     private static readonly Regex OutputLabels = new(
-        @"\[(base\d+|video\d+|adjOriginal\d+|adjWork\d+|fx(?:Low|High|LowReady|HighReady|Mixed)(?:source)?\d+_\d+|expanded(?:source)?\d+_\d+(?:lo|hi)?(?:original|work|processed|result)|flowshutter(?:source)?\d+_\d+(?:lo|hi)?(?:color|original|base|ref|mix|det|blur|mask|fullmask|filtered)|mask(?:original|input|filtered|result|coverage|weight|base)\d+|maskraster(?:fx|clip|adj)\d+_[A-Za-z0-9]+|audio\d+|track\d+(?:programme|send|detector|ducked)?|route(?:Raw|Pre|FaderIn|PreSend|Post|DetectorProgramme|DetectorTap|Detector|Ducked|Main|PostSend|Send|Bus|SpeakerTrack|SpeakerBus)\d+(?:_\d+)*|vout|aout)\]",
+        @"\[(base\d+|video\d+|adjOriginal\d+|adjWork\d+|fx(?:Low|High|LowReady|HighReady|Mixed)(?:source)?\d+_\d+|expanded(?:source)?\d+_\d+(?:lo|hi)?(?:original|work|processed|result)|flowshutter(?:source)?\d+_\d+(?:lo|hi)?(?:color|original|base|ref|mix|det|blur|mask|fullmask|filtered)|mask(?:original|input|filtered|result|coverage|weight|base)\d+|maskraster(?:fx|clip|adj)\d+_[A-Za-z0-9]+|blend(?:canvas|top|alpha|mask|under|below|belowrgb|toprgb|mixed|layer|backalpha|backmask|original|corrected)\d+|audio\d+|track\d+(?:programme|send|detector|ducked)?|route(?:Raw|Pre|FaderIn|PreSend|Post|DetectorProgramme|DetectorTap|Detector|Ducked|Main|PostSend|Send|Bus|SpeakerTrack|SpeakerBus)\d+(?:_\d+)*|vout|aout)\]",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static readonly Regex InputLabels = new(
         @"\[(?<index>\d+):(?<media>[va]):0\](?<trim>a?trim=duration=)?",
@@ -70,6 +70,10 @@ internal static class TimelineNestedGraph
         bool includeVideo, bool includeAudio, bool padAudio, bool hardwareVideo,
         bool cudaCompositing = false)
     {
+        bool HasComposition(RenderSequence value) => value.TransparentComposition ||
+            value.Clips.Any(c => c.NestedSequence is { } child && HasComposition(child));
+        if ((hardwareVideo || cudaCompositing) && HasComposition(sequence))
+            throw new NotSupportedException("Grouped graphics require the alpha-capable software composition path.");
         var nextInput = 0;
         var root = Plan(sequence, "", ref nextInput);
         var parts = new List<string>();
@@ -89,7 +93,7 @@ internal static class TimelineNestedGraph
             var clip = node.Clips[i];
             if (clip.Child is null) continue;
 
-            var needsVideo = includeVideo && !clip.Clip.IsAudio;
+            var needsVideo = includeVideo && TimelineRenderService.ConsumesVideo(sequence, clip.Clip);
             var needsAudio = includeAudio && usesAudio[i];
             if (!needsVideo && !needsAudio) continue;
 
@@ -113,7 +117,8 @@ internal static class TimelineNestedGraph
             : settings;
         var local = TimelineRenderService.BuildPlainFilterGraph(sequence,
             localSettings, includeVideo, includeAudio, padAudio, hardwareVideo,
-            cudaCompositing, letterbox: node.Prefix.Length == 0);
+            cudaCompositing, letterbox: node.Prefix.Length == 0,
+            transparent: sequence.TransparentComposition && includeVideo);
         // All internally-generated graph labels are private to this
         // sequence, except the root [vout] / [aout] pads used by callers.
         if (node.Prefix.Length > 0)

@@ -506,7 +506,7 @@ internal sealed class NativeHdrMonitorView : Grid
                             try
                             {
                                 var candidate=width==requestedWidth?plan:plan.ResizeHdrMonitor(width,height);
-                                native=NativeGpuCompositor.OpenHdrMonitor(candidate,width,height);
+                                native=NativeGpuCompositor.OpenHdrMonitor(candidate,width,height,cancellation);
                                 void PrepareFrame(double at)
                                 {
                                     var (times,layers)=candidate.Evaluate(at);

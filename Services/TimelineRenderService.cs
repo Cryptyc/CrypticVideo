@@ -60,7 +60,8 @@ internal sealed record RenderSequence(IReadOnlyList<RenderClip> Clips,
     int? OriginalAudioStripCount = null,
     [property: System.Text.Json.Serialization.JsonIgnore] bool RoutingTapPostFader = false,
     [property: System.Text.Json.Serialization.JsonIgnore] int? RoutingTrackTap = null,
-    IReadOnlyDictionary<string, int>? PreparedBusTracks = null)
+    IReadOnlyDictionary<string, int>? PreparedBusTracks = null,
+    bool TransparentComposition = false)
 {
     public SequenceFrameRate FrameRate => Settings.FrameRate;
     /// <summary>Decimal rate for arithmetic; pass <see cref="FrameRate"/> to FFmpeg.</summary>
@@ -238,8 +239,18 @@ internal static class TimelineRenderService
                     if (clip.TimeRemap.Enabled)
                         throw new InvalidOperationException(
                             "Time remapping requires moving footage, not a title.");
-                    source = GraphicOverlayService.GetOrCreateTitle(title, sequence.Settings);
-                    still = true;
+                    if (title.Composition is not null)
+                    {
+                        nested = MotionCompositionService.Capture(title, sequence.Settings,
+                            clip.SourceIn + clip.Duration, clip.Id);
+                        source = "";
+                        still = false;
+                    }
+                    else
+                    {
+                        source = GraphicOverlayService.GetOrCreateTitle(title, sequence.Settings);
+                        still = true;
+                    }
                     hasAudio = false;
                 }
                 else
@@ -322,7 +333,9 @@ internal static class TimelineRenderService
                     StableVideoClock: RequiresStableSourceClock(asset, sequence.Settings.FrameRate,
                         clip.IsAudio, still, clip.IsAdjustmentLayer, clip.TimeRemap.Enabled, nested),
                      MaskSourceAspect: nested?.Settings.AspectRatio??MaskGeometry.SourceAspect(asset,sequence.Settings.AspectRatio),
-                    ColourInfo: asset?.ColourInfo ??
+                    ColourInfo: nested?.TransparentComposition == true
+                        ? new MediaColourInfo(Detected: SourceColourOverride.Rec709, FullRange: true, Rgb: true)
+                        : asset?.ColourInfo ??
                         (nested is not null ? new MediaColourInfo(
                             Detected: project.ColourSettings.WorkingSpace switch
                             {
@@ -546,14 +559,21 @@ internal static class TimelineRenderService
             includeAudio, padAudio, hardwareVideo, cudaCompositing);
     }
 
+    internal static bool ConsumesVideo(RenderSequence sequence, RenderClip clip) =>
+        !clip.IsAudio && (sequence.Tracks is null || clip.TrackIndex < 0 ||
+            clip.TrackIndex >= sequence.Tracks.Count || sequence.Tracks[clip.TrackIndex].Visible);
+
     internal static string BuildPlainFilterGraph(RenderSequence sequence, ExportSettings settings,
         bool includeVideo = true, bool includeAudio = true,
         bool padAudio = false, bool hardwareVideo = false,
         bool cudaCompositing = false, bool letterbox = true, bool transparent = false)
     {
         if (transparent && (!includeVideo || includeAudio || cudaCompositing || hardwareVideo ||
-            sequence.Clips.Count != 1 || sequence.Clips[0].IsAdjustmentLayer ||
-            sequence.Clips[0].NestedSequence is not null || sequence.Clips[0].BlendMode != ClipBlendMode.Normal ||
+            (sequence.TransparentComposition
+                ? VideoColourManagement.Hdr(sequence.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709) ||
+                    sequence.Clips.Any(c => c.IsAudio || c.IsAdjustmentLayer || c.NestedSequence is not null)
+                : sequence.Clips.Count != 1 || sequence.Clips[0].IsAdjustmentLayer ||
+                    sequence.Clips[0].NestedSequence is not null || sequence.Clips[0].BlendMode != ClipBlendMode.Normal) ||
             settings.OutputColour != (sequence.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709) ||
             (settings.SdrPreview && VideoColourManagement.Hdr(settings.OutputColour))))
             throw new NotSupportedException("Transparent intermediate requires one independent clip in the original working transfer.");
@@ -622,10 +642,7 @@ internal static class TimelineRenderService
         // the already composited layers *at their point in this ordering*.
         var sorted = sequence.Clips.Select((clip, index) =>
             (clip, index: sourceIndices[index], originalIndex: index))
-            .Where(item => !item.clip.IsAudio &&
-                (sequence.Tracks is null ||
-                 item.clip.TrackIndex >= sequence.Tracks.Count ||
-                 sequence.Tracks[item.clip.TrackIndex].Visible))
+            .Where(item => ConsumesVideo(sequence, item.clip))
             .OrderByDescending(item => item.clip.TrackIndex)
             .ThenBy(item => item.clip.IsAdjustmentLayer ? 1 : 0)
             .ThenBy(item => item.clip.Start)
@@ -779,7 +796,8 @@ internal static class TimelineRenderService
                 output.Append(BlendFilterBuilder.Composite(clip.BlendMode, layer,
                     placeX + placeY, canvasWidth, canvasHeight,
                     sequence.FrameRate.Ffmpeg, seconds,
-                    VideoColourManagement.OverlayOptions(working, cudaCompositing)));
+                    VideoColourManagement.OverlayOptions(working, cudaCompositing),
+                    transparentBase: sequence.TransparentComposition));
                 continue;
             }
             output.Append($"[base{layer}][video{layer}]" +
@@ -985,16 +1003,14 @@ internal static class TimelineRenderService
         sequence = vst3.Sequence;
         if (settings.CaptionDelivery != SubtitleDeliveryMode.BurnIn)
             sequence = CaptionDeliveryService.WithoutBurnedCaptions(sequence);
-        if (settings.Format != ProfessionalExportFormat.Mp4 ||
+        var professional = settings.Format != ProfessionalExportFormat.Mp4 ||
             settings.TwoPass || settings.SubtitleFile is not null ||
-            settings.SubtitleSrtText is not null)
-            return await ProfessionalRenderService.RenderAsync(
-                sequence, settings, progress, token, background);
+            settings.SubtitleSrtText is not null;
         // Try the optional native video backend independently of the CLI
         // encoder list. A rejected/failed native session cannot overwrite
         // the existing delivery and retries the unchanged encoder pipeline.
         var nativeFellBack = false;
-        if (NativeGpuExportService.ShouldTry(sequence, settings, background))
+        if (!professional && NativeGpuExportService.ShouldTry(sequence, settings, background))
         {
             try
             {
@@ -1011,6 +1027,10 @@ internal static class TimelineRenderService
             }
         }
         token.ThrowIfCancellationRequested();
+        await using var motion = await NativeMotionCompositionPreparation.PrepareAsync(sequence, settings, progress, token);
+        sequence = motion.Sequence;
+        if (professional)
+            return await ProfessionalRenderService.RenderAsync(sequence, settings, progress, token, background);
         await using var reverse=await OpticalReversePreparation.PrepareAsync(sequence,token);
         sequence=reverse.Sequence;
         var available = await DetectEncodersAsync(token);

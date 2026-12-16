@@ -21,6 +21,9 @@ internal static class GpuLivePlanCompatibility
             RenderNodeContext.From(current.Graph.Snapshot) != RenderNodeContext.From(next.Graph.Snapshot))
             return false;
 
+        if ((current.HasResidentMotion || next.HasResidentMotion) &&
+            (!current.HasResidentMotion || !next.HasResidentMotion ||
+             !current.SourcePaths.SequenceEqual(next.SourcePaths, StringComparer.OrdinalIgnoreCase))) return false;
         // Timing reuse requires an unambiguous captured identity in both
         // snapshots, not merely a nonempty string on a layer.
         static HashSet<string> UniqueIds(RenderSequence sequence) => sequence.Clips
@@ -35,7 +38,8 @@ internal static class GpuLivePlanCompatibility
         {
             var before = current.Layers[index];
             var after = next.Layers[index];
-            if (before.IsAdjustment != after.IsAdjustment || before.ExactClock != after.ExactClock)
+            if (before.MotionRole != after.MotionRole ||
+                before.IsAdjustment != after.IsAdjustment || before.ExactClock != after.ExactClock)
                 return false;
 
             var left = before.Clip;

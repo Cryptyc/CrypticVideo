@@ -98,11 +98,17 @@ internal static class NativeGpuExportService
         var hdr = VideoColourManagement.Hdr(working);
         if (hdr && (!string.Equals(Environment.GetEnvironmentVariable(HdrOptInVariable), "1", StringComparison.Ordinal) ||
             settings.Codec != ExportVideoCodec.Hevc || settings.OutputColour != working)) return false;
-        if(hdr)
+        try
         {
-            try { sequence=NativeHdrNestedPlan.Flatten(sequence); }
-            catch(NotSupportedException) { return false; }
+            if (NativeMotionResidentPlan.Enabled && NativeMotionResidentPlan.HasGroups(sequence))
+                sequence = NativeMotionResidentPlan.Admission(sequence, settings.Width, settings.Height);
+            else
+            {
+                sequence = NativeMotionCompositionPlan.Flatten(sequence, allowHdrSingleLayer: hdr);
+                if (hdr) sequence = NativeHdrNestedPlan.Flatten(sequence);
+            }
         }
+        catch (NotSupportedException) { return false; }
         if (background || !Enum.IsDefined(settings.AudioLayout) || settings.Format != ProfessionalExportFormat.Mp4 ||
             settings.Mode is not (ExportEncoderMode.Automatic or ExportEncoderMode.HardwareOnly) ||
             settings.Codec is not (ExportVideoCodec.H264 or ExportVideoCodec.Hevc or ExportVideoCodec.Av1) ||
@@ -203,11 +209,30 @@ internal static class NativeGpuExportService
                 foreach(long anchor in new[]{0L,length/2,Math.Max(0,length-3)})
                     for(long j=anchor;j<Math.Min(length,anchor+3);j++) Add(start+j);
             }
-            if (clip.VideoFadeIn > 0)
-                Around(clip.Start + clip.VideoFadeIn / 2);
-            if (clip.VideoFadeOut > 0)
-                Around(clip.Start + (clip.VideoFadeOutAt ??
-                    (clip.Duration - clip.VideoFadeOut)) + clip.VideoFadeOut / 2);
+            // FadeLead is the number of authored seconds preceding the
+            // retained window. Sample the actual visible fade intersection.
+            void FadeWitness(double localStart, double length)
+            {
+                if(length <= 0) return;
+                var a = Math.Max(0, localStart);
+                var b = Math.Min(clip.Duration, localStart + length);
+                if(b <= a) return;
+                // Preserve the ordinary delivery witness budget for
+                // untrimmed fades; clipped fades additionally sample their
+                // retained boundaries where the original clock differs.
+                if(clip.VideoFadeLead>0 || localStart<0 || localStart+length>clip.Duration+1e-8)
+                {
+                    Around(clip.Start+a);
+                    Around(clip.Start+b);
+                }
+                Around(clip.Start + (a+b)/2);
+            }
+            if (clip.VideoTransition != VideoTransitionKind.None)
+            {
+                FadeWitness(-clip.VideoFadeLead, clip.VideoFadeIn);
+                FadeWitness((clip.VideoFadeOutAt ?? (clip.Duration - clip.VideoFadeOut)) -
+                    clip.VideoFadeLead, clip.VideoFadeOut);
+            }
             foreach (var lane in clip.Keyframes.Where(k=>k.Property!=ClipKeyframeProperty.VolumeDb).GroupBy(k=>k.Property))
             {
                 var keys=lane.OrderBy(k=>k.Time).ToArray();
@@ -522,13 +547,17 @@ internal static class NativeGpuExportService
         {
             progress?.Report(new RenderProgress(0, "Checking native GPU export sources…"));
             var hdr = VideoColourManagement.Hdr(settings.OutputColour);
-            var videoSequence=hdr?NativeHdrNestedPlan.Flatten(sequence):sequence;
-            var samples = ParityFrames(videoSequence, settings.Width, settings.Height);
+            var resident = NativeMotionResidentPlan.Enabled && NativeMotionResidentPlan.HasGroups(sequence);
+            var videoSequence = resident ? sequence : NativeMotionCompositionPlan.Flatten(sequence, allowHdrSingleLayer: hdr);
+            if (hdr && !resident) videoSequence=NativeHdrNestedPlan.Flatten(videoSequence);
+            var admission = resident ? NativeMotionResidentPlan.Admission(sequence, settings.Width, settings.Height) : videoSequence;
+            var samples = resident ? NativeMotionResidentPlan.ParityFrames(sequence,settings.Width,settings.Height) :
+                ParityFrames(admission, settings.Width, settings.Height);
             using var sourceLease = new SourceReadLease(sequence, token);
             // Probe originals rather than using UI media/proxy metadata or
             // inventing dimensions from the sequence canvas.
             var media = new List<MediaAsset>();
-            foreach (var source in videoSequence.Clips.Where(c => !c.IsAudio &&
+            foreach (var source in admission.Clips.Where(c => !c.IsAudio &&
                          !c.IsStillImage && !c.IsAdjustmentLayer)
                      .Select(c => c.SourcePath).Distinct(StringComparer.OrdinalIgnoreCase))
             {
@@ -540,13 +569,13 @@ internal static class NativeGpuExportService
                     (info.BitDepth==10 ? asset.PixelFormat is not ("yuv420p10le" or "p010le") :
                         asset.PixelFormat is not ("yuv420p" or "nv12")) ||
                     (!HasExactVideoCadence(asset,sequence.FrameRate) && !(GpuOpticalFlowTiming.Enabled &&
-                        videoSequence.Clips.Where(c=>!c.IsAudio && !c.IsStillImage && !c.IsAdjustmentLayer &&
+                        admission.Clips.Where(c=>!c.IsAudio && !c.IsStillImage && !c.IsAdjustmentLayer &&
                             string.Equals(c.SourcePath,source,StringComparison.OrdinalIgnoreCase)).All(GpuOpticalFlowTiming.WantsFlow))))
                     throw new NotSupportedException("Native export requires matching colour profile, bit depth, " +
                         "unrotated original video and sequence cadence. Other sources use FFmpeg.");
                 media.Add(asset);
             }
-            samples=await AddFlowWitnessesAsync(videoSequence,media,samples,token).ConfigureAwait(false);
+            samples=await AddFlowWitnessesAsync(admission,media,samples,token).ConfigureAwait(false);
             if(outputReference is not null)
                 samples=samples.Where(i=>i>=firstFrame && i<firstFrame+FrameCount(reference))
                     .Select(i=>i-firstFrame).Concat(new[]{0L,FrameCount(reference)-1}).Distinct().OrderBy(i=>i).ToArray();
@@ -556,7 +585,8 @@ internal static class NativeGpuExportService
                 throw new IOException("Native delivery exceeds the reserved parity scratch budget.");
             // WIC converts PNGs to BGRA8. Reject high-precision originals
             // even when a still's captured colour metadata was absent.
-            foreach (var still in videoSequence.Clips.Where(c => !c.IsAudio &&
+            var stillInputs = resident ? TimelineNestedGraph.LeafInputs(sequence) : admission.Clips;
+            foreach (var still in stillInputs.Where(c => !c.IsAudio &&
                          c.IsStillImage && !c.IsAdjustmentLayer)
                      .Select(c => c.SourcePath).Distinct(StringComparer.OrdinalIgnoreCase))
             {
@@ -574,12 +604,12 @@ internal static class NativeGpuExportService
                     throw new NotSupportedException("Native delivery requires original PNG dimensions.");
                 media.Add(asset);
             }
-            if (!videoSequence.Clips.Any(c => !c.IsAudio && !c.IsStillImage && !c.IsAdjustmentLayer))
+            if (!resident && !videoSequence.Clips.Any(c => !c.IsAudio && !c.IsStillImage && !c.IsAdjustmentLayer))
                 throw new NotSupportedException("Native export requires at least one video source.");
-            var plan = GpuCompositePlan.Build(videoSequence, media,nativeHdr:hdr, deliveryCanvas: true,
+            var plan = GpuCompositePlan.Build(sequence, media,nativeHdr:hdr, deliveryCanvas: true,
                 deliveryWidth: settings.Width, deliveryHeight: settings.Height);
             if (plan.PreparedByFfmpeg ||
-                !plan.Layers.Any(l => !l.IsAdjustment && !l.Clip.IsStillImage &&
+                !resident && !plan.Layers.Any(l => !l.IsAdjustment && !l.Clip.IsStillImage &&
                     l.Clip.Start <= 0 && l.Clip.Start + l.Clip.Duration > 0))
                 throw new NotSupportedException("Native export requires original video at timeline start.");
             var destination = Path.GetFullPath(settings.Destination);
