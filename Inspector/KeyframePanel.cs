@@ -43,9 +43,9 @@ internal sealed class KeyframePanel : UserControl
         _host.BeginEdit();
     }
 
-    private void LinkedGestureChanged()
+    private bool LinkedGestureChanged()
     {
-        if (_gestureClip is not { } clip || _acceptedKeys is not { } before) return;
+        if (_gestureClip is not { } clip || _acceptedKeys is not { } before) return false;
         if (_host.SelectedClip != clip || _host.Project.LockedTracks[clip.TrackIndex] ||
             !LinkedAnimationEditing.TryMirror(_host.Project,clip,before))
         {
@@ -54,10 +54,11 @@ internal sealed class KeyframePanel : UserControl
             _host.SetStatus("Animation edit rejected: linked key collision, locked track or incompatible clip bounds.");
             _curve.InvalidateVisual();
             _dope.InvalidateVisual();
-            return;
+            return false;
         }
         _acceptedKeys = clip.Keyframes.ToArray();
         _host.ClipChangedLive(clip);
+        return true;
     }
 
     private void EndLinkedGesture()
@@ -461,8 +462,9 @@ internal sealed class KeyframePanel : UserControl
         if (_host.Project.LockedTracks[clip.TrackIndex]) return;
         BeginLinkedGesture();
         clip.SetKeyframe(property,time,value);
-        LinkedGestureChanged();
+        var accepted=LinkedGestureChanged();
         EndLinkedGesture();
+        if(!accepted)return;
         _host.ClipChanged(clip);
         _host.SetStatus($"Added {property} keyframe at {time:0.00}s in {clip.Name}.");
     }
@@ -476,7 +478,7 @@ internal sealed class KeyframePanel : UserControl
         if (_host.Project.LockedTracks[clip.TrackIndex]) return;
         BeginLinkedGesture();
         var changed = clip.RemoveKeyframe(property,time);
-        if (changed) LinkedGestureChanged();
+        if (changed) changed=LinkedGestureChanged();
         EndLinkedGesture();
         if (changed) _host.ClipChanged(clip);
         _host.SetStatus(changed ? "Keyframe removed." : "No keyframe at this playhead position.");

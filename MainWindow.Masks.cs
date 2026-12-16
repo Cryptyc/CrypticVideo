@@ -58,7 +58,7 @@ public partial class MainWindow
             (mask.Application != MaskApplication.CornerPin || CornerPinFilter.NeutralTarget(clip)));
         // Transform mode and key-colour sampling own the viewer pointer.
         _maskOverlay.IsHitTestVisible =
-            _maskOverlay.Editable && !_viewerTransformEnabled &&
+            _maskOverlay.Editable && !_viewerTransformEnabled && !_viewerMotionPathEnabled &&
             _keyColorPicker?.Active != true;
     }
 

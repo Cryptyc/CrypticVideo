@@ -52,9 +52,10 @@ internal static class StackEffectAutomation
             var next = keys[i];
             if (time >= next.Time) continue;
             if (next.Time <= previous.Time) return next.Amount;
-            var value = ClipKeyframeMath.Ease(
-                (time - previous.Time) / (next.Time - previous.Time),
-                previous.Easing);
+            var t = Math.Clamp((time - previous.Time) / (next.Time - previous.Time),0,1);
+            var value = previous.Easing == KeyframeEasing.Bezier
+                ? ClipKeyframeMath.Cubic(0,previous.CurveOut,previous.CurveIn,1,t)
+                : ClipKeyframeMath.Ease(t,previous.Easing);
             return previous.Amount + (next.Amount - previous.Amount) * value;
         }
         return keys[^1].Amount;
@@ -77,8 +78,7 @@ internal static class StackEffectAutomation
         var old = existing.FirstOrDefault(k => Math.Abs(k.Time - at) <
             0.5 / Math.Max(1, fps));
         var next = existing.Where(k => old is null || !ReferenceEquals(k, old))
-            .Append(new StackAmountKeyframe(at, amount,
-                old?.Easing ?? KeyframeEasing.Linear))
+            .Append(old is null ? new StackAmountKeyframe(at,amount) : old with {Time=at,Amount=amount})
             .OrderBy(k => k.Time).ToArray();
         if (next.Length > 64)
             throw new InvalidOperationException("Maximum 64 animated points per effect.");
@@ -112,6 +112,7 @@ internal static class StackEffectAutomation
                 KeyframeEasing.EaseInOut =>
                     $"{fraction}*{fraction}*(3-2*{fraction})",
                 KeyframeEasing.Hold => "0",
+                KeyframeEasing.Bezier => $"({fraction}*(({N(3*a.CurveOut)})+{fraction}*(({N(3*(a.CurveIn-2*a.CurveOut))})+{fraction}*({N(1+3*(a.CurveOut-a.CurveIn))}))))",
                 _ => fraction
             };
             var next = $"({N(a.Amount)}+({N(b.Amount - a.Amount)})*({eased}))";
@@ -156,13 +157,28 @@ internal static class StackEffectAutomation
         }
         Put(from); Put(end);
         foreach(var key in keys)
-            if(key.Time>from && key.Time<end)Put(key.Time,key.Easing);
+            if(key.Time>=from && key.Time<=end)
+                list[Math.Clamp(key.Time-from,0,duration)] = key with {Time=Math.Clamp(key.Time-from,0,duration)};
         for(int i=0;i+1<keys.Count;i++)
         {
             var left=keys[i];var right=keys[i+1];
             var lo=Math.Max(from,left.Time);var hi=Math.Min(end,right.Time);
             if(hi<=lo)continue;
             var full=lo==left.Time && hi==right.Time;
+            if(left.Easing==KeyframeEasing.Bezier)
+            {
+                var at=Math.Clamp(lo-from,0,duration);
+                if(full) { list[at]=left with {Time=at}; continue; }
+                var span=right.Time-left.Time;
+                var (a,b,c,d)=ClipKeyframeMath.Subcurve(0,left.CurveOut,left.CurveIn,1,
+                    (lo-left.Time)/span,(hi-left.Time)/span);
+                var valueSpan=d-a;
+                var control1=valueSpan>1e-12?Math.Clamp((b-a)/valueSpan,0,1):0;
+                var control2=valueSpan>1e-12?Math.Clamp((c-a)/valueSpan,control1,1):1;
+                list[at]=new StackAmountKeyframe(at,Evaluate(effect,lo),KeyframeEasing.Bezier)
+                    {CurveOut=control1,CurveIn=control2};
+                continue;
+            }
             var easing=full || left.Easing is KeyframeEasing.Linear or KeyframeEasing.Hold
                 ?left.Easing:KeyframeEasing.Linear;
             Put(lo,easing);
@@ -188,6 +204,25 @@ internal static class StackEffectAutomation
         // JSON project validation caps animation at 64 keyframes.
         return effect with { AmountKeys = ordered.Length <= 64
             ? ordered : Enumerable.Range(0,64).Select(i=>ordered[(int)Math.Round(i*(ordered.Length-1)/63d)]).ToArray() };
+    }
+
+    // Segment edits change the immutable key record, not a render-only
+    // approximation. Keep the appearance basis unless endpoints change.
+    internal static StackEffect SetCurve(StackEffect effect,int slot,double time,KeyframeEasing easing,double outValue,double inValue)
+    {
+        if (!Enum.IsDefined(easing) || !double.IsFinite(outValue) || !double.IsFinite(inValue) ||
+            outValue<0 || inValue>1 || outValue>inValue) throw new InvalidOperationException("Invalid ordered curve handles.");
+        var keys=Keys(effect,slot)?.ToArray() ?? Array.Empty<StackAmountKeyframe>();
+        var i=Array.FindIndex(keys,k=>Math.Abs(k.Time-time)<1e-8);
+        if(i<0 || i+1>=keys.Length) return effect;
+        keys[i]=keys[i] with { Easing=easing, CurveOut=outValue,CurveIn=inValue };
+        return slot switch
+        {
+            0=>effect with {AmountKeys=keys},
+            1=>effect with {Parameter1Keys=keys},
+            2=>effect with {Parameter2Keys=keys},
+            _=>effect
+        };
     }
 
     public static StackEffect FitToDuration(StackEffect effect,double duration)

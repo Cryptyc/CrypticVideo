@@ -231,7 +231,7 @@ internal sealed class KeyframeCurveEditor : Control
         var point = e.GetPosition(this);
         if (!Graph.Contains(point)) return;
         var hit = ShowVelocity ? null : Hit(point);
-        if (hit is null)
+        if (hit is null || !ShowVelocity)
         {
             var keys = EditedClip.Keyframes.Where(k => k.Property == Property)
                 .OrderBy(k => k.Time).ToArray();
@@ -240,6 +240,7 @@ internal sealed class KeyframeCurveEditor : Control
                 var dx = handle.Position.X - point.X;
                 var dy = handle.Position.Y - point.Y;
                 if (dx * dx + dy * dy > 64) continue;
+                if (hit is not null && !e.KeyModifiers.HasFlag(KeyModifiers.Alt)) continue;
                 _dragging = handle.Left;
                 _handle = handle.Side;
                 _handleAnchor = handle.Anchor;

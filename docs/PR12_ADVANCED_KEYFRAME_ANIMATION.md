@@ -1,36 +1,32 @@
 # PR 12 — Advanced keyframe animation
 
-## Inspector workflow
+## Graph and viewer workflow
 
-Choose a clip and open **Keyframe animation**. The graph selector switches between:
+Open Keyframe animation on a selected clip. The value graph has independent outgoing and incoming cubic controls in both time and value. Temporal controls are ordered within the segment so the time coordinate is monotonic. Alt permits selecting a square handle that overlaps a diamond. The velocity graph edits the two endpoint slopes of custom cubic segments; its signed units are property units per second. Ctrl+wheel zooms at the pointer, Ctrl+Shift+wheel pans, and Fit graph resets the time range.
 
-- **Value graph:** select a key at the playhead, choose Custom Bézier, and drag either square handle of its outgoing segment vertically. The ordinary diamond still edits time and value. Handles use fixed one-third and two-third time positions and independent value offsets; arbitrary horizontal time handles are not implemented.
-- **Velocity graph:** signed property units per clip second, derived from the same polynomial. Click to seek; hold jumps have no finite velocity and the display shows zero between keys. This view is read-only.
-- **Spatial motion path:** clip-local transform coordinates, with yellow points for matching-time Position X/Y keys. Drag a paired point to adjust both values in one edit. Red indicates the current playhead position. The view is not a video-overlay editor and unpaired keys are edited using the value graph.
+The spatial graph shows Position X/Y paths and allows matched-time pairs to be dragged together. The viewer toolbar Motion path mode overlays the same path on the letterboxed sequence image using the same position reference as Transform mode; use + Transform keys to create paired points. It is non-exporting, disables competing transform/mask hit testing, and supports a single undo step per drag.
 
-The multi-lane dope sheet supports batch interpolation, in addition to selection, translation, deletion and value nudging. The seven built-in animation presets use frame-aligned clip-local keys and refuse to overwrite any animated target lane. They do not alter existing static properties or unrelated lanes.
+Select multiple dope-sheet keys and apply interpolation together. Volume-key changes in graph/dope-sheet/preset edits are planned at absolute sequence time for all linked clips; locked, out-of-range or colliding companions reject the edit. Curve paste prevalidates all linked targets. Static volume sliders also check linked locks.
 
-## Rendering and data contract
+Seven built-in presets refuse to overwrite an animated lane. Save clip animation as preset captures all clip property curves to a bounded, atomically saved local AnimationPresets.json library, with apply and delete actions. Applying a custom preset scales key times to the target clip duration/frame rate; incompatible lanes or quantized collisions are rejected.
 
-Custom Bézier is an outgoing clip-key mode. The two normalized control offsets are stored on the earlier key and bounded to the property range. The cubic is evaluated with a linear time parameter, so editable value handles, exact derivatives and exact cubic subsegments use the same polynomial. The native GPU compositor obtains per-frame values through the existing managed ClipKeyframeMath evaluator; software preview/export uses the equivalent FFmpeg polynomial expression. No shader ABI changes. The old easing modes retain their definitions. Custom cubic is intentionally not a stack-effect or transition easing mode.
+## Effect parameters
 
-The project DTO, immutable keyframe records, timeline snapshots, curve clipboard and motion templates retain control values. Existing files default to zero offsets and their old interpolation. Trimming custom cubic segments preserves their exact polynomial with a new endpoint derivative pair (except if boundaries collide in the existing project key slot). Legacy eased trim behavior remains a bounded sampled approximation.
+For each existing automatable video stack amount/secondary parameter with at least two keys, expand Edit parameter curve. Pick an outgoing segment, choose interpolation, drag the custom cubic handles or adjust their sliders, and Apply curve. Effect controls use ordered normalized value handles at fixed temporal positions, so interpolation remains within its authored endpoint appearance basis and software blend expressions avoid an expensive per-pixel root solver. This preserves the existing multi-parameter endpoint-rendering architecture rather than changing blur/kernel semantics. Custom stack cubics retain their exact subcurve on trim; source/static-only audio and other unsupported parameters are not made animatable.
 
-## Qualification
+## Rendering
 
-Run from the repository root:
+Clip curves invert the monotonic temporal cubic using bisection in managed evaluation and FFmpeg root() for non-default temporal controls. Default temporal controls keep the direct polynomial. Exact parametric trimming restricts both coordinates and normalizes the resulting subsegment. Project DTOs, history, clipboard, templates and reusable presets retain controls; old records default to the old timing and easing. Native GPU constants use the shared managed evaluator, without an ABI change.
 
+## Local validation
+
+Run:
 ```powershell
 dotnet run -c Debug --project tests/PlaybackEffectsChecks/PlaybackEffectsChecks.csproj
 ```
 
-The new contracts cover endpoints, midpoint, derivative, cropped values at 60fps, dense-key retention, old JSON defaults, snapshot/DTO restoration, curve paste, batch easing, preset collision rejection and software expression identity.
+The expanded managed contracts cover cubic endpoints, slopes, nonuniform temporal controls and trim, persistence, snapshot restore, dense keys, clipboard, user preset fitting, linked absolute-time edits and rollback, and custom stack curves.
 
-Manual Windows acceptance:
-1. Apply a diagonal preset to a video clip. Switch between graph modes, drag a paired motion point, then undo/redo.
-2. Set an asymmetric cubic on Rotation or Zoom, drag both controls and scrub, seek, play continuously, trim and split at noninteger seconds. Compare the original and cropped frames.
-3. Change one handle while playback is active. Confirm cached previews update; compare native GPU preview/export to software preview/export at both endpoints and interior samples.
-4. Repeat at 23.976, 29.97, 59.94 and 120fps. Save/reopen and copy curves between clips. Check locked tracks and linked audio/video.
-5. Verify older projects, title templates and stack-effect automation still render correctly.
+Independent libavutil expression test on FFmpeg 7.1.5: 7,992 non-endpoint samples across eight ordered time-control pairs including degenerate extremes, with repeated root expressions. Maximum absolute error versus 48-step independent bisection: 3.67e-12 value units. This is not a full application or pixel-parity test.
 
-Not qualified by this change: actual Windows build, UI interaction, device rendering, GPU/FFmpeg frame-pixel parity, linked-volume gesture behavior, arbitrary temporal handles, editable velocity graph, user-defined standalone clip presets and effect-parameter curves. No CI workflows are added.
+Manual Windows acceptance remains required: build the application and harness; test curve/velocity/pan/zoom gestures, preview path hit testing, linked locked and offset clips, undo/redo, persistence and presets, and compare native GPU and bundled FFmpeg preview/export at 23.976/29.97/59.94/120 fps including trimmed curves and parameter effects. No CI workflows introduced.

@@ -47,7 +47,7 @@ public partial class MainWindow
         if (_keyColorPicker is not null) _keyColorPicker.Active = false;
         if (_maskOverlay is not null)
             _maskOverlay.IsHitTestVisible =
-                _maskOverlay.Editable && !_viewerTransformEnabled;
+                _maskOverlay.Editable && !_viewerTransformEnabled && !_viewerMotionPathEnabled;
         UpdateViewerTransformOverlay();
         _inspector?.Keying.ShowPicking(false);
         _keyPickClipId = null;

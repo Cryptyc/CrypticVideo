@@ -79,6 +79,48 @@ internal static class AdvancedKeyframeChecks
         var document = ProjectFileService.Capture(model, path, false, 300, 300);
         var reopened = ProjectFileService.ToModel(document, path);
         Require(reopened.Clips.Single().Keyframes.SequenceEqual(layer.Keyframes), "project model conversion lost handles");
+        // Nonlinear temporal handles use inversion on both sides of the crop.
+        var temporal=a with {BezierTimeOut=.08,BezierTimeIn=.92};
+        var original=new[]{temporal,d};
+        var trimmed=ClipKeyframeMath.CropAndRebase(clip.GetEffects(),original,property,.37,3.53,60);
+        for(var i=0;i<=1000;i++)
+        {
+            var t=3.16*i/1000;
+            Require(Math.Abs(ClipKeyframeMath.EvaluateSorted(0,original,t+.37)-
+                ClipKeyframeMath.EvaluateSorted(0,trimmed,t))<1e-7,"parametric trim altered curve");
+        }
+        Require(ClipEffectFilterBuilder.Curve(clip.GetEffects(),original,property).Contains("root("),"temporal software solver absent");
+        Require(!ClipKeyframeMath.ValidTimeControls(.8,.2),"unordered handles accepted");
+        var custom=UserAnimationPresets.Capture(before.Restore(),"Motion test");
+        var fitted=UserAnimationPresets.Fit(custom,new TimelineClip {Duration=8},60);
+        Require(fitted.Count==2 && fitted.Max(k=>k.Time)==8 && fitted[0].BezierOut==a.BezierOut,
+            "user preset scaling lost curve");
+        var effect=StackEffectRules.Create(StackEffectKind.Blur) with
+        {
+            AmountKeys=new[]{new StackAmountKeyframe(0,1,KeyframeEasing.Bezier){CurveOut=.1,CurveIn=.6},
+                new StackAmountKeyframe(4,5)}
+        };
+        Require(StackEffectRules.IsValid(effect,false),"custom effect curve rejected");
+        var crop=StackEffectAutomation.Rebase(effect,.5,3);
+        for(var i=0;i<=120;i++)
+        {
+            var t=i/40d;
+            Require(Math.Abs(StackEffectAutomation.Evaluate(effect,t+.5)-StackEffectAutomation.Evaluate(crop,t))<1e-8,
+                "custom stack crop altered curve");
+        }
+        Require(StackEffectAutomation.Curve(effect)!=StackEffectAutomation.Curve(StackEffectAutomation.SetCurve(effect,0,0,KeyframeEasing.Bezier,.3,.8)),
+            "stack curve controls ignored by software expression");
+        var links=new EditorProject();
+        var v=new TimelineClip{Duration=5,Start=1,LinkGroupId="linked"};
+        var au=new TimelineClip{Duration=4,Start=2,LinkGroupId="linked",IsAudio=true,TrackIndex=1};
+        links.Clips.Add(v);links.Clips.Add(au);
+        v.SetKeyframe(ClipKeyframeProperty.VolumeDb,2,-10,KeyframeEasing.Bezier);
+        Require(LinkedAnimationEditing.TryMirror(links,v,Array.Empty<ClipKeyframe>()) &&
+            au.Keyframes.Single().Time==1,"linked edit was not sequence-time aligned");
+        var previous=v.Keyframes.ToArray();
+        v.SetKeyframe(ClipKeyframeProperty.VolumeDb,0,-5);
+        Require(!LinkedAnimationEditing.TryMirror(links,v,previous) && au.Keyframes.Count==1,
+            "out-of-bounds companion partially mutated");
         Console.WriteLine("PASS advanced keyframe animation contracts");
     }
 }
