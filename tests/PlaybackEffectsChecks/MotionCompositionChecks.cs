@@ -91,6 +91,26 @@ internal static class MotionCompositionChecks
                 png.GetPixel(0, 0).Alpha == 0 && png.GetPixel(width / 2, height / 2).Alpha is >= 190 and <= 193,
                 "exact browser inspection lost full-size transparent composition");
         }
+        var allHidden = artwork with { Composition = artwork.Composition! with
+            { Settings = artwork.Composition.Settings with { Overrides = new[] {
+                new MotionLayerOverride(0, Visible: false), new MotionLayerOverride(1, Opacity: 0) } } } };
+        var invisible = MotionCompositionService.Capture(allHidden, sequence.Settings, 2, "invisible");
+        Require(invisible.Clips.Count == 2 && invisible.Clips.All(c => c.Effects.Opacity == 0),
+            "invisible group lost authored leaves");
+        using (var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2)))
+        {
+            var png = await MotionFullResolutionPreview.RenderAsync(allHidden,
+                sequence.Settings with { Width = width, Height = height }, 1, timeout.Token, ffmpeg);
+            using var bitmap = SKBitmap.Decode(png);
+            Require(bitmap is not null && bitmap.GetPixel(width/2,height/2).Alpha == 0,
+                "invisible group inspection was not transparent");
+        }
+        var hiddenTracks = TimelineTrack.Defaults().ToArray();
+        hiddenTracks[sequence.Clips.Single().TrackIndex] = hiddenTracks[sequence.Clips.Single().TrackIndex] with { Visible = false };
+        var hiddenScene = sequence with { Tracks = hiddenTracks };
+        var hiddenFrame = await Render(hiddenScene, 1);
+        Require(hiddenFrame.Where((_, i) => i % 4 != 3).All(v => v <= 3),
+            "hidden grouped title left pixels or unconnected FFmpeg output");
         Console.WriteLine($"Motion graphics software pixel checks: {timer.Elapsed.TotalMilliseconds:0} ms");
         if (!native) return;
         Require(NativeGpuDecoder.IsInstalled, "Windows rebuilt native runtime is required");
@@ -201,14 +221,16 @@ internal static class MotionCompositionChecks
                     var scene = grouped with { ColourSettings = new ColourManagementSettings(WorkingSpace: profile) };
                     if (profile != VideoColourSpace.Rec709)
                     {
-                        var monitor = GpuCompositePlan.BuildHdrMonitor(scene, Array.Empty<MediaAsset>(), width, height);
-                        Require(monitor.HasResidentMotion && monitor.NativeHdrProfile == profile &&
-                            monitor.HdrSourceProfiles().All(p => p == 0), "HDR monitor converted individual child sources");
-                        using var renderer = NativeGpuCompositor.OpenHdrMonitor(monitor, width, height);
-                        var frame = monitor.Evaluate(1);
-                        Require(renderer.Render(frame.Times, frame.Layers, 0, out _) ==
-                            NativeGpuCompositor.FrameStatus.Presented, "resident HDR monitor did not render");
-                        renderer.DiscardFrame(0);
+                        bool refused = false;
+                        try { _ = GpuCompositePlan.BuildHdrMonitor(scene, Array.Empty<MediaAsset>(), width, height); }
+                        catch (NotSupportedException) { refused = true; }
+                        Require(refused, "unqualified resident HDR confidence monitor was admitted");
+                        var deliveryPlan = GpuCompositePlan.Build(scene, Array.Empty<MediaAsset>(),
+                            nativeHdr: true, exactFramePlayback: true, deliveryCanvas: true,
+                            deliveryWidth: width, deliveryHeight: height);
+                        Require(deliveryPlan.HasResidentMotion && deliveryPlan.NativeHdrProfile == profile &&
+                            deliveryPlan.HdrSourceProfiles().All(p => p == 0),
+                            "HDR delivery converted individual child sources");
                     }
                     timer.Restart();
                     var result = await NativeGpuExportService.RenderAsync(scene, delivery, null, exportTimeout.Token);
@@ -423,6 +445,36 @@ internal static class MotionCompositionChecks
                 "resident planning surrogate retained recursive video");
         }
         finally { Environment.SetEnvironmentVariable(NativeMotionResidentPlan.OptInVariable, oldResident); }
+        var shapeA = new MotionShape(Width: 200);
+        var shapeB = new MotionShape(Width: 300);
+        var authored = new TitleGraphic(Text: "Title", Shapes: new[] { shapeA, shapeB },
+            Composition: new MotionComposition(new LayeredMotionSettings(Stagger: 0,
+                Overrides: new[] { new MotionLayerOverride(0, X: 50), new MotionLayerOverride(2, Y: 60) }), 4, .2));
+        var reordered = MotionCompositionService.MigrateArtwork(authored,
+            authored with { Shapes = new[] { shapeB, shapeA } });
+        Require(reordered.Composition!.Settings.Overrides!.Single(o=>o.X==50).Index==1 &&
+            reordered.Composition.Settings.Overrides.Single(o=>o.Y==60).Index==2,
+            "reordering shape transferred override to wrong artwork");
+        var deleted = MotionCompositionService.MigrateArtwork(reordered,
+            reordered with { Shapes = new[] { reordered.Shapes![0] } });
+        Require(deleted.Composition!.Settings.Overrides!.Count==1 &&
+            deleted.Composition.Settings.Overrides.Single().Index==1,
+            "deleted shape retained orphaned override");
+        var lane = MotionCompositionService.Plan(new TitleGraphic(Text: "Lane"),
+            new LayeredMotionSettings(Preset: MotionEntrancePreset.Slide, Overrides: new[] {
+                new MotionLayerOverride(0, ReplacedLanes: new[] { ClipKeyframeProperty.PositionY }) }),
+            4, 60, .2).Single();
+        Require(!MotionCompositionService.Keys(lane).Any(k=>k.Property==ClipKeyframeProperty.PositionY),
+            "explicit empty lane resurrected preset animation");
+        var styled = TitleStyleLibrary.Apply(new TitleGraphic(Layout: TitleLayout.Top),
+            reordered with { ShapedTypography = true });
+        Require(styled.ShapedTypography && styled.Composition == reordered.Composition &&
+            styled.Shapes == reordered.Shapes && styled.Layout == reordered.Layout,
+            "style replaced structural composition metadata");
+        var wrapped = "abc אבג   123";
+        if (MotionTextLayout.TryResolveIcuLevels(wrapped, 0, 10, out var lineLevels))
+            Require(lineLevels.Length==10 && lineLevels[^1]==0,
+                "ICU line-level whitespace was not reset");
         Console.WriteLine("PASS advanced motion composition contracts");
     }
 }

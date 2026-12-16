@@ -67,11 +67,17 @@ internal sealed class MotionTextLayout : IDisposable
     [DllImport("icu.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     private static extern IntPtr ubidi_getLevels(IntPtr bidi, ref int error);
 
-    internal static bool TryResolveIcuLevels(string text, out byte[] levels)
+    [DllImport("icu.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern void ubidi_setLine(IntPtr paragraph, int start, int limit, IntPtr line, ref int error);
+
+    internal static bool TryResolveIcuLevels(string text, out byte[] levels) =>
+        TryResolveIcuLevels(text, 0, text.Length, out levels);
+
+    internal static bool TryResolveIcuLevels(string text, int start, int end, out byte[] levels)
     {
         levels = Array.Empty<byte>();
-        if (!OperatingSystem.IsWindows() || text.Length == 0) return false;
-        IntPtr bidi = IntPtr.Zero;
+        if (!OperatingSystem.IsWindows() || start < 0 || end > text.Length || end <= start) return false;
+        IntPtr bidi = IntPtr.Zero, line = IntPtr.Zero;
         GCHandle pinned = default;
         try
         {
@@ -82,9 +88,16 @@ internal sealed class MotionTextLayout : IDisposable
             // UBIDI_DEFAULT_LTR: use the paragraph's first strong direction.
             ubidi_setPara(bidi, pinned.AddrOfPinnedObject(), text.Length, 0xfe, IntPtr.Zero, ref error);
             if (error > 0) return false;
-            var pointer = ubidi_getLevels(bidi, ref error);
+            if (start != 0 || end != text.Length)
+            {
+                line = ubidi_open();
+                if (line == IntPtr.Zero) return false;
+                ubidi_setLine(bidi, start, end, line, ref error);
+                if (error > 0) return false;
+            }
+            var pointer = ubidi_getLevels(line == IntPtr.Zero ? bidi : line, ref error);
             if (error > 0 || pointer == IntPtr.Zero) return false;
-            var resolved = new byte[text.Length];
+            var resolved = new byte[end - start];
             Marshal.Copy(pointer, resolved, 0, resolved.Length);
             if (resolved.Any(l => l > 126)) return false;
             levels = resolved;
@@ -94,7 +107,11 @@ internal sealed class MotionTextLayout : IDisposable
         catch (EntryPointNotFoundException) { return false; }
         finally
         {
-            try { if (bidi != IntPtr.Zero) ubidi_close(bidi); }
+            try
+            {
+                if (line != IntPtr.Zero) ubidi_close(line);
+                if (bidi != IntPtr.Zero) ubidi_close(bidi);
+            }
             finally { if (pinned.IsAllocated) pinned.Free(); }
         }
     }
@@ -242,6 +259,20 @@ internal sealed class MotionTextLayout : IDisposable
         var directional = items.Where(r => r.Start < end && r.End > begin)
             .Select(r => r with { Start = Math.Max(begin, r.Start) - begin,
                 End = Math.Min(end, r.End) - begin }).ToArray();
+        // UAX #9 L1 is line-local: retain paragraph embeddings, but let ICU
+        // reset line-boundary whitespace/controls before visual ordering.
+        if (TryResolveIcuLevels(paragraph, begin, end, out var lineLevels))
+        {
+            var adjusted = new List<DirectionalRun>();
+            foreach (var run in directional)
+                for (var pos = run.Start; pos < run.End;)
+                {
+                    var first = pos++;
+                    while (pos < run.End && lineLevels[pos] == lineLevels[first]) pos++;
+                    adjusted.Add(new DirectionalRun(first, pos, lineLevels[first], adjusted.Count));
+                }
+            directional = adjusted.ToArray();
+        }
         var runs = new List<FontRun>();
         var item = 0;
         var at = 0;
@@ -268,7 +299,9 @@ internal sealed class MotionTextLayout : IDisposable
             using var paint = _paint.Clone();
             paint.Typeface = run.Face;
             using var buffer = new HarfBuzzSharp.Buffer();
-            buffer.AddUtf16(text[run.Start..run.End]);
+            // Supply the whole line as HarfBuzz context while shaping only
+            // this font/directional item. Cluster offsets are line-relative.
+            buffer.AddUtf16(text, run.Start, run.End - run.Start);
             if (OperatingSystem.IsWindows())
                 buffer.Direction = (run.Level & 1) == 0 ? Direction.LeftToRight : Direction.RightToLeft;
             buffer.GuessSegmentProperties();
@@ -283,7 +316,7 @@ internal sealed class MotionTextLayout : IDisposable
                 var cluster = shaped.Clusters[j];
                 if (cluster != previous) { visualCluster++; previous = cluster; }
                 glyphs[j] = (ushort)shaped.Codepoints[j];
-                clusters[j] = run.Start + (int)cluster;
+                clusters[j] = (int)cluster;
                 points[j] = new SKPoint(advance + shaped.Points[j].X + visualCluster * tracking,
                     shaped.Points[j].Y);
             }

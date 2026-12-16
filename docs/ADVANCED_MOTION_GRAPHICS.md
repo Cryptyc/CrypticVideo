@@ -6,7 +6,7 @@ dragging, private draft Apply/Cancel and undo. Shared typography, shape layers,
 stagger, entrance/exit presets, easing, independent transforms, opacity,
 visibility and all blend modes are editable. The layer curve dialog supports
 128 normalized transform keys, including Bézier controls and velocity.
-Template package v6 imports v1–v5.
+Template package v7 imports v1–v6.
 
 Rectangle/ellipse masks have inversion, feather and up to 48 ordered animated
 centre points in normalized layer time. Normal-sized masks use the shared
@@ -43,8 +43,7 @@ The animated thumbnail remains an approximation for interactive speed.
   root compositor. In PQ/HLG, transfer conversion happens at the parent edge
   after SDR child blending. No intermediate file or CPU readback is required
   for these group passes. Supported parent effects/masks use existing
-  native shader admission. Trim/split clocks are preserved. Live SDR and HDR
-  monitor planning and native H264/HEVC delivery are integrated. Native
+  native shader admission. Trim/split clocks are preserved. Live SDR and native H264/HEVC delivery are integrated; resident HDR confidence monitoring is guarded. Native
   delivery retains independent decoded output parity validation before
   publication. Source topology changes require a fresh compositor;
   group-aware prefix/scrub caches and rolling cache mixing are not admitted.
@@ -69,7 +68,7 @@ then PlaybackEffectsChecks. Use:
     dotnet run --project tests/PlaybackEffectsChecks/PlaybackEffectsChecks.csproj -c Release -- --motion-graphics-smoke C:\ffmpeg\bin\ffmpeg.exe --native
 
 The native smoke requires actual resident preview frames, HDR monitor
-submission, native SDR/PQ/HLG delivery (with the established independent
+refusal before qualification, native SDR/PQ/HLG delivery (with the established independent
 delivery parity gate), isolated staging and cleanup, and reports wall times.
 It fails rather than accepting software fallback. The GPU and hardware HEVC
 encoder must be available. Without --native, the smoke checks software
@@ -83,3 +82,20 @@ full-frame editor parity. Windows managed/native compilation, UI verification,
 Unicode conformance, hardware parity and performance measurements have not
 been executed in the Linux implementation environment. Keep experimental
 paths opt-in pending actual qualification. No CI/workflow changes.
+
+## Review fixes
+
+Package v7 persists stable shape/override identities and explicit animation-lane
+replacement (including an empty lane). Legacy positional overrides are migrated
+when edited; changed segmented wording retires ambiguous text overrides rather
+than moving them to unrelated glyphs. Title style changes preserve structural
+metadata. Recipe validation no longer assumes 30 FPS. Exact inspection slices
+to one rational frame with original animation and mask clocks. Invisible
+compositions retain their real authored sources at zero opacity. Hidden tracks
+emit no unused child graph. Resident groups reserve FP16 scratch plus an explicit
+SDR boundary; temporal/flow root combinations remain excluded. Vector artwork
+is restricted to the generated cache namespace and must pass independent WIC
+reference comparison at load. This may reject vector acceleration on particular
+fonts/drivers. Native HDR confidence monitoring now refuses resident groups
+until independent hardware qualification exists; offline native HDR delivery
+still requires its independent parity gate. The smoke asserts that refusal.

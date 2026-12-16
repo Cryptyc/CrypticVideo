@@ -220,6 +220,7 @@ internal sealed class TitleMotionPanel : UserControl
         };
         _compositionEditors.Children.Add(canvasEditor);
         var image = new Image { Height = 145, Stretch = Stretch.Uniform };
+        var previewCache = new GraphicOverlayService.CompositionPreviewCache();
         var position = new Slider { Minimum = 0, Maximum = composition.SourceDuration,
             Value = Math.Min(composition.SourceDuration, Math.Max(0,
                 _host.Project.PlayheadSeconds - (_host.SelectedClip?.Start ?? 0) + (_host.SelectedClip?.SourceIn ?? 0))) };
@@ -229,7 +230,7 @@ internal sealed class TitleMotionPanel : UserControl
             {
                 using var bytes = new MemoryStream(GraphicOverlayService.RenderCompositionThumbnail(
                     layers, Math.Min(position.Value, composition.SourceDuration - 1e-6),
-                    _host.Project.ActiveSequence.Settings));
+                    _host.Project.ActiveSequence.Settings, previewCache));
                 var old = image.Source as Avalonia.Media.Imaging.Bitmap;
                 image.Source = new Avalonia.Media.Imaging.Bitmap(bytes);
                 old?.Dispose();
@@ -238,6 +239,7 @@ internal sealed class TitleMotionPanel : UserControl
         }
         image.DetachedFromVisualTree += (_, _) =>
         {
+            previewCache.Dispose();
             (image.Source as Avalonia.Media.Imaging.Bitmap)?.Dispose();
             image.Source = null;
         };

@@ -152,6 +152,8 @@ internal static class MotionCompositionService
     {
         var ids = new List<string>();
         var shapes = graphic.Shapes ?? Array.Empty<MotionShape>();
+        if (shapes.Any(s => s is null || s.LayerId is { Length: > 100 }))
+            throw new InvalidDataException("Invalid motion shape identity.");
         for (var i = 0; i < shapes.Count; i++)
             ids.Add("shape:" + (shapes[i].LayerId ?? "legacy-" + i));
         if (graphic.Layout == TitleLayout.LowerThird) ids.Add("panel");
@@ -187,8 +189,8 @@ internal static class MotionCompositionService
         var ids = LayerIds(after, target.Settings.Unit);
         var source = before.Composition;
         var old = source is null ? ids : LayerIds(before, source.Settings.Unit);
-        bool changedText = source is not null && (before.Text != after.Text ||
-            source.Settings.Unit != target.Settings.Unit);
+        bool changedText = source is not null && (source.Settings.Unit != target.Settings.Unit ||
+            before.Text != after.Text && target.Settings.Unit != MotionTextUnit.Whole);
         var migrated = new List<MotionLayerOverride>();
         foreach (var o in target.Settings.Overrides ?? Array.Empty<MotionLayerOverride>())
         {
