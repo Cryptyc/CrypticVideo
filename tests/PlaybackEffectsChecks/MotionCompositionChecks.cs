@@ -229,6 +229,13 @@ internal static class MotionCompositionChecks
             "mask clock did not scale with the layer");
         Require(!MotionLayerMask.Valid(movingMask with { CenterKeys = new[] { new MaskTrackPoint(1, .5, .5),
             new MaskTrackPoint(0, .5, .5) } }), "unordered mask keys accepted");
+        var group = snapshot.Clips.Single();
+        Require(NativeMotionCompositionPreparation.Eligible(group, group.NestedSequence!,
+            new ExportSettings("fixture.mp4", "mpeg4", 1920, 1080, 1000)),
+            "non-neutral group cannot enter isolated native staging");
+        Require(!NativeMotionCompositionPreparation.Eligible(group, group.NestedSequence!,
+            new ExportSettings("fixture.mp4", "mpeg4", 1080, 1920, 1000)),
+            "unsupported staging canvas accepted");
         Console.WriteLine("PASS advanced motion composition contracts");
     }
 }

@@ -1066,7 +1066,7 @@ float4 PSMain(VSOut i) : SV_TARGET {
         // Colour/effects/masks are already resolved on the source raster.
         float4 image=LayerImage.Sample(LinearSampler,sourceUV);
         float weight=saturate(Grade.x)*alpha*image.a;
-        float3 mixed=Blend(base.rgb,image.rgb,(int)Grade2.y);
+        float3 mixed=lerp(image.rgb,Blend(base.rgb,image.rgb,(int)Grade2.y),base.a);
         float resultAlpha=weight+base.a*(1-weight);
         return float4(saturate((mixed*weight+base.rgb*base.a*(1-weight))/max(.000001,resultAlpha)),
             saturate(resultAlpha));
@@ -1126,7 +1126,7 @@ float4 PSMain(VSOut i) : SV_TARGET {
     }
 
     weight*=MaskControl.y>.5?unfiltered.a:image.a; // preserve source alpha under effects masks
-    float3 mixed=Blend(base.rgb,rgb,(int)Grade2.y);
+    float3 mixed=lerp(rgb,Blend(base.rgb,rgb,(int)Grade2.y),base.a);
     float resultAlpha=weight+base.a*(1-weight);
     float3 combined=(mixed*weight+base.rgb*base.a*(1-weight))/
         max(.000001,resultAlpha);
@@ -3299,7 +3299,7 @@ public:
         if(sourceProfiles && (!profile || !rasters || nominalPeak<400 || nominalPeak>10000 ||
             sdrWhite<80 || sdrWhite>300))
             throw std::runtime_error("Invalid mixed HDR delivery colour contract.");
-        if(transparent && (count!=1 || (profile && (!rasters || !sourceProfiles))))
+        if(transparent && (count<1 || count>kMaxStages || (profile && (count!=1 || !rasters || !sourceProfiles))))
             throw std::runtime_error("Transparent compositor requires one source and explicit HDR raster when applicable.");
         if(profile<0 || profile>2) throw std::runtime_error("Invalid HDR profile");
         if(!paths || count<1 || count>kMaxStages ||

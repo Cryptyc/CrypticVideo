@@ -1002,16 +1002,14 @@ internal static class TimelineRenderService
         sequence = vst3.Sequence;
         if (settings.CaptionDelivery != SubtitleDeliveryMode.BurnIn)
             sequence = CaptionDeliveryService.WithoutBurnedCaptions(sequence);
-        if (settings.Format != ProfessionalExportFormat.Mp4 ||
+        var professional = settings.Format != ProfessionalExportFormat.Mp4 ||
             settings.TwoPass || settings.SubtitleFile is not null ||
-            settings.SubtitleSrtText is not null)
-            return await ProfessionalRenderService.RenderAsync(
-                sequence, settings, progress, token, background);
+            settings.SubtitleSrtText is not null;
         // Try the optional native video backend independently of the CLI
         // encoder list. A rejected/failed native session cannot overwrite
         // the existing delivery and retries the unchanged encoder pipeline.
         var nativeFellBack = false;
-        if (NativeGpuExportService.ShouldTry(sequence, settings, background))
+        if (!professional && NativeGpuExportService.ShouldTry(sequence, settings, background))
         {
             try
             {
@@ -1028,6 +1026,10 @@ internal static class TimelineRenderService
             }
         }
         token.ThrowIfCancellationRequested();
+        await using var motion = await NativeMotionCompositionPreparation.PrepareAsync(sequence, settings, progress, token);
+        sequence = motion.Sequence;
+        if (professional)
+            return await ProfessionalRenderService.RenderAsync(sequence, settings, progress, token, background);
         await using var reverse=await OpticalReversePreparation.PrepareAsync(sequence,token);
         sequence=reverse.Sequence;
         var available = await DetectEncodersAsync(token);

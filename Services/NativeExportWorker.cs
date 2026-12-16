@@ -302,7 +302,7 @@ internal static class NativeExportWorker
             {
                 var maximum = reader.ReadInt64();
                 if (codec != ExportVideoCodec.H264 || hdrProfile != 0 || count > (transparent ? MaximumClipFrames : BackgroundPreviewCache.SegmentFrames) ||
-                    (transparent && stages != 1) ||
+                    (transparent && stages > GpuCompositePlan.MaximumStages) ||
                     width is not (960 or 1920 or 3840) || height != width * 9 / 16 ||
                     maximum < 1024 * 1024 || maximum > 16384L * 1024 * 1024)
                     throw new InvalidDataException("Invalid native pre-render settings.");
