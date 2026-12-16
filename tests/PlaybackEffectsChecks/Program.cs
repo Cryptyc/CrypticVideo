@@ -2631,6 +2631,30 @@ Check("managed seek history matches uninterrupted DSP and limiter output", () =>
         "seek lost preceding DSP state or limiter lookahead");
 });
 
+Check("5.1 endpoint policy requires the actual back-speaker channel mask", () =>
+{
+    Expect(SurroundEndpointPolicy.SupportsDiscrete51(new NAudio.Wave.WaveFormatExtensible(48000, 16, 6)), "valid back layout rejected");
+    Expect(!SurroundEndpointPolicy.SupportsDiscrete51(new NAudio.Wave.WaveFormatExtensible(48000, 32, 2)), "stereo endpoint accepted");
+    Expect(!SurroundEndpointPolicy.SupportsDiscrete51(new NAudio.Wave.WaveFormat(48000, 16, 6)), "unknown channel mask accepted");
+});
+
+Check("oversized primary audio graph cannot bypass the hardware budget", () =>
+{
+    var budget = new AudioGraphAdmission(12);
+    Expect(!budget.CanFitPrimary(48) && budget.CanFitPrimary(12), "primary budget bypass");
+    var rejected = false;
+    try { using var lease = budget.AcquirePrimaryAsync(48, CancellationToken.None).GetAwaiter().GetResult(); }
+    catch (InvalidOperationException) { rejected = true; }
+    Expect(rejected && budget.Snapshot.Graphs == 0, "oversized graph obtained a lease");
+});
+
+Check("continuous restoration is identified before preview slicing", () =>
+{
+    Expect(DialogueCleanupFilterBuilder.RequiresContinuousHistory(new DialogueCleanupSettings(ReduceRoomTail: true)), "room tail missed");
+    Expect(DialogueCleanupFilterBuilder.RequiresContinuousHistory(new DialogueCleanupSettings(RemoveClicks: true)), "declick missed");
+    Expect(!DialogueCleanupFilterBuilder.RequiresContinuousHistory(new DialogueCleanupSettings(LoudnessMatchGainDb: 3)), "stateless gain bounced");
+});
+
 Check("5.1 object panning has constant bed power and explicit LFE", () =>
 {
     foreach (var x in new[] { -1d, -.5, 0, .5, 1 })

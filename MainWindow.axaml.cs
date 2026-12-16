@@ -1844,6 +1844,7 @@ public partial class MainWindow : Window
         try
         {
             var current = CapturePreviewSequence();
+            if (Vst3AudioPreparation.HasStatefulRestoration(current) || Vst3AudioPreparation.HasStatefulRestoration(playing)) return false;
             var hasPlugins = Vst3AudioPreparation.HasEffects(current);
             if (hasPlugins && !CanStreamVst3Preview(current)) return false;
             _activePlaybackAudioIdentity ??= PlaybackSoundIdentity(playing);

@@ -116,7 +116,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         }
 
         var referenceAudio = !exportReference && !surround && !streamVst3 && realtimeMix is null &&
-            !Vst3AudioPreparation.HasEffects(sequence) && Vst3RealtimePreview.CanStageReference(sequence);
+            !Vst3AudioPreparation.HasEffects(sequence) && Vst3RealtimePreview.CanStageReferenceWithinBudget(sequence);
         var audioWorker = !hasAudibleAudio ? Task.CompletedTask :
             streamVst3 ? Task.Run(() => RunAudio(() => Vst3RealtimePreview.ProduceAsync(sequence,
                 origin, playbackEnd, buffers[0], audioPrimed[0], audioCancel.Token,
@@ -979,10 +979,27 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         {
             // Shared/event-driven mode retains compatibility with the
             // endpoint's native format; the clock uses that format below.
-            wasapi = new WasapiOut(AudioClientShareMode.Shared, true, 50);
+            if (provider.WaveFormat.Channels == 6)
+            {
+                // WasapiOut.OutputWaveFormat is the requested stream format
+                // after Init, not the endpoint mix format. Check the same
+                // endpoint before opening the shared conversion stream.
+                using var enumerator = new MMDeviceEnumerator();
+                var endpoint = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Console);
+                try
+                {
+                    wasapi = new WasapiOut(endpoint, AudioClientShareMode.Shared, true, 50);
+                    if (!SurroundEndpointPolicy.SupportsDiscrete51(((IWavePosition)wasapi).OutputWaveFormat))
+                        throw new InvalidOperationException("Configure the Windows default endpoint for 5.1 back speakers (FL FR FC LFE BL BR). Other masks are not supported.");
+                }
+                catch
+                {
+                    if (wasapi is null) endpoint.Dispose();
+                    throw;
+                }
+            }
+            else wasapi = new WasapiOut(AudioClientShareMode.Shared, true, 50);
             wasapi.Init(provider);
-            if (provider.WaveFormat.Channels == 6 && ((IWavePosition)wasapi).OutputWaveFormat.Channels != 6)
-                throw new InvalidOperationException("Select a six-channel Windows audio endpoint for 5.1 monitoring.");
             // Validate the clock before accepting this endpoint, rather
             // than losing the WaveOut fallback on an unusable WASAPI clock.
             clock = new DeviceAudioClock((IWavePosition)wasapi);

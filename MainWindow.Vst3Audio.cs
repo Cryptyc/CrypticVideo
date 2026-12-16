@@ -75,11 +75,12 @@ public partial class MainWindow
     /// by the content of the captured sequence.
     /// </summary>
     private bool CanStreamVst3Preview(RenderSequence sequence) =>
-        _vstPreparedRecoveryRevision != _revision && Vst3RealtimePreview.CanStream(sequence);
+        _vstPreparedRecoveryRevision != _revision && !Vst3AudioPreparation.HasStatefulRestoration(sequence) &&
+        Vst3RealtimePreview.CanStreamWithinBudget(sequence);
 
     private bool ResolveVst3PreviewAudio(ref RenderSequence sequence, bool streaming)
     {
-        if (!Vst3AudioPreparation.HasEffects(sequence)) return true;
+        if (!Vst3AudioPreparation.HasEffects(sequence) && !Vst3AudioPreparation.HasStatefulRestoration(sequence)) return true;
         if (streaming)
         {
             CancelVstAudioPreparation();
@@ -110,7 +111,7 @@ public partial class MainWindow
         _vstPreparingKey = key;
         _activePlaybackGeneration = -1;
         StopCompositeTransport();
-        SetStatus("Preparing isolated VST3 audio stems for playback. " +
+        SetStatus("Preparing continuous restoration / VST3 audio stems for playback. " +
             "The original project and video frames remain unchanged…");
         _ = PrepareVstAudioPreviewAsync(sequence, key, revision, sequenceId,
             cancel, cancel.Token);
@@ -124,7 +125,7 @@ public partial class MainWindow
         Vst3PreparedAudio? prepared = null;
         try
         {
-            prepared = await Vst3AudioPreparation.PrepareAsync(source, token);
+            prepared = await Vst3AudioPreparation.PrepareAsync(source, token, prepareRestoration: true);
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
                 if (_closing || token.IsCancellationRequested ||
@@ -157,7 +158,7 @@ public partial class MainWindow
                     if (revision != _revision || _closing ||
                         !ReferenceEquals(_vstAudioPrepareCancel, owner)) return;
                     PausePlayback();
-                    SetStatus("VST3 preview could not start: " + ex.Message +
+                    SetStatus("Audio preparation could not start: " + ex.Message +
                         " Bypass the failing plug-in or inspect its preset.");
                 });
         }

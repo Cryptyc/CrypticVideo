@@ -44,13 +44,17 @@ internal static class Vst3AudioPreparation
             Vst3EffectRules.Active(bank.Get(id).Vst3Effects).Count > 0)) ||
         sequence.Clips.Any(c => c.NestedSequence is { } child && HasEffects(child));
 
+    internal static bool HasStatefulRestoration(RenderSequence sequence) =>
+        sequence.Clips.Any(c => c.HasAudio && (DialogueCleanupFilterBuilder.RequiresContinuousHistory(c.Effects.DialogueCleanup) ||
+            c.NestedSequence is { } child && HasStatefulRestoration(child)));
+
     internal static async Task<Vst3PreparedAudio> PrepareAsync(
         RenderSequence input, CancellationToken token,
-        IProgress<RenderProgress>? progress = null)
+        IProgress<RenderProgress>? progress = null, bool prepareRestoration = false)
     {
-        if (!HasEffects(input))
+        if (!HasEffects(input) && !(prepareRestoration && HasStatefulRestoration(input)))
             return new Vst3PreparedAudio(input, null);
-        if (!Vst3HostClient.Available)
+        if (HasEffects(input) && !Vst3HostClient.Available)
             throw new InvalidOperationException(
                 "This project contains enabled VST3 effects, but the isolated " +
                 "VST3 worker is not installed. Install the optional worker or " +
@@ -60,7 +64,7 @@ internal static class Vst3AudioPreparation
         Directory.CreateDirectory(workspace);
         try
         {
-            var result = await PrepareInnerAsync(input, workspace, token, progress);
+            var result = await PrepareInnerAsync(input, workspace, token, progress, prepareRestoration);
             return new Vst3PreparedAudio(result, workspace);
         }
         catch
@@ -125,7 +129,7 @@ internal static class Vst3AudioPreparation
 
     private static async Task<RenderSequence> PrepareInnerAsync(
         RenderSequence original, string workspace, CancellationToken token,
-        IProgress<RenderProgress>? progress)
+        IProgress<RenderProgress>? progress, bool prepareRestoration)
     {
         // Nested sequences are mixed as their own audio-bearing render
         // sources. Their VST3 processing must be prepared before the parent
@@ -138,10 +142,11 @@ internal static class Vst3AudioPreparation
             // stream because its linked audio companion was bounced away.
             var clip = SuppressLinkedEmbeddedAudio(originalClip, original);
             token.ThrowIfCancellationRequested();
-            if (clip.NestedSequence is { } nested && HasEffects(nested))
+            if (clip.NestedSequence is { } nested && (HasEffects(nested) ||
+                prepareRestoration && HasStatefulRestoration(nested)))
             {
                 var prepared = await PrepareInnerAsync(nested, workspace,
-                    token, progress);
+                    token, progress, prepareRestoration);
                 clips.Add(clip with { NestedSequence = prepared });
             }
             else clips.Add(clip);
@@ -158,9 +163,10 @@ internal static class Vst3AudioPreparation
             token.ThrowIfCancellationRequested();
             var clip = clips[i];
             var chain = Vst3EffectRules.Active(clip.Vst3Effects);
-            if (chain.Count == 0 || !Heard(clip, source)) continue;
+            var restore = prepareRestoration && DialogueCleanupFilterBuilder.RequiresContinuousHistory(clip.Effects.DialogueCleanup);
+            if ((!restore && chain.Count == 0) || !Heard(clip, source)) continue;
             progress?.Report(new RenderProgress(0,
-                "Preparing clip VST3 effects: " + clip.Name));
+                "Preparing continuous clip audio: " + clip.Name));
             var start = clip.Start;
             var isolated = clip with
             {
@@ -171,9 +177,13 @@ internal static class Vst3AudioPreparation
             var wet = Temp("clip-wet");
             await MixToWavAsync(Isolate(original, new[] { isolated },
                 clip.Duration), dry, token);
-            await Vst3HostClient.ProcessWavAsync(dry, wet, chain, workspace,
-                automationOrigin: 0, clip.Duration, token);
-            Vst3HostClient.SafeDelete(dry);
+            if (chain.Count > 0)
+            {
+                await Vst3HostClient.ProcessWavAsync(dry, wet, chain, workspace,
+                    automationOrigin: 0, clip.Duration, token);
+                Vst3HostClient.SafeDelete(dry);
+            }
+            else wet = dry; // Already processed continuously by the complete clip graph.
 
             if (clip.IsAudio)
                 clips[i] = Stem(wet, clip.TrackIndex, start, clip.Duration,

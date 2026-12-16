@@ -127,7 +127,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         if (loop && (!endAt.HasValue || LoopPcmProvider.Frames(start, endAt.Value) <= 0 ||
             endAt.Value - start > LoopPcmProvider.MaximumSeconds))
             throw new ArgumentOutOfRangeException(nameof(loop), "Trim loop exceeds bounded PCM storage.");
-        if (streamVst3 && !Vst3RealtimePreview.CanStream(sequence))
+        if (streamVst3 && !Vst3RealtimePreview.CanStreamWithinBudget(sequence))
             throw new ArgumentException("Unsupported realtime VST3 graph.", nameof(sequence));
         if (surround && (streamVst3 || Vst3AudioPreparation.HasEffects(sequence)))
             throw new ArgumentException("5.1 monitoring does not support active VST3 inserts.", nameof(sequence));
@@ -136,6 +136,9 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         if (exportReference && (endAt.HasValue || !AudioReferencePolicy.CanRender(sequence)))
             throw new InvalidOperationException("Full export-reference monitoring exceeds its bounded graph limit or is a trim loop. Use ordinary preview.");
         var realtimeMix = exportReference || surround || endAt.HasValue || streamVst3 ? null : RealtimeAudioMix.TryCreate(sequence);
+        if (realtimeMix is not null && !AudioGraphAdmission.Shared.CanFitPrimary(
+            AudioGraphAdmission.Estimate(sequence, realtimeMix, false, false)))
+            realtimeMix = null; // Shared bounded-window FFmpeg graph, not one decoder per strip.
         var vstControls = streamVst3 && !endAt.HasValue ? Vst3LiveControls.TryCreate(sequence) : null;
         Interlocked.Exchange(ref _slowPreviewWindows, 0);
         Interlocked.Exchange(ref _presentationTicks, 0);
@@ -160,7 +163,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
                 // persistent children. A superseded generation releases
                 // its lease only after producer cleanup.
                 var reference = !exportReference && !surround && !streamVst3 && realtimeMix is null &&
-                    !Vst3AudioPreparation.HasEffects(sequence) && Vst3RealtimePreview.CanStageReference(sequence);
+                    !Vst3AudioPreparation.HasEffects(sequence) && Vst3RealtimePreview.CanStageReferenceWithinBudget(sequence);
                 using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token);
                 limit.CancelAfter(TimeSpan.FromSeconds(8));
                 using var admission = await AudioGraphAdmission.Shared.AcquirePrimaryAsync(

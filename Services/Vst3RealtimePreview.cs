@@ -40,6 +40,12 @@ internal static partial class Vst3RealtimePreview
             AudioGraphAdmission.Estimate(sequence, null, streamPlugins: true, reference: true) <= 96;
     }
 
+    internal static bool CanStreamWithinBudget(RenderSequence sequence) => CanStream(sequence) &&
+        AudioGraphAdmission.Shared.CanFitPrimary(AudioGraphAdmission.Estimate(sequence, null, true, true));
+
+    internal static bool CanStageReferenceWithinBudget(RenderSequence sequence) => CanStageReference(sequence) &&
+        AudioGraphAdmission.Shared.CanFitPrimary(AudioGraphAdmission.Estimate(sequence, null, false, true));
+
     private static bool Eligible(RenderSequence sequence, int depth, ref int budget)
     {
         if (depth > 4) return false;

@@ -77,7 +77,8 @@ public partial class MainWindow
             if (_playingRequested)
             {
                 var playing = _activePlaybackSequence!;
-                var hasPlugins = Vst3AudioPreparation.HasEffects(fresh);
+                if (Vst3AudioPreparation.HasStatefulRestoration(fresh) || Vst3AudioPreparation.HasStatefulRestoration(playing)) return false;
+            var hasPlugins = Vst3AudioPreparation.HasEffects(fresh);
                 if (hasPlugins && !CanStreamVst3Preview(fresh)) return false;
                 _activePlaybackAudioIdentity ??= PlaybackSoundIdentity(playing);
                 soundIdentity = PlaybackSoundIdentity(fresh);

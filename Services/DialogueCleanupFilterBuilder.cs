@@ -9,6 +9,13 @@ namespace CrypticVideo.Services;
 /// </summary>
 internal static class DialogueCleanupFilterBuilder
 {
+    // These effects retain analysis or envelope state. Bounce each full
+    // edited clip before preview slicing; never independently restart them.
+    internal static bool RequiresContinuousHistory(DialogueCleanupSettings? settings) =>
+        settings is { } s && (s.RepairClipping || s.RemoveClicks || s.ReduceNoise ||
+            (s.ReduceRoomTail && s.RoomTailReductionDb > 0) || s.EnhanceVoice ||
+            (s.DeEss && s.DeEssStrength > 0) || s.RemoveHum);
+
     private static string N(double value) => ClipEffectFilterBuilder.Number(value);
 
     /// <summary>Returns a comma-prefixed chain, or empty string.</summary>

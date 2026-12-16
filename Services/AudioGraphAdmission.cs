@@ -79,8 +79,8 @@ internal sealed class AudioGraphAdmission
         return Visit(sequence, 0);
     }
 
-    private bool Fits(int cost) => _graphs == 0 ||
-        (_graphs < 2 && cost <= _budget - _cost);
+    internal bool CanFitPrimary(int cost) => cost > 0 && cost <= _budget;
+    private bool Fits(int cost) => _graphs < 2 && cost <= _budget - _cost;
     private Lease Add(int cost)
     {
         _graphs++; _cost += cost;
@@ -90,6 +90,7 @@ internal sealed class AudioGraphAdmission
     internal async Task<Lease> AcquirePrimaryAsync(int cost, CancellationToken token)
     {
         cost = Math.Max(1, cost);
+        if (!CanFitPrimary(cost)) throw new InvalidOperationException("Audio graph exceeds hardware resource budget.");
         lock (_gate) _primaries++;
         try
         {
