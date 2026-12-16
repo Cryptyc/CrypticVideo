@@ -4,6 +4,11 @@ using System.Text.Json;
 using CrypticVideo.Models;
 using CrypticVideo.Services;
 
+if (NativeOpticalFlowTracker.IsMode(args))
+{
+    Environment.ExitCode=NativeOpticalFlowTracker.Run();
+    return;
+}
 if (NativeExportWorker.IsMode(args))
 {
     Environment.ExitCode = NativeExportWorker.Run();
@@ -1494,6 +1499,267 @@ Check("multiple sends and custom bus DAG with VST3 inserts", () =>
 Check("expanded video effects use persisted ordered stack and bounded filter graphs", () =>
 {
     ExpandedVideoEffectsChecks.Run();
+});
+
+Check("GPU optical flow rational pair timing survives speed ramps, reversal and trimming", () =>
+{
+    foreach (var rate in SequenceFrameRate.Standard)
+    {
+        var period = SequenceTimecode.SecondsAt(1, rate);
+        var remap = new ClipTimeRemap(Enabled: true, FrameInterpolation: TimeRemapInterpolation.OpticalFlow,
+            Points: new[] { new SpeedRampPoint(0, .5) });
+        var clip = new RenderClip("flow", "fixture.mp4", 0, 0, 8 * period, 2 * period,
+            new ClipEffects(), false, false, "", Array.Empty<ClipKeyframe>(),
+            VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0, Remap: remap);
+        Expect(GpuOpticalFlowTiming.TrySourceLastFrame(20 * period, rate, out var last) && last == 19,
+            "invalid CFR endpoint");
+        Expect(GpuOpticalFlowTiming.IsSupportedRange(clip, rate, last), "valid source range rejected");
+        var pair = GpuOpticalFlowTiming.Evaluate(clip, period, rate);
+        Near(pair.First, 2 * period, "first source frame");
+        Near(pair.Second, 3 * period, "second source frame");
+        Near(pair.Phase, .5, "interpolation phase");
+        var reversed = clip with { Remap = remap with { Reverse = true }, SourceIn = 10 * period };
+        pair = GpuOpticalFlowTiming.Evaluate(reversed, period, rate);
+        Near(pair.First, 9 * period, "reverse first frame");
+        Near(pair.Phase, .5, "reverse phase");
+        var frozen = clip with { Remap = remap with { Freeze = true } };
+        pair = GpuOpticalFlowTiming.Evaluate(frozen, 5 * period, rate);
+        Expect(pair.Phase == 0 && pair.First == pair.Second, "freeze requested adjacent frame");
+        var ramp = remap with { Points = new[] { new SpeedRampPoint(0, .5), new SpeedRampPoint(8*period, 1.5) } };
+        var rampClip = clip with { Remap = ramp };
+        var split = rampClip with { Remap = ramp.Slice(3*period), SourceIn = ramp.SourceAt(clip.SourceIn,3*period) };
+        var original = GpuOpticalFlowTiming.Evaluate(rampClip,5*period,rate);
+        var sliced = GpuOpticalFlowTiming.Evaluate(split,2*period,rate);
+        Near(original.First,sliced.First,"trimmed curve frame");
+        Near(original.Phase,sliced.Phase,"trimmed curve phase");
+        Expect(!GpuOpticalFlowTiming.IsSupportedRange(clip with { SourceIn=19*period },rate,last),
+            "EOF overrun accepted");
+        Expect(!GpuOpticalFlowTiming.TrySourceLastFrame(20.25*period,rate,out _),
+            "non-CFR duration accepted");
+    }
+});
+
+Check("actual VFR optical flow and shutter plan preserve requested timestamps and fallback", () =>
+{
+    var rate=SequenceFrameRate.Fps30;
+    var file=Path.GetTempFileName();
+    var opt=Environment.GetEnvironmentVariable(GpuOpticalFlowTiming.OptInVariable);
+    try
+    {
+        Environment.SetEnvironmentVariable(GpuOpticalFlowTiming.OptInVariable,"1");
+        var colour=new MediaColourInfo(Detected:SourceColourOverride.Rec709);
+        var asset=new MediaAsset {FilePath=file,Width=1920,Height=1080,HasVideo=true,
+            DurationSeconds=2.015,FramesPerSecond=23.2,NominalFramesPerSecond=30,
+            VariableFrameCadence=true,ColourInfo=colour};
+        var clip=new RenderClip("VFR",file,0,0,1,.0123,new ClipEffects(),false,false,"",
+            Array.Empty<ClipKeyframe>(),VideoTransitionKind.None,0,0,AudioTransitionKind.None,0,0,
+            Remap:new ClipTimeRemap(Enabled:true,FrameInterpolation:TimeRemapInterpolation.OpticalFlow,
+                Points:new[]{new SpeedRampPoint(0,.5)}),ColourInfo:colour);
+        RenderSequence Seq(RenderClip c)=>new(new[]{c},c.Duration,SequenceSettings.Default);
+        Expect(GpuOpticalFlowTiming.IsSupportedSourceRange(clip,rate,asset.DurationSeconds),"VFR duration rejected");
+        var plan=GpuCompositePlan.Build(Seq(clip),new[]{asset});
+        var evaluated=plan.EvaluateExport(1,rate);
+        Near(evaluated.Times[0],clip.SourceIn+.5/30,"VFR source target was rounded to CFR");
+        Expect(evaluated.Layers[0].Additional.W==4,"VFR bracket mode missing");
+        var effect=StackEffectRules.Create(StackEffectKind.OpticalFlowMotionBlur) with {Amount=.75};
+        var shutter=clip with {Remap=null,Effects=new ClipEffects(EffectStack:new[]{effect})};
+        plan=GpuCompositePlan.Build(Seq(shutter),new[]{asset});
+        evaluated=plan.EvaluateExport(4,rate);
+        Expect(evaluated.Layers[0].Additional.W==5,"shutter descriptor missing");
+        Near(evaluated.Times[0],clip.SourceIn+4d/30,"shutter source clock");
+        Near(evaluated.Layers[0].FlowTiming.Z,.75,"shutter amount");
+        var combined=clip with {Effects=new ClipEffects(EffectStack:new[]{effect,StackEffectRules.Create(StackEffectKind.Exposure)})};
+        var combinedFrame=GpuCompositePlan.Build(Seq(combined),new[]{asset}).EvaluateExport(4,rate);
+        Expect(combinedFrame.Layers[0].Additional.W==5,"retimed shutter missing");
+        Near(combinedFrame.Layers[0].FlowSamples0.X,-.75/30,"retimed exposure offsets");
+        var animated=effect with {AmountKeys=new[]{new StackAmountKeyframe(0,.25),new StackAmountKeyframe(1,.75)}};
+        combined=combined with {Effects=new ClipEffects(EffectStack:new[]{animated})};
+        var animatedFrame=GpuCompositePlan.Build(Seq(combined),new[]{asset}).EvaluateExport(15,rate);
+        Near(animatedFrame.Layers[0].FlowControl.Y,.5,"animated shutter endpoint blend");
+        Near(animatedFrame.Layers[0].FlowTiming.Z,.25,"low shutter endpoint");
+        Near(animatedFrame.Layers[0].FlowControl.X,.75,"high shutter endpoint");
+        var cfr=new MediaAsset{FilePath=file,Width=1920,Height=1080,HasVideo=true,DurationSeconds=2,
+            FramesPerSecond=30,NominalFramesPerSecond=30,VariableFrameCadence=false,ColourInfo=colour};
+        var zero=shutter with {SourceIn=0,Effects=new ClipEffects(EffectStack:new[]{effect with {Amount=0}})};
+        Expect(GpuCompositePlan.Build(Seq(zero),new[]{cfr}).EvaluateExport(3,rate).Layers[0].Additional.W==0,
+            "zero shutter changed ordinary preview mode");
+        var padded=TimelinePreviewGraph.ForVideo(TimelinePreviewGraph.Slice(Seq(shutter with {SourceIn=0}),.5,.2));
+        var nativeCache=NativeGpuPrerender.Candidate(padded);
+        Expect(padded.VideoPrerollFrames==2 && nativeCache is not null && nativeCache.VideoPrerollFrames==0,
+            "native shutter cache pre-roll rejected");
+        var pq=new MediaColourInfo(Detected:SourceColourOverride.Rec2020Pq,BitDepth:10);
+        var hdrAsset=new MediaAsset{FilePath=file,Width=1920,Height=1080,HasVideo=true,DurationSeconds=2,
+            FramesPerSecond=30,NominalFramesPerSecond=30,VariableFrameCadence=false,ColourInfo=pq};
+        var hdrSequence=Seq(clip with {ColourInfo=pq,SourceIn=0}) with
+            {ColourSettings=new ColourManagementSettings(WorkingSpace:VideoColourSpace.Rec2020Pq)};
+        var hdrPlan=GpuCompositePlan.BuildHdrMonitor(hdrSequence,new[]{hdrAsset},960,540);
+        Expect(hdrPlan.NativeHdrProfile==VideoColourSpace.Rec2020Pq &&
+            hdrPlan.EvaluateExport(1,rate).Layers[0].Additional.W==4,"HDR monitor lost optical flow descriptor");
+        var reverseClip=clip with {SourceIn=.80123,Remap=clip.TimeRemap with {Reverse=true}};
+        var reverseFrame=GpuCompositePlan.Build(Seq(reverseClip),new[]{asset}).EvaluateExport(3,rate);
+        Near(reverseFrame.Times[0],.80123-.5*3/30,"fractional VFR reverse source map");
+        var reverseGraph=TimeRemapFilterBuilder.Video(reverseClip,rate);
+        Expect(reverseGraph.IndexOf("minterpolate",StringComparison.Ordinal)<reverseGraph.IndexOf("reverse,settb",StringComparison.Ordinal) &&
+            reverseGraph.Contains("tpad=stop=4:stop_mode=clone"),"reverse resampled original VFR cadence");
+        var rampReverse=reverseClip with {Remap=reverseClip.TimeRemap with
+            {Points=new[]{new SpeedRampPoint(0,.5),new SpeedRampPoint(1,1)}}};
+        Expect(TimeRemapFilterBuilder.Video(rampReverse,rate).Contains("while(lt(ld(3),40)"),"reverse ramp uses approximate inverse");
+        var prefix=StackEffectRules.Create(StackEffectKind.Exposure) with
+            {AmountKeys=new[]{new StackAmountKeyframe(0,.2),new StackAmountKeyframe(1,.8)}};
+        var ordered=clip with {Effects=new ClipEffects(EffectStack:new[]{prefix,effect,
+            StackEffectRules.Create(StackEffectKind.Saturation)})};
+        var prefixFrame=GpuCompositePlan.Build(Seq(ordered),new[]{asset}).EvaluateExport(15,rate).Layers[0];
+        Expect(prefixFrame.FlowControl.Z==3 && prefixFrame.FlowPrefixSlots[0]==1 &&
+            prefixFrame.OrderedStack[0].Value.X==3 && prefixFrame.OrderedStack[1].Value.X==5,
+            "upstream/downstream shutter boundary lost");
+        Near(prefixFrame.FlowPrefixValues[0].Value.Y,StackEffectAutomation.Evaluate(prefix,.5-1.5/30),"upstream earliest sample value");
+        Near(prefixFrame.FlowPrefixValues[64].Value.Y,StackEffectAutomation.Evaluate(prefix,.5),"upstream last sample value");
+        var hdrShutter=hdrSequence with {Clips=new[]{shutter with {ColourInfo=pq,SourceIn=0}}};
+        var hdrPadded=TimelinePreviewGraph.ForVideo(TimelinePreviewGraph.Slice(hdrShutter,.5,.2));
+        var hdrCache=NativeGpuPrerender.HdrCandidate(hdrPadded);
+        Expect(hdrPadded.VideoPrerollFrames==2 && hdrCache is not null && hdrCache.VideoPrerollFrames==0 &&
+            NativeGpuExportService.FrameCount(hdrCache)==NativeGpuExportService.FrameCount(hdrPadded)+2,
+            "HDR shutter cache lost padded source/output distinction");
+        var software=StackEffectFilterBuilder.Video(new[]{effect},motionFlowRate:rate);
+        Expect(software.Contains("minterpolate=fps=120/1") && software.Contains("maskedmerge=planes=7") && software.Contains("c3_expr=A"),"SDR motion fallback");
+        Expect(StackEffectFilterBuilder.Video(new[]{effect},bitDepth:10,motionFlowRate:rate).Contains("maskedmerge=planes=7") &&
+            !StackEffectFilterBuilder.Video(new[]{effect},bitDepth:10,motionFlowRate:rate).Contains("minterpolate"),
+            "HDR must retain precision rather than use 8-bit minterpolate");
+        Expect(!GpuOpticalFlowTiming.IsSupportedSourceRange(clip with {SourceIn=2.015},rate,asset.DurationSeconds),
+            "source beyond duration admitted");
+        Environment.SetEnvironmentVariable(GpuOpticalFlowTiming.OptInVariable,null);
+        bool rejected=false;
+        try {GpuCompositePlan.Build(Seq(shutter),new[]{asset});} catch(NotSupportedException){rejected=true;}
+        Expect(rejected,"experimental shutter admitted without opt-in");
+    }
+    finally {Environment.SetEnvironmentVariable(GpuOpticalFlowTiming.OptInVariable,opt);File.Delete(file);}
+});
+
+Check("rendered flow witnesses preserve event boundaries and reject excess proof", () =>
+{
+    var witnesses=new FlowParityWitnesses();
+    byte[] flags={0,1,1,3,3,1,0,4,4,0,16,16};
+    for(int i=0;i<flags.Length;i++)witnesses.Observe(i,flags[i]);
+    var required=witnesses.Merge(new long[]{0,11},flags.Length);
+    Expect(new long[]{0,1,2,3,4,5,6,7,8,9,10,11}.All(required.Contains),
+        "rendered cut, EOF or exposure boundary missing from proof");
+    var excess=new FlowParityWitnesses();bool refused=false;
+    try {for(int i=0;i<40;i++)excess.Observe(i,(byte)(i%2==0?0:2));}
+    catch(NotSupportedException){refused=true;}
+    Expect(refused,"cut witnesses silently dropped beyond bounded proof capacity");
+});
+
+Check("flow parity witnesses retain stage and exact presentation-pair identity", () =>
+{
+    var proof=new FlowParityWitnesses();
+    for(int i=0;i<8;i++)
+    {
+        var packet=new byte[FlowParityWitnesses.WireBytes];
+        void Cut(int stage,double lower,double upper)
+        {
+            var p=packet.AsSpan(stage*FlowParityWitnesses.StageBytes,FlowParityWitnesses.StageBytes);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p,2);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p[4..],1);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(p[8..],BitConverter.DoubleToInt64Bits(lower));
+            System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(p[16..],BitConverter.DoubleToInt64Bits(upper));
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(p[24..],2);
+        }
+        if(i>=1 && i<=6)Cut(0,i<4?.1:.2,i<4?.2:.3);
+        if(i>=2 && i<=5)Cut(1,.4,.5);
+        proof.Observe(i,packet);
+    }
+    Expect(proof.Merge(Array.Empty<long>(),8).SequenceEqual(Enumerable.Range(0,8).Select(i=>(long)i)),
+        "overlapping source or adjacent PTS cut identity lost");
+});
+
+Check("high precision CPU flow preserves endpoints and reconstructs translated low bits", () =>
+{
+    var raster=HighPrecisionOpticalFlow.Raster.From(96,96,"yuv444p10le");
+    var first=new ushort[raster.Samples];var second=new ushort[raster.Samples];
+    int pixels=96*96;
+    var random=new Random(147);
+    for(int i=0;i<pixels;i++)first[i]=(ushort)random.Next(128,896);
+    for(int i=pixels;i<first.Length;i++)first[i]=513;
+    for(int y=0;y<96;y++)for(int x=0;x<96;x++)
+        second[y*96+x]=first[y*96+Math.Max(0,x-8)];
+    Array.Fill(second,(ushort)513,pixels,second.Length-pixels);
+    var result=new ushort[raster.Samples];
+    var pair=new HighPrecisionOpticalFlow.Pair(first,second,raster,CancellationToken.None);
+    pair.Synthesize(0,result,CancellationToken.None);
+    Expect(result.SequenceEqual(first),"precision flow changed exact first frame");
+    pair.Synthesize(1,result,CancellationToken.None);
+    Expect(result.SequenceEqual(second),"precision flow changed exact second frame");
+    pair.Synthesize(.5,result,CancellationToken.None);
+    Expect(Math.Abs(result[48*96+48]-first[48*96+44])<=1 && result[pixels+48*96+48]==513,
+        "precision flow did not reconstruct translated luma/chroma without eight-bit quantization");
+    Array.Fill(first,(ushort)65);Array.Fill(second,(ushort)939);
+    var cut=new HighPrecisionOpticalFlow.Pair(first,second,raster,CancellationToken.None);
+    cut.Synthesize(.25,result,CancellationToken.None);
+    Expect(result.SequenceEqual(first),"high precision flow blended across a hard cut");
+    // Constant luma must not hide an isoluminant chroma cut.
+    foreach(string format in new[]{"yuv444p10le","yuv420p10le","yuv422p12le"})
+    {
+        var chroma=HighPrecisionOpticalFlow.Raster.From(96,96,format);
+        int luma=chroma.Width*chroma.Height,peak=(1<<chroma.Bits)-1;
+        var a=new ushort[chroma.Samples];var b=new ushort[chroma.Samples];
+        var reconstructed=new ushort[chroma.Samples];
+        Array.Fill(a,(ushort)(peak/2));Array.Fill(b,(ushort)(peak/2));
+        Array.Fill(a,(ushort)(peak/8),luma,chroma.ChromaWidth*chroma.ChromaHeight);
+        Array.Fill(b,(ushort)(peak*7/8),luma,chroma.ChromaWidth*chroma.ChromaHeight);
+        var chromaCut=new HighPrecisionOpticalFlow.Pair(a,b,chroma,CancellationToken.None);
+        chromaCut.Synthesize(.25,reconstructed,CancellationToken.None);
+        Expect(reconstructed.SequenceEqual(a),"precision flow blended an isoluminant cut: "+format);
+        chromaCut.Synthesize(.75,reconstructed,CancellationToken.None);
+        Expect(reconstructed.SequenceEqual(b),"precision flow selected the wrong chroma cut endpoint: "+format);
+    }
+    Expect(OpticalReversePreparation.ChunkFrames(3840,2160,8)>0 &&
+        (long)(OpticalReversePreparation.ChunkFrames(3840,2160,8)+1)*3840*2160*8<=OpticalReversePreparation.ReverseMemoryBytes,
+        "reverse chunk exceeds planned raster budget");
+});
+
+Check("optical preparation maps compatible YUV layouts without changing sampling", () =>
+{
+    foreach(var (input,expected) in new[]{
+        ("nv21","yuv420p"),("nv16","yuv422p"),("yuyv422","yuv422p"),
+        ("uyvy422","yuv422p"),("yvyu422","yuv422p"),("p016le","yuv420p16le"),
+        ("p210le","yuv422p10le"),("p216le","yuv422p16le"),
+        ("p410le","yuv444p10le"),("p416le","yuv444p16le")})
+        Expect(OpticalReversePreparation.PlanarStorageFormat(input)==expected,
+            "optical storage changes source depth or sampling: "+input);
+    try
+    {
+        OpticalReversePreparation.PlanarStorageFormat("rgba");
+        throw new InvalidOperationException("unsupported alpha was silently discarded");
+    }
+    catch(NotSupportedException) { }
+});
+
+Check("optical staging budget accounts for retained output and free disk", () =>
+{
+    const long GiB=1024L*1024*1024;
+    Expect(OpticalReversePreparation.AvailableSpoolBudget(0,100*GiB)==64*GiB,
+        "global optical staging ceiling is missing");
+    Expect(OpticalReversePreparation.AvailableSpoolBudget(20*GiB,100*GiB)==44*GiB,
+        "retained staging bytes were ignored");
+    Expect(OpticalReversePreparation.AvailableSpoolBudget(20*GiB,2*GiB)==2*GiB-256L*1024*1024,
+        "physical disk reserve was ignored");
+    Expect(OpticalReversePreparation.AvailableSpoolBudget(64*GiB,100*GiB)==0 &&
+        OpticalReversePreparation.AvailableSpoolBudget(0,128L*1024*1024)==0,
+        "exhausted staging budget was accepted");
+});
+
+Check("tracking admission is retained until isolated worker retires", () =>
+{
+    var admission=new GpuWorkloadAdmission();
+    using(admission.EnterNativeFrame())
+        Expect(admission.TryAcquireTracking() is null,"tracking raced active native frame");
+    using var tracking=admission.TryAcquireTracking()??throw new InvalidOperationException("tracking lease refused");
+    Expect(!admission.NativeGpuAllowed,"tracking did not reserve exclusive native admission");
+    Expect(!admission.TryInteractiveNative() && tracking.Preemption.IsCancellationRequested,
+        "interactive caller did not request tracking withdrawal");
+    Expect(!admission.NativeGpuAllowed,"retiring tracker released native barrier prematurely");
+    tracking.Dispose();
+    Expect(admission.NativeGpuAllowed,"confirmed tracking retirement did not release barrier");
 });
 
 Check("native GPU export admission preserves software, HDR, professional and fractional-frame delivery", () =>

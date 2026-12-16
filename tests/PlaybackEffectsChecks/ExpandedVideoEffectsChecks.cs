@@ -18,7 +18,7 @@ internal static class ExpandedVideoEffectsChecks
             StackEffectKind.Halation,
             StackEffectKind.AdaptiveSharpen, StackEffectKind.LensFlare,
             StackEffectKind.DropShadow, StackEffectKind.AnimatedFilmGrain,
-            StackEffectKind.MotionTrails, StackEffectKind.TemporalShutterBlur };
+            StackEffectKind.MotionTrails, StackEffectKind.TemporalShutterBlur, StackEffectKind.OpticalFlowMotionBlur };
 
     public static void Run()
     {
@@ -61,7 +61,7 @@ internal static class ExpandedVideoEffectsChecks
                     Require(!StackEffectRules.IsValid(bad, false), "unused parameter accepted " + kind);
                 }
             }
-            var chain = StackEffectFilterBuilder.Video(new[] { effect });
+            var chain = StackEffectFilterBuilder.Video(new[] { effect },motionFlowRate:SequenceFrameRate.Fps30);
             Require(chain.Length > 0 && chain.StartsWith(","), "missing filter " + kind);
             Require(StackEffectFilterBuilder.Video(new[] { effect with { Enabled = false } }) == "",
                 "bypass not neutral " + kind);
@@ -69,7 +69,7 @@ internal static class ExpandedVideoEffectsChecks
                 "zero amount not neutral " + kind);
             var animated = effect with { AmountKeys = new[] {
                 new StackAmountKeyframe(0, min), new StackAmountKeyframe(2, max) } };
-            var animatedGraph = StackEffectFilterBuilder.Video(new[] { animated, animated }, 5, 1);
+            var animatedGraph = StackEffectFilterBuilder.Video(new[] { animated, animated }, 5, 1,motionFlowRate:SequenceFrameRate.Fps30);
             Require(animatedGraph.Contains("fxLow5_0") && animatedGraph.Contains("fxLow5_1") &&
                 animatedGraph.Contains("T+1"), "duplicate animation lost order or time " + kind);
             if (StackEffectRules.CanApplyToSource(kind))
@@ -198,7 +198,8 @@ internal static class ExpandedVideoEffectsChecks
             foreach (var kind in Kinds)
             {
                 var effect = StackEffectRules.Create(kind);
-                var chain = StackEffectFilterBuilder.Video(new[] { effect }, 3, bitDepth: depth);
+                var chain = StackEffectFilterBuilder.Video(new[] { effect }, 3, bitDepth: depth,motionFlowRate:SequenceFrameRate.Fps30);
+                if(kind==StackEffectKind.OpticalFlowMotionBlur)continue; // separate exact-clock proof below
                 var actual = await HashFrames(ffmpeg, format, chain, alpha: alpha);
                 if ((kind != StackEffectKind.DropShadow || alpha) && actual.SequenceEqual(baseline))
                     throw new InvalidOperationException(kind + " produced no pixel changes in " + format);
@@ -236,6 +237,9 @@ internal static class ExpandedVideoEffectsChecks
                 throw new InvalidOperationException("Animated grain seek parity failed: " + format);
             Console.WriteLine("PASS temporal and grain seek parity " + format);
         }
+        await OpticalShutterProofAsync(ffmpeg);
+        await OpticalReverseProofAsync(ffmpeg);
+        if(OperatingSystem.IsWindows())await PreparedOpticalFlowProofAsync(ffmpeg);
         // Production-generated shutter and projective expressions, not
         // handwritten stand-ins. Repeated graphs must produce identical frames.
         var moving=new ClipMask("shutter", Width:.2,Height:.4,Feather:0,
@@ -414,6 +418,162 @@ internal static class ExpandedVideoEffectsChecks
             if(At(animatedFrames,3,width+1,0)!=0 || At(animatedFrames,3,width+1,4)==0)
                 throw new InvalidOperationException("Animated pin failed to reveal newly covered pixels.");
             Console.WriteLine("PASS mask alpha preservation, cached/static and animated raster parity "+depth);
+        }
+    }
+
+    private static async Task PreparedOpticalFlowProofAsync(string ffmpeg)
+    {
+        var root=Path.Combine(Path.GetTempPath(),"cv-flow-proof-"+Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        var previous=Environment.GetEnvironmentVariable("CRYPTICVIDEO_FFMPEG_DIR");
+        try
+        {
+            if(Path.IsPathFullyQualified(ffmpeg))
+                Environment.SetEnvironmentVariable("CRYPTICVIDEO_FFMPEG_DIR",Path.GetDirectoryName(ffmpeg));
+            long initialReservation=OpticalReversePreparation.ReservedSpoolBytes;
+            foreach(var depth in new[]{8,10})
+            {
+                string format=depth==8?"yuv420p":"yuv420p10le";
+                string source=Path.Combine(root,"source-"+depth+".nut");
+                var create=new System.Diagnostics.ProcessStartInfo(ffmpeg)
+                {UseShellExecute=false,RedirectStandardError=true,RedirectStandardOutput=true,CreateNoWindow=true};
+                foreach(var arg in new[]{"-v","error","-nostdin","-f","lavfi","-i","testsrc2=s=96x64:r=30:d=2",
+                    "-vf","format="+format+",select=not(eq(mod(n\\,3)\\,2))","-fps_mode","passthrough",
+                    "-c:v","ffv1","-g","1","-pix_fmt",format,source})create.ArgumentList.Add(arg);
+                await using(var child=await ChildProcess.StartScheduledAsync(create,"Optical flow fixture",
+                    CancellationToken.None,GlobalResourceManager.Priority.Normal))
+                {
+                    var output=child.Process.StandardOutput.ReadToEndAsync(child.ExecutionToken);
+                    await child.Process.WaitForExitAsync(child.ExecutionToken);await output;
+                    if(child.Process.ExitCode!=0)throw new IOException(await child.Errors);
+                }
+                var rate=SequenceFrameRate.Fps30;
+                var clip=new RenderClip("VFR precision",source,0,0,17d/30,.611,new ClipEffects(),false,false,"",
+                    Array.Empty<ClipKeyframe>(),VideoTransitionKind.None,0,0,AudioTransitionKind.None,0,0,
+                    Remap:new ClipTimeRemap(Enabled:true,Reverse:true,FrameInterpolation:TimeRemapInterpolation.OpticalFlow,
+                        Points:new[]{new SpeedRampPoint(0,.5)}),
+                    ColourInfo:new MediaColourInfo(Detected:depth==8?SourceColourOverride.Rec709:SourceColourOverride.Rec2020Pq,BitDepth:depth));
+                var sequence=new RenderSequence(new[]{clip},clip.Duration,SequenceSettings.Default);
+                await using var prepared=await OpticalReversePreparation.PrepareAsync(sequence,CancellationToken.None);
+                var result=prepared.Sequence.Clips.Single();
+                if(!prepared.Changed || !result.PreparedOpticalReverse || result.TimeRemap.Enabled)
+                    throw new InvalidOperationException("Optical preparation did not lower the source clock.");
+                async Task<string[]> Hash(string path,string? filter)
+                {
+                    var info=new System.Diagnostics.ProcessStartInfo(ffmpeg)
+                    {UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true,CreateNoWindow=true};
+                    foreach(var arg in new[]{"-v","error","-nostdin","-i",path,"-map","0:v:0"})info.ArgumentList.Add(arg);
+                    if(filter is not null){info.ArgumentList.Add("-vf");info.ArgumentList.Add(filter);}
+                    foreach(var arg in new[]{"-pix_fmt",format,"-fps_mode","passthrough","-f","framehash","-"})info.ArgumentList.Add(arg);
+                    return await RunHashProcessAsync(info,17);
+                }
+                var actual=await Hash(result.SourcePath,null);
+                if(depth==8)
+                {
+                    var expected=await Hash(source,TimeRemapFilterBuilder.Video(clip,rate).TrimEnd(','));
+                    if(!expected.SequenceEqual(actual))throw new InvalidOperationException("Lossless reverse spool differs from inline lattice.");
+                }
+                var media=await FfmpegMediaService.ProbeAsync(result.SourcePath);
+                if(media.PixelFormat!=format || media.ColourInfo.BitDepth!=depth)
+                    throw new InvalidOperationException("Optical preparation changed source bit depth.");
+                long firstReservation=OpticalReversePreparation.ReservedSpoolBytes;
+                if(firstReservation<=initialReservation)
+                    throw new InvalidOperationException("Completed optical output lost its disk reservation.");
+                if(depth==8)
+                {
+                    // A consumer must not hold the staging writer permit.
+                    using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(60));
+                    await using(var other=await OpticalReversePreparation.PrepareAsync(sequence,timeout.Token))
+                    {
+                        if(OpticalReversePreparation.ReservedSpoolBytes<=firstReservation ||
+                            !File.Exists(result.SourcePath) || !File.Exists(other.Sequence.Clips.Single().SourcePath))
+                            throw new InvalidOperationException("Overlapping optical leases lost their retained output.");
+                    }
+                    if(OpticalReversePreparation.ReservedSpoolBytes!=firstReservation)
+                        throw new InvalidOperationException("Retiring second optical lease did not release its reservation.");
+                }
+                Console.WriteLine("PASS prepared optical flow "+depth+"-bit exact frame count and format");
+            }
+            if(OpticalReversePreparation.ReservedSpoolBytes!=initialReservation)
+                throw new InvalidOperationException("Optical staging leaked a retained disk reservation.");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("CRYPTICVIDEO_FFMPEG_DIR",previous);
+            Directory.Delete(root,true);
+        }
+    }
+
+    private static async Task OpticalReverseProofAsync(string ffmpeg)
+    {
+        foreach(var rate in new[]{SequenceFrameRate.Fps30,SequenceFrameRate.Fps29_97})
+        foreach(int sourceCount in new[]{1,2,3,20})
+        {
+            int lastIndex=3*((sourceCount-1)/2)+(sourceCount-1)%2;
+            double anchor=SequenceTimecode.SecondsAt(lastIndex,rate);
+            int count=Math.Max(1,Math.Min(15,lastIndex*2+1));
+            var clip=new RenderClip("VFR reverse","unused",0,0,SequenceTimecode.SecondsAt(count,rate),anchor,
+                new ClipEffects(),false,false,"",Array.Empty<ClipKeyframe>(),VideoTransitionKind.None,0,0,
+                AudioTransitionKind.None,0,0,Remap:new ClipTimeRemap(Enabled:true,Reverse:true,
+                    FrameInterpolation:TimeRemapInterpolation.OpticalFlow,Points:new[]{new SpeedRampPoint(0,.5)}));
+            async Task<string[]> Render(RenderClip? request,int expected)
+            {
+                var info=new System.Diagnostics.ProcessStartInfo(ffmpeg)
+                {UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true,CreateNoWindow=true};
+                string graph="[0:v]select=not(eq(mod(n\\,3)\\,2)),trim=end_frame="+sourceCount;
+                if(request is not null)graph+=","+TimeRemapFilterBuilder.Video(request,rate).TrimEnd(',');
+                foreach(var arg in new[]{"-v","error","-nostdin","-filter_complex_threads","1","-f","lavfi","-i",
+                    "testsrc2=s=96x64:r="+rate.Ffmpeg+":d=2","-filter_complex",graph+"[v]","-map","[v]",
+                    "-fps_mode","passthrough","-f","framehash","-"})
+                    info.ArgumentList.Add(arg);
+                return await RunHashProcessAsync(info,expected);
+            }
+            var original=await Render(null,sourceCount);
+            var reversed=await Render(clip,count);
+            if(original[^1]!=reversed[0])
+                throw new InvalidOperationException("Optical reverse lost inclusive source anchor: "+rate.Ffmpeg);
+            if(sourceCount>=20)
+            {
+                await Render(clip with {SourceIn=anchor-.011},count);
+                await Render(clip with {Remap=clip.TimeRemap with
+                    {Points=new[]{new SpeedRampPoint(0,.5),new SpeedRampPoint(1,1)}}},count);
+            }
+            Console.WriteLine("PASS optical reverse VFR count and inclusive anchor "+rate.Ffmpeg+" / "+sourceCount);
+        }
+    }
+
+    private static async Task OpticalShutterProofAsync(string ffmpeg)
+    {
+        foreach(var rate in new[]{SequenceFrameRate.Fps30,SequenceFrameRate.Fps29_97})
+        foreach(int depth in new[]{8,10})
+        {
+            var format=depth==8?"yuv444p":"yuv444p10le";
+            var effect=StackEffectRules.Create(StackEffectKind.OpticalFlowMotionBlur) with {Amount=1};
+            var chain=StackEffectFilterBuilder.Video(new[]{effect},bitDepth:depth,motionFlowRate:rate);
+            async Task<string[]> Render(int count,bool cut,bool filtered)
+            {
+                var info=new System.Diagnostics.ProcessStartInfo(ffmpeg)
+                {UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true,CreateNoWindow=true};
+                var args=new List<string>{"-v","error","-nostdin","-filter_complex_threads","1","-f","lavfi","-i",
+                    (cut?"color=black":"testsrc2")+"=s=64x64:r="+rate.Ffmpeg+":d=1"};
+                if(cut) {
+                    // color uses color=black:s=... rather than color=black=s=...
+                    args[^1]="color=black:s=64x64:r="+rate.Ffmpeg+":d=1";
+                    args.AddRange(new[]{"-f","lavfi","-i","color=white:s=64x64:r="+rate.Ffmpeg+":d=1"});
+                }
+                var setup=cut?"[0:v]trim=end_frame=4[a];[1:v]trim=end_frame=4[b];[a][b]concat=n=2:v=1:a=0,fps="+rate.Ffmpeg:
+                    "[0:v]trim=end_frame="+count;
+                args.AddRange(new[]{"-filter_complex",setup+",format="+format+(filtered?chain:"")+",format="+format+"[v]",
+                    "-map","[v]","-fps_mode","passthrough","-f","framehash","-"});
+                foreach(var arg in args)info.ArgumentList.Add(arg);
+                return await RunHashProcessAsync(info,count);
+            }
+            foreach(int count in new[]{1,2,7,8,12})await Render(count,false,true);
+            var baseline=await Render(8,true,false);
+            var shutter=await Render(8,true,true);
+            if(!baseline.SequenceEqual(shutter))
+                throw new InvalidOperationException("Optical shutter changed hard-cut position or blended shots at "+rate.Ffmpeg+" / "+depth);
+            Console.WriteLine("PASS optical shutter exact counts and cut at "+rate.Ffmpeg+" / "+depth);
         }
     }
 

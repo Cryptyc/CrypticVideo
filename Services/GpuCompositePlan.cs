@@ -58,7 +58,7 @@ internal sealed record GpuDeliveryGeometry(Vector4 Canvas, Vector4 Layer, int Ra
 }
 
 /// <summary>
-/// Explicit blittable native ABI: 60640 bytes. The first 22 float4s are the
+/// Explicit blittable native ABI: 65376 bytes. The first 22 float4s are the
 /// shader header, followed by mask geometry and independent ordered effect descriptors.
 /// </summary>
 [System.Runtime.CompilerServices.InlineArray(3640)]
@@ -78,6 +78,13 @@ internal struct GpuOrderedEffects
     private GpuOrderedEffect _element0;
 }
 
+[System.Runtime.CompilerServices.InlineArray(8)]
+internal struct GpuFlowPrefixSlots { private int _element0; }
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+internal struct GpuFlowPrefixValue { public Vector4 Value, Second; }
+[System.Runtime.CompilerServices.InlineArray(144)]
+internal struct GpuFlowPrefixBank { private GpuFlowPrefixValue _element0; }
+
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
 internal struct GpuLayerConstants
 {
@@ -88,7 +95,13 @@ internal struct GpuLayerConstants
     public Vector4 Effect0, Effect1, Effect2, Effect3;
     public GpuMaskBank MaskBank;
     public GpuOrderedEffects OrderedStack;
-    public const int AbiBytes = 60640;
+    // Dedicated source reconstruction parameters, independent of the effect stack.
+    public Vector4 FlowTiming, FlowControl, FlowSamples0, FlowSamples1, FlowAltSamples0, FlowAltSamples1;
+    // Eight animated upstream descriptors × eighteen endpoint samples. A zero
+    // slot entry denotes no override; otherwise the index is one-based.
+    public GpuFlowPrefixSlots FlowPrefixSlots;
+    public GpuFlowPrefixBank FlowPrefixValues;
+    public const int AbiBytes = 65376;
     public const int MaskVertexBudget = 128;
 }
 
@@ -173,7 +186,7 @@ internal sealed class GpuCompositePlan
         if (!sequence.FrameRate.IsValid || sequence.Clips.Where(c => !c.IsAudio).Any(c =>
             !NativeGpuExportService.IsFrameAligned(c.Start, sequence.FrameRate) ||
             !NativeGpuExportService.IsFrameAligned(c.Duration, sequence.FrameRate) ||
-            (!c.IsStillImage && !c.IsAdjustmentLayer &&
+            (!c.IsStillImage && !c.IsAdjustmentLayer && !GpuOpticalFlowTiming.WantsFlow(c) &&
                 !NativeGpuExportService.IsFrameAligned(c.SourceIn, sequence.FrameRate))))
             throw new NotSupportedException("Unified HDR requires frame-aligned video edits.");
         var plan=Build(sequence, media, nativeHdr: true, exactFramePlayback: true,
@@ -279,9 +292,16 @@ internal sealed class GpuCompositePlan
                 "A native timeline supports at most four persistent D3D11VA video decoders.");
 
         bool clockEffects = !nativeHdr && !preparedByFfmpeg && sequence.Clips.Any(c =>
-            c.Effects.EffectStack?.Any(e => e.Enabled && (StackEffectRules.IsTemporal(e.Kind) || StackEffectRules.HasParameterKeys(e) ||
+            c.Effects.EffectStack?.Any(e => e.Enabled && e.Kind!=StackEffectKind.OpticalFlowMotionBlur && (StackEffectRules.IsTemporal(e.Kind) || StackEffectRules.HasParameterKeys(e) ||
                 e.Kind == StackEffectKind.AnimatedFilmGrain)) == true);
+        if (sequence.Clips.Any(GpuOpticalFlowTiming.WantsFlow) &&
+            sequence.Clips.Any(c => !c.IsAudio && (!NativeGpuExportService.IsFrameAligned(c.Start, sequence.FrameRate) ||
+                !NativeGpuExportService.IsFrameAligned(c.Duration, sequence.FrameRate) ||
+                (!GpuOpticalFlowTiming.WantsFlow(c) && !c.IsStillImage && !c.IsAdjustmentLayer &&
+                 !NativeGpuExportService.IsFrameAligned(c.SourceIn, sequence.FrameRate)))))
+            throw new NotSupportedException("Native optical flow requires frame-aligned timeline stages.");
         int temporalStages = 0;
+        int flowStages = 0;
         var list = new List<GpuCompositeLayer>();
         foreach (var node in nodes)
         {
@@ -302,12 +322,18 @@ internal sealed class GpuCompositePlan
                 "The typed graph supplied an unexpected HLSL operation payload.");
 
             var fx = clip.Effects;
+            bool shutter = GpuOpticalFlowTiming.HasShutter(clip);
+            bool flow = clip.TimeRemap.Enabled || shutter;
+            if (flow && (!GpuOpticalFlowTiming.Enabled || (nativeHdr && !deliveryCanvas) || preparedByFfmpeg || adjustment || clip.IsStillImage ||
+                (clip.TimeRemap.Enabled && clip.TimeRemap.FrameInterpolation != TimeRemapInterpolation.OpticalFlow) ||
+                !ClipTimeRemap.IsValid(clip.TimeRemap) || ++flowStages > MaximumVideoSources))
+                throw new NotSupportedException("Native optical flow requires original supported video stages.");
             // Native timestamp requests do not implement the phase-preserving
             // software resampling lattice. Prepared CFR media is the only
             // exception: its frames have already been selected by FFmpeg.
-            if (!preparedByFfmpeg && clip.StableVideoClock && !clockEffects)
+            if (!preparedByFfmpeg && clip.StableVideoClock && !clockEffects && !flow)
                 throw new NotSupportedException("Source frame clock requires phase-preserving FFmpeg preparation.");
-            if (clockEffects && (!NativeGpuExportService.IsFrameAligned(clip.Start, sequence.FrameRate) ||
+            if (clockEffects && !flow && (!NativeGpuExportService.IsFrameAligned(clip.Start, sequence.FrameRate) ||
                 !NativeGpuExportService.IsFrameAligned(clip.Duration, sequence.FrameRate) ||
                 (!clip.IsStillImage && !adjustment &&
                  !NativeGpuExportService.IsFrameAligned(clip.SourceIn, sequence.FrameRate))))
@@ -315,7 +341,7 @@ internal sealed class GpuCompositePlan
             if (clip.SourceCorrection is { IsNeutral: false } ||
                 clip.SourceEffects?.Any(e => e.Enabled && !StackEffectRules.IsAudio(e.Kind)) == true ||
                 clip.IsAudio || clip.NestedSequence is not null ||
-                clip.PreviewVideoPath is not null || clip.TimeRemap.Enabled ||
+                clip.PreviewVideoPath is not null ||
                 clip.VideoFadeLead > .001 ||
                 clip.CaptionText is not null ||
                 fx.Key is { Mode: not VideoKeyMode.Off } ||
@@ -336,7 +362,7 @@ internal sealed class GpuCompositePlan
                 (fx.Grade is { Enabled:true, IsNeutral:false } hdrGrade &&
                     (!deliveryCanvas || !HdrGrade(hdrGrade))) ||
                 (!deliveryCanvas && fx.EffectPreset!=ClipEffectPreset.None) ||
-                fx.EffectStack?.Any(e=>e.Enabled && !StackEffectRules.IsAudio(e.Kind) &&
+                fx.EffectStack?.Any(e=>e.Enabled && e.Kind!=StackEffectKind.OpticalFlowMotionBlur && !StackEffectRules.IsAudio(e.Kind) &&
                     (!deliveryCanvas || !HdrEffect(e) ||
                      (e.Kind==StackEffectKind.ColourLook && (e.Grade is null || !HdrGrade(e.Grade)))))==true ||
                 fx.Masks?.Any(m=>m.Enabled && (!deliveryCanvas || m.Application==MaskApplication.CornerPin))==true ||
@@ -368,16 +394,31 @@ internal sealed class GpuCompositePlan
                 throw new NotSupportedException(
                     "Adjustment layers may not transform their accumulated composite.");
 
-            var stack = fx.EffectStack?.Where(e => e.Enabled).ToArray() ??
+            var stack = fx.EffectStack?.Where(e => e.Enabled && (e.Kind!=StackEffectKind.OpticalFlowMotionBlur || GpuOpticalFlowTiming.IsActiveShutter(e))).ToArray() ??
                 Array.Empty<StackEffect>();
             if (stack.Any(e => !StackEffectRules.IsValid(e, isAudio: false)))
                 throw new NotSupportedException("Invalid native effect parameters.");
+            int upstreamCount=0;
+            if (shutter) {
+                var index=Array.FindIndex(stack,GpuOpticalFlowTiming.IsActiveShutter);
+                if(index<0 || stack.Count(GpuOpticalFlowTiming.IsActiveShutter)!=1 ||
+                    StackEffectRules.HasParameterKeys(stack[index]))
+                    throw new NotSupportedException("Native optical flow supports one bounded shutter stage.");
+                upstreamCount=index;
+                // A bounded per-sample bank carries animated upstream values;
+                // the static descriptor topology, LUT identity and endpoint
+                // ranges stay shared across the exposure.
+                if(stack.Take(index).Any(e=>StackEffectRules.IsTemporal(e.Kind)) ||
+                    stack.Take(index).Count(e=>StackEffectRules.HasKeys(e) || e.Kind==StackEffectKind.AnimatedFilmGrain)>8)
+                    throw new NotSupportedException("Optical shutter prefix exceeds animated/temporal/alpha support.");
+                stack=stack.Where(e=>e.Kind!=StackEffectKind.OpticalFlowMotionBlur).ToArray();
+            }
             if (stack.Length > StackEffectRules.MaxPerClip || stack.Any(e => !NativeEffect(e.Kind)))
                 throw new NotSupportedException("Native GPU supports up to 32 stack effects.");
             if(stack.Any(e=>(e.Kind is StackEffectKind.FilmGrain or StackEffectKind.AnimatedFilmGrain) && e.GrainHashVersion!=1))
                 throw new NotSupportedException("Legacy sine grain retains its original software appearance.");
             int temporalCount = stack.Count(e => StackEffectRules.IsTemporal(e.Kind));
-            if (temporalCount != 0 && (!clockEffects || adjustment || clip.IsStillImage ||
+            if (temporalCount != 0 && (flow || !clockEffects || adjustment || clip.IsStillImage ||
                 temporalCount != 1 || !StackEffectRules.IsTemporal(stack[0].Kind) || ++temporalStages > 1))
                 throw new NotSupportedException("Native temporal effects require one first-pass video effect in the timeline.");
             // Advanced grading is experimental delivery-only until live
@@ -420,6 +461,15 @@ internal sealed class GpuCompositePlan
                 sourceAsset.ColourInfo is { Profile:not VideoColourSpace.Rec709 } ||
                 sourceAsset.ColourInfo is { BitDepth:>8 }))
                 throw new NotSupportedException("Native HDR PNG requires SDR original metadata.");
+            if (flow && (sourceAsset is null || !sourceAsset.HasVideo || sourceAsset.RotationDegrees!=0 ||
+                (nativeHdr ? !SupportsHdrSource(sourceAsset.ColourInfo) :
+                    sourceAsset.ColourInfo is not { Profile: VideoColourSpace.Rec709, BitDepth: 8, FullRange: false, Rgb: false }) ||
+                !GpuOpticalFlowTiming.IsSupportedSourceRange(clip, sequence.FrameRate, sourceAsset.DurationSeconds) ||
+                (shutter && !clip.TimeRemap.Enabled && fx.EffectStack?.Any(e=>GpuOpticalFlowTiming.IsActiveShutter(e) &&
+                    e.AmountKeys is { Count: > 0 } && StackEffectRules.Endpoints(e,0) is { Low: <= 1e-6 })==true &&
+                    (!NativeGpuExportService.HasExactVideoCadence(sourceAsset,sequence.FrameRate) ||
+                    !NativeGpuExportService.IsFrameAligned(clip.SourceIn,sequence.FrameRate))))
+                throw new NotSupportedException("Native optical flow requires a known source duration and valid source range.");
             GpuDeliveryGeometry? geometry = null;
             if (deliveryCanvas && !adjustment)
             {
@@ -479,7 +529,12 @@ internal sealed class GpuCompositePlan
                 throw new NotSupportedException("Native secondaries require original SDR, supported upstream primary grade and bounded stack.");
             if (stack.Length + secondaryCount + stackedSecondaries > StackEffectRules.MaxPerClip)
                 throw new NotSupportedException("Expanded native colour-look descriptors exceed the ordered stack budget.");
-            bool orderedEffects = secondaryCount != 0 || stackedSecondaries != 0 || stack.Length > 4 || animatedEndpoints || stack.Any(e => NewRasterEffect(e.Kind)) ||
+            bool shutterPrefix=shutter && (upstreamCount>0 || !grade.IsNeutral || fx.EffectPreset!=ClipEffectPreset.None);
+            bool shutterEffectMask=shutter && activeMasks.Any(m=>m.Application==MaskApplication.Effects);
+            if(shutter && activeMasks.Any(m=>m.Application==MaskApplication.CornerPin) ||
+                shutterEffectMask && nativeHdr && clip.ColourInfo?.Profile!=working)
+                throw new NotSupportedException("Optical shutter corner-pin or mixed-transfer effect masks require software rendering.");
+            bool orderedEffects = shutterPrefix || shutterEffectMask || secondaryCount != 0 || stackedSecondaries != 0 || stack.Length > 4 || animatedEndpoints || stack.Any(e => NewRasterEffect(e.Kind)) ||
                 (expandedKind && (!grade.IsNeutral || fx.EffectPreset != ClipEffectPreset.None)) ||
                 legacySpatialConflict ||
                 (stack.Length > 1 && stack.Any(e => ExpandedSpatial(e.Kind))) ||
@@ -491,6 +546,11 @@ internal sealed class GpuCompositePlan
             if ((geometry is not null || nativeHdr && adjustment) &&
                 (stack.Length != 0 || fx.EffectPreset != ClipEffectPreset.None || !grade.IsNeutral))
                 orderedEffects = true;
+            if (flow && (clip.SoftwareEffectStack is not null ||
+                Math.Abs(clip.SoftwareEffectTimeOffset)>1e-8 ||
+                (geometry is { } raster && (raster.RasterWidth < 8 || raster.RasterHeight < 8 ||
+                    raster.RasterWidth > 4096 || raster.RasterHeight > 2160))))
+                throw new NotSupportedException("Native optical flow requires bounded source rasters.");
             bool expanded = orderedEffects || expandedKind;
             if (expanded && ((!nativeHdr && clip.ColourInfo?.BitDepth > 8) || clip.SoftwareEffectStack is not null ||
                 Math.Abs(clip.SoftwareEffectTimeOffset) > 1e-8))
@@ -573,11 +633,11 @@ internal sealed class GpuCompositePlan
                     var asset = media.FirstOrDefault(m =>
                         string.Equals(m.FilePath, clip.SourcePath,
                             StringComparison.OrdinalIgnoreCase));
-                    if (!preparedByFfmpeg && asset is not null &&
+                    if (!flow && !preparedByFfmpeg && asset is not null &&
                         TimelineRenderService.RequiresStableSourceClock(asset, sequence.FrameRate,
                             false, false, false, false))
                         throw new NotSupportedException("Native preview requires matching source/sequence cadence.");
-                    if (clockEffects && (asset is null || asset.VariableFrameCadence == true ||
+                    if (!flow && clockEffects && (asset is null || asset.VariableFrameCadence == true ||
                         !asset.HasVideo || !double.IsFinite(asset.FramesPerSecond) ||
                         Math.Abs(asset.FramesPerSecond - sequence.FramesPerSecond) > .001))
                         throw new NotSupportedException("Native clock effects require matching source cadence; exact PTS is verified by the decoder.");
@@ -595,7 +655,7 @@ internal sealed class GpuCompositePlan
             list.Add(new GpuCompositeLayer(clip, track?.Opacity ?? 1,
                 masks, grade,
                 fx.EffectPreset == ClipEffectPreset.Grayscale, adjustment,
-                masks.Select(m=>m.TessellationPlan(Math.Max(sequence.Settings.Width,sequence.Settings.Height))).ToArray(),pin,orderedEffects,clockEffects,geometry,
+                masks.Select(m=>m.TessellationPlan(Math.Max(sequence.Settings.Width,sequence.Settings.Height))).ToArray(),pin,orderedEffects,clockEffects && !flow,geometry,
                 sourceAsset?.Width??0,sourceAsset?.Height??0,gradeLuts));
         }
 
@@ -712,7 +772,7 @@ internal sealed class GpuCompositePlan
     private (double[] Times, GpuLayerConstants[] Layers) EvaluateCore(
         double timelineTime, long? exportIndex, SequenceFrameRate? exportRate)
     {
-        if (exportIndex is null && timelineTime >= 0 && (ExactFramePlayback || Layers.Any(l => l.ExactClock)))
+        if (exportIndex is null && timelineTime >= 0 && (ExactFramePlayback || Layers.Any(l => l.ExactClock || GpuOpticalFlowTiming.WantsFlow(l.Clip))))
         {
             var frameRate = Graph.Snapshot.FrameRate;
             exportIndex = SequenceTimecode.FrameAt(timelineTime,frameRate);
@@ -834,6 +894,39 @@ internal sealed class GpuCompositePlan
                 Additional = new Vector4(0, 0, 0, l.ExactClock ? 1 : ExactFramePlayback ? 2 : 0),
                 Operation = new Vector4(l.IsAdjustment ? 1 : 0, 0, 0, 0)
             };
+            if (GpuOpticalFlowTiming.WantsFlow(clip))
+            {
+                // ABI 28: independently scheduled source reconstruction; ordered effects retain all 32 slots.
+                var flowRate=Graph.Snapshot.FrameRate;
+                var shutter=clip.Effects.EffectStack?.FirstOrDefault(e=>e.Enabled && e.Kind==StackEffectKind.OpticalFlowMotionBlur && GpuOpticalFlowTiming.IsActiveShutter(e));
+                times[i]=clip.TimeRemap.Enabled?clip.TimeRemap.SourceAt(clip.SourceIn,local):clip.SourceIn+local;
+                param.Additional.W=shutter is null?4:5;
+                param.FlowTiming=new Vector4(flowRate.Numerator,flowRate.Denominator,
+                    (float)(shutter?.Amount??0),shutter is null?(clip.TimeRemap.Freeze?1:0):(float)Math.Clamp(local,0,2));
+                if(shutter is not null)
+                {
+                    var basis=shutter.AmountKeys is {Count:>0}?StackEffectRules.Endpoints(shutter,0):null;
+                    double low=basis?.Low??shutter.Amount,high=basis?.High??low;
+                    double current=StackEffectAutomation.Evaluate(shutter,local);
+                    double fraction=high-low>1e-6?Math.Clamp((current-low)/(high-low),0,1):0;
+                    if(fraction>=1-1e-6){low=high;fraction=0;}
+                    if(fraction<=1e-6){high=low;fraction=0;}
+                    // Two endpoint appearances, exactly like the software stack's
+                    // animated blend. Every exposure samples the original time map.
+                    double Target(double at)=>clip.TimeRemap.SourceAt(clip.SourceIn,at);
+                    double anchor=Target(local);
+                    (Vector4,Vector4) Offsets(double amount)
+                    {
+                        var span=Math.Min(local,2*amount/flowRate.Value);
+                        float At(int j)=>(float)(Target(local-span*(8-j)/8)-anchor);
+                        return (new(At(0),At(1),At(2),At(3)),new(At(4),At(5),At(6),At(7)));
+                    }
+                    (param.FlowSamples0,param.FlowSamples1)=Offsets(low);
+                    (param.FlowAltSamples0,param.FlowAltSamples1)=Offsets(high);
+                    param.FlowTiming.Z=(float)low;
+                    param.FlowControl=new Vector4((float)high,(float)fraction,1,clip.TimeRemap.Freeze?1:0);
+                }
+            }
             if (mask is { Shape: ClipMaskShape.Polygon, RingCount:1 } && (l.MaskPlans?[0].Sum() ?? mask.OutlineVertexCount) <= 16)
             {
                 var vertices = mask.OutlineAt(maskTime,l.MaskPlans?[0]);
@@ -962,12 +1055,16 @@ internal sealed class GpuCompositePlan
                 }
             }
 
-            var enabled = fx.EffectStack?.Where(e => e.Enabled).ToArray() ??
+            var enabled = fx.EffectStack?.Where(e => e.Enabled && e.Kind!=StackEffectKind.OpticalFlowMotionBlur).ToArray() ??
                 Array.Empty<StackEffect>();
             int orderedIndex = 0;
             if (l.OrderedEffects)
                 foreach (var stage in NativeAdvancedGrade.Stages(grade,1,l.GradeLuts))
                     param.OrderedStack[orderedIndex++] = stage;
+            var upstream=fx.EffectStack?.Where(e=>e.Enabled && e.Kind!=StackEffectKind.OpticalFlowMotionBlur ||
+                GpuOpticalFlowTiming.IsActiveShutter(e)).TakeWhile(e=>!GpuOpticalFlowTiming.IsActiveShutter(e)).Count()??0;
+            bool hasPrefix=param.Additional.W==5 && (upstream>0 || !grade.IsNeutral || fx.EffectPreset!=ClipEffectPreset.None);
+            int prefixDescriptors=orderedIndex,animatedPrefix=0;
             for (var j = 0; j < enabled.Length; j++)
             {
                 var effect = enabled[j];
@@ -1068,9 +1165,11 @@ internal sealed class GpuCompositePlan
                     descriptor.Second=second;
                 }
                 descriptor.Value=effectValue;
+                int descriptorIndex=orderedIndex;
+                bool group=kind==27 && endpointAnimation && NativeAdvancedGrade.StageCount(effect.Grade!)>0;
                 if(l.OrderedEffects)
                 {
-                    if(kind==27 && endpointAnimation && NativeAdvancedGrade.StageCount(effect.Grade!)>0)
+                    if(group)
                     {
                         double low=descriptor.Flags.Y,high=descriptor.Flags.Z;
                         float fraction=high>low?(float)Math.Clamp((amount-low)/(high-low),0,1):0;
@@ -1096,6 +1195,50 @@ internal sealed class GpuCompositePlan
                                 param.OrderedStack[orderedIndex++] = stage;
                     }
                 }
+                if(hasPrefix && j<upstream)
+                {
+                    prefixDescriptors=orderedIndex;
+                    if(StackEffectRules.HasKeys(effect) || kind==20)
+                    {
+                        if(animatedPrefix>=8)throw new NotSupportedException("Optical flow animated prefix descriptor budget exceeded.");
+                        param.FlowPrefixSlots[animatedPrefix]=descriptorIndex+1;
+                        for(int sample=0;sample<18;sample++)
+                        {
+                            double endpointStrength=sample<9?param.FlowTiming.Z:param.FlowControl.X;
+                            double span=Math.Min(local,2*endpointStrength/Graph.Snapshot.FrameRate.Value);
+                            double at=local-span*(8-sample%9)/8;
+                            var item=param.OrderedStack[descriptorIndex];
+                            float sampledAmount=(float)StackEffectAutomation.Evaluate(effect,at);
+                            if(group)
+                            {
+                                double low=descriptor.Flags.Y,high=descriptor.Flags.Z;
+                                item.Value.Y=high>low?(float)Math.Clamp((sampledAmount-low)/(high-low),0,1):0;
+                            }
+                            else
+                            {
+                                item.Value.Y=sampledAmount;
+                                if(endpointAnimation && kind!=27)
+                                {
+                                    if(StackEffectRules.Parameter(effect.Kind,1) is not null)
+                                        item.Value.Z=(float)StackEffectAutomation.Evaluate(effect,at,1);
+                                    if(StackEffectRules.Parameter(effect.Kind,2) is not null)
+                                        item.Value.W=(float)StackEffectAutomation.Evaluate(effect,at,2);
+                                }
+                                if(kind==20)
+                                {
+                                    if(endpointAnimation)
+                                    {
+                                        item.Second.Z=(float)Math.Floor(at*item.Second.X+.00001);
+                                        item.Second.W=(float)Math.Floor(at*item.Second.Y+.00001);
+                                    }
+                                    else item.Value.W=(float)Math.Floor(at*StackEffectRules.ParameterValue(effect,2)+.00001);
+                                }
+                            }
+                            param.FlowPrefixValues[sample*8+animatedPrefix]=new GpuFlowPrefixValue{Value=item.Value,Second=item.Second};
+                        }
+                        animatedPrefix++;
+                    }
+                }
                 switch (j)
                 {
                     case 0: param.Effect0 = effectValue; break;
@@ -1104,6 +1247,9 @@ internal sealed class GpuCompositePlan
                     case 3: param.Effect3 = effectValue; break;
                 }
             }
+            // 1 denotes scheduled reconstruction without a prefix; 2+n
+            // denotes the first n ordered descriptors plus preset/base grade.
+            if(hasPrefix)param.FlowControl.Z=2+prefixDescriptors;
             output[i] = param;
         }
         return (times, output);

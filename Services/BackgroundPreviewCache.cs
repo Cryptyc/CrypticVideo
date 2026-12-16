@@ -1060,6 +1060,9 @@ internal sealed class BackgroundPreviewCache : IDisposable
             descriptor.Slice.ColourSettings : nativePlayback ? "\n" + NativeGpuPrerender.PlaybackPolicyVersion :
             preferNative ? "\n" + NativeGpuPrerender.CachePolicyVersion +
             (RequireNativePrerender ? "-required" : "") : "";
+        if ((preferNative || hdrInspection) && GpuOpticalFlowTiming.Enabled &&
+            descriptor.Slice.Clips.Any(GpuOpticalFlowTiming.WantsFlow))
+            policy += "\noptical-flow-abi31-v6";
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
             descriptor.Key + "\ncontent-v1|" + identity + policy))).ToLowerInvariant();
         var verified = descriptor with { Key = key, FilePath = Path.Combine(_folder, key + (nativePlayback || hdrInspection ? ".mp4" : ".mkv")),
@@ -1314,6 +1317,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
         using var dependencies = segment.Manual ? new IntermediateDependencies(segment.Inputs.Select(i => i.Path), token) : null;
         ChildProcess? child = null;
         Task<string>? progressDrain = null;
+        OpticalReversePreparation? reverse=null;
         try
         {
             if (BeforeRenderAsync is { } before)
@@ -1321,7 +1325,11 @@ internal sealed class BackgroundPreviewCache : IDisposable
             token.ThrowIfCancellationRequested();
             script = Path.Combine(Path.GetTempPath(),
                 "crypticvideo-cache-" + Guid.NewGuid().ToString("N") + ".txt");
-            await File.WriteAllTextAsync(script, segment.Graph, token);
+            if(!segment.HdrNativeInspection)reverse=await OpticalReversePreparation.PrepareAsync(segment.Slice,token,preview:true);
+            var softwareSlice=reverse?.Sequence??segment.Slice;
+            var referenceSegment=reverse?.Changed==true?segment with {Graph=TimelinePreviewGraph.VideoFilter(softwareSlice,
+                renderWidth:segment.Width,renderHeight:segment.Height,outputWidth:segment.Width,outputHeight:segment.Height)}:segment;
+            await File.WriteAllTextAsync(script, referenceSegment.Graph, token);
             var info = new ProcessStartInfo
             {
                 FileName = FfmpegMediaService.FindTool("ffmpeg"),
@@ -1332,7 +1340,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
             foreach (var arg in new[] { "-hide_banner", "-loglevel", "error",
                 "-nostdin", "-filter_complex_threads", "2" })
                 info.ArgumentList.Add(arg);
-            foreach (var clip in TimelineNestedGraph.LeafInputs(segment.Slice))
+            foreach (var clip in TimelineNestedGraph.LeafInputs(softwareSlice))
             {
                 var input = !clip.IsAudio && clip.PreviewVideoPath is { Length: > 0 }
                     ? clip.PreviewVideoPath : clip.SourcePath;
@@ -1382,7 +1390,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
             if (segment.HdrNativeInspection)
                 hdrCodec=await NativeGpuPrerender.RenderHdrAsync(segment, temp, maximum, token);
             var nativeRendered = segment.HdrNativeInspection || segment.PreferNative &&
-                await NativeGpuPrerender.TryRenderAsync(segment, info, script, temp,
+                await NativeGpuPrerender.TryRenderAsync(referenceSegment, info, script, temp,
                     maximum, token, RequireNativePrerender || segment.NativePlayback,
                     gpuEncode: segment.NativePlayback);
             if (!nativeRendered)
@@ -1504,6 +1512,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
             finally
             {
                 if (child is not null) await child.DisposeAsync();
+                if(reverse is not null)await reverse.DisposeAsync();
                 TryDelete(temp);
                 TryDelete(manifestTemp);
                 if (script is not null) TryDelete(script);

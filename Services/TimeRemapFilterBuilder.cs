@@ -41,8 +41,13 @@ internal static class TimeRemapFilterBuilder
         var (min, max) = clip.TimeRemap.SourceRange(clip.SourceIn, clip.Duration);
         // Pre-roll around the requested source window: the decoder can
         // retrieve a neighbouring frame for exact non-integer seek targets.
-        var pad = 2.0 / Math.Max(1, fps);
+        var pad = clip.TimeRemap.Reverse && !clip.TimeRemap.Freeze &&
+            clip.TimeRemap.FrameInterpolation==TimeRemapInterpolation.OpticalFlow
+            ? Math.Max(1,2.0/Math.Max(1,fps)) : 2.0 / Math.Max(1, fps);
         var seek = Math.Max(0, min - pad);
+        if (clip.TimeRemap.Reverse && !clip.TimeRemap.Freeze &&
+            clip.TimeRemap.FrameInterpolation == TimeRemapInterpolation.OpticalFlow)
+            seek = Math.Floor(seek);
         return (seek, Math.Max(.1, max - seek + pad));
     }
 
@@ -96,13 +101,15 @@ internal static class TimeRemapFilterBuilder
                 $"fps={rate},trim=duration={duration},setpts=PTS-STARTPTS,";
         }
 
+        if(timeMap.Reverse && timeMap.FrameInterpolation==TimeRemapInterpolation.OpticalFlow)
+            return OpticalReverse(clip,frameRate,seek);
+
         var travel = maximum - minimum;
         var sourcePad = 2.0 / fpsValue;
         var filter = new StringBuilder();
         // Reverse must start on the LAST frame within the selected range,
         // not a decoder padding frame just beyond its upper boundary.
-        var selectedSpan = timeMap.Reverse
-            ? Math.Max(1.0 / fpsValue, travel) : travel + sourcePad;
+        var selectedSpan=timeMap.Reverse?Math.Max(1.0/fpsValue,travel):travel+sourcePad;
         filter.Append($"trim=start={N(start)}:duration={N(selectedSpan)},");
         if (timeMap.Reverse)
             filter.Append("setpts=PTS-STARTPTS,reverse,setpts=PTS-STARTPTS,");
@@ -119,7 +126,8 @@ internal static class TimeRemapFilterBuilder
             filter.Append($"setpts=PTS/{N(speed)},");
         }
         else
-            filter.Append("setpts='").Append(InverseCurve(timeMap, clip.Duration))
+            filter.Append("setpts='").Append(timeMap.FrameInterpolation==TimeRemapInterpolation.OpticalFlow?
+                ExactOpticalInverse(timeMap,clip.Duration,"PTS*TB"):InverseCurve(timeMap, clip.Duration))
                 .Append("/TB',");
 
         if (timeMap.FrameInterpolation != TimeRemapInterpolation.Duplicate)
@@ -129,14 +137,94 @@ internal static class TimeRemapFilterBuilder
             // significantly more than normal duplicate/drop resampling.
             var mode = timeMap.FrameInterpolation ==
                 TimeRemapInterpolation.OpticalFlow ? "mci" : "blend";
-            filter.Append($"minterpolate=fps={rate}:mi_mode={mode},");
+            filter.Append(InterpolationFilter(clip, frameRate, mode));
         }
         else filter.Append($"fps={rate},");
         filter.Append($"trim=duration={duration},setpts=PTS-STARTPTS,");
         return filter.ToString();
     }
 
-    private static string InverseCurve(ClipTimeRemap remap, double duration)
+    // Never reverse the original VFR packet cadence. Map chronological source
+    // PTS to a forward output clock, sample that exact CFR lattice, then reverse
+    // the sampled frames. The inclusive final anchor is the first output frame.
+    private static string OpticalReverse(RenderClip clip,SequenceFrameRate rate,double seek) =>
+        OpticalReverseChronological(clip,rate,seek)+"reverse,settb="+rate.Denominator+"/"+rate.Numerator+",setpts=N,";
+
+    internal static bool NeedsOpticalReverse(RenderClip clip)=>!clip.IsAudio && !clip.IsStillImage &&
+        clip.TimeRemap.Enabled && clip.TimeRemap.Reverse && !clip.TimeRemap.Freeze &&
+        clip.TimeRemap.FrameInterpolation==TimeRemapInterpolation.OpticalFlow;
+
+    // The spool renderer consumes this same forward lattice, without
+    // buffering the entire reversed clip in FFmpeg's reverse filter.
+    internal static string OpticalReverseChronological(RenderClip clip,SequenceFrameRate rate,double seek)
+    {
+        long count=SequenceTimecode.LastExclusive(clip.Duration,rate);
+        if(count<1)throw new NotSupportedException("Optical reverse requires at least one output frame.");
+        double last=SequenceTimecode.SecondsAt(count-1,rate);
+        double minimum=clip.TimeRemap.SourceRange(clip.SourceIn,clip.Duration).Minimum;
+        double lead=SequenceTimecode.SecondsAt((long)Math.Ceiling((Math.Max(0,minimum-seek)/ClipTimeRemap.MinimumSpeed+1)*rate.Value),rate);
+        var travel=$"({Precise(clip.SourceIn-seek)}-PTS*TB)";
+        var inverse=clip.TimeRemap.IsVariable?ExactOpticalInverse(clip.TimeRemap,clip.Duration,travel):
+            $"({travel}/{Precise(clip.TimeRemap.SpeedAt(0))})";
+        // Retain source padding on both sides of the fractional anchor.
+        // fps normalizes the destination lattice, not the original VFR clock.
+        // Padding after interpolation drains a short or EOF-truncated source.
+        // Nested graph inputs are not pre-input seeked by FFmpeg. Retain
+        // the same explicit source clock when trimming a child graph.
+        string nested=clip.NestedSequence is null?"":$"trim=start={Precise(seek)},settb=AVTB,setpts=PTS-{Precise(seek)}/TB,";
+        return nested+"tpad=stop=4:stop_mode=clone,"+
+            $"settb=AVTB,setpts='({Precise(lead+last)}-({inverse}))/TB',"+
+            InterpolationFilter(clip,rate,"mci")+
+            $"fps={rate.Ffmpeg}:start_time={Precise(lead)},setpts=PTS-STARTPTS,"+
+            $"tpad=stop_mode=clone:stop_duration={Precise(clip.Duration+2/rate.Value)},"+
+            $"trim=end_frame={count},settb={rate.Denominator}/{rate.Numerator},setpts=N,";
+    }
+
+    // minterpolate only accepts 8-bit formats. Do not silently quantize a
+    // high-bit-depth source to use it: framerate retains precision, with
+    // scene-aware blending rather than motion compensation.
+    private static string InterpolationFilter(RenderClip clip, SequenceFrameRate rate, string mode) =>
+        clip.ColourInfo is { BitDepth: > 8 }
+            ? $"framerate=fps={rate.Ffmpeg}:interp_start=0:interp_end=255:scene=8.2,"
+            : $"minterpolate=fps={rate.Ffmpeg}:mi_mode={mode},";
+
+    // Use the same polynomial integral as ClipTimeRemap.Travel. Bisection
+    // bounds the inverse error below one microsecond even on long clips;
+    // fixed 120-anchor interpolation drifts on long smooth speed ramps.
+    private static string ExactOpticalInverse(ClipTimeRemap map,double duration,string sourceExpression)
+    {
+        var absolute=$"(ld(4)+{Precise(map.CurveOffsetSeconds)})";
+        var terms=new List<string>();
+        var keys=map.SpeedPoints;
+        for(int i=0;i<keys.Count;i++)
+        {
+            var left=keys[i];
+            if(i+1==keys.Count)
+            {
+                terms.Add($"max(0,{absolute}-{Precise(left.Time)})*{Precise(left.Speed)}");
+                break;
+            }
+            var right=keys[i+1];
+            var length=right.Time-left.Time;
+            var q=$"clip(({absolute}-{Precise(left.Time)})/{Precise(length)},0,1)";
+            var integral=map.Interpolation==SpeedRampInterpolation.Smooth?
+                $"(pow({q},3)-0.5*pow({q},4))":$"(0.5*pow({q},2))";
+            terms.Add($"({Precise(length*left.Speed)}*{q}+({Precise(length*(right.Speed-left.Speed))})*{integral})");
+        }
+        double origin=map.Travel(-map.CurveOffsetSeconds,0);
+        double end=map.Travel(0,duration);
+        string travel="("+string.Join("+",terms)+")-"+Precise(origin);
+        // Registers 0..4 are private to this setpts expression. Padded
+        // samples outside the clip use the endpoint speed extrapolation.
+        return $"(st(0,{sourceExpression});if(lt(ld(0),0),ld(0)/{Precise(map.SpeedAt(0))},"+
+            $"if(gt(ld(0),{Precise(end)}),{Precise(duration)}+(ld(0)-{Precise(end)})/{Precise(map.SpeedAt(duration))},"+
+            $"st(1,0);st(2,{Precise(duration)});st(3,0);"+
+            "while(lt(ld(3),40)*gt(ld(2)-ld(1),0.0000001),"+
+            $"st(4,(ld(1)+ld(2))/2);if(lt({travel},ld(0)),st(1,ld(4)),st(2,ld(4)));st(3,ld(3)+1));"+
+            "(ld(1)+ld(2))/2)))";
+    }
+
+    private static string InverseCurve(ClipTimeRemap remap, double duration,string sourceExpression="PTS*TB")
     {
         var n = Math.Clamp((int)Math.Ceiling(duration * 4), 16, 120);
         var times = Enumerable.Range(0, n + 1)
@@ -156,11 +244,11 @@ internal static class TimeRemapFilterBuilder
             {
                 var ds = Math.Max(1e-8, source[last] - source[first]);
                 var slope = (times[last] - times[first]) / ds;
-                return N(times[first]) + "+(PTS*TB-" +
-                    N(source[first]) + ")*" + N(slope);
+                return Precise(times[first]) + "+("+sourceExpression+"-" +
+                    Precise(source[first]) + ")*" + Precise(slope);
             }
             var middle = (first + last) / 2;
-            return "if(lt(PTS*TB," + N(source[middle]) +
+            return "if(lt("+sourceExpression+"," + Precise(source[middle]) +
                 ")," + Branch(first, middle) + "," +
                 Branch(middle, last) + ")";
         }

@@ -71,6 +71,7 @@ internal static class GpuLivePlanCompatibility
                 left.PreviewVideoPath != right.PreviewVideoPath ||
                 left.NestedSequence is not null || right.NestedSequence is not null ||
                 left.TimeRemap.Enabled || right.TimeRemap.Enabled ||
+                GpuOpticalFlowTiming.HasShutter(left) || GpuOpticalFlowTiming.HasShutter(right) ||
                 left.Fit != right.Fit ||
                 left.VideoTransition != right.VideoTransition ||
                 left.VideoFadeIn != right.VideoFadeIn ||

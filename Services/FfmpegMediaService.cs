@@ -219,6 +219,8 @@ internal static class FfmpegMediaService
                         ? 16 : pixel.Contains("p12", StringComparison.OrdinalIgnoreCase)
                         ? 12 : pixel.Contains("p10", StringComparison.OrdinalIgnoreCase)
                         || pixel.StartsWith("p010", StringComparison.OrdinalIgnoreCase)
+                        || pixel.EndsWith("10le", StringComparison.OrdinalIgnoreCase)
+                        || pixel.EndsWith("10be", StringComparison.OrdinalIgnoreCase)
                         ? 10 : 8;
                 }
                 var maxCll = 0;

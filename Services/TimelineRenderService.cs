@@ -33,7 +33,8 @@ internal sealed record RenderClip(
     IReadOnlyList<StackEffect>? SourceEffects = null,
     string ClipId = "", string SourceGeneration = "", bool StableVideoClock = false,
     double MaskTimelineDuration = 0, double MaskSourceAspect = 0,
-    [property: System.Text.Json.Serialization.JsonIgnore] ClipIntermediateReference? PreviewIntermediate = null)
+    [property: System.Text.Json.Serialization.JsonIgnore] ClipIntermediateReference? PreviewIntermediate = null,
+    bool PreparedOpticalReverse = false)
 {
     public ClipTimeRemap TimeRemap => Remap ?? new();
     public double FullMaskDuration => MaskTimelineDuration>0 ? MaskTimelineDuration : MaskLocalStart+Duration;
@@ -647,7 +648,7 @@ internal static class TimelineRenderService
                     VideoColourManagement.Hdr(working) ? 10 : 8, pixelScale,
                     Math.Max(sequence.Settings.Width,sequence.Settings.Height),
                     new MaskRasterTiming(canvasWidth,canvasHeight,sequence.FrameRate,
-                        sequence.DurationSeconds+sequence.VideoPrerollFrames/sequence.FramesPerSecond,-clip.Start)));
+                        sequence.DurationSeconds+sequence.VideoPrerollFrames/sequence.FramesPerSecond,-clip.Start),sequence.FrameRate));
                 continue;
             }
             var frames = clip.Keyframes;
@@ -689,7 +690,7 @@ internal static class TimelineRenderService
             output.Append(StackEffectFilterBuilder.Video(clip.SoftwareEffectStack ?? clip.Effects.EffectStack,
                 layer, clip.SoftwareEffectTimeOffset,
                 bitDepth: VideoColourManagement.Hdr(working) ? 10 : 8,
-                pixelScale: pixelScale));
+                pixelScale: pixelScale, motionFlowRate: sequence.FrameRate));
             if (effectsMasks.Length > 0)
             {
                 var hdrMask = VideoColourManagement.Hdr(working);
@@ -1010,6 +1011,8 @@ internal static class TimelineRenderService
             }
         }
         token.ThrowIfCancellationRequested();
+        await using var reverse=await OpticalReversePreparation.PrepareAsync(sequence,token);
+        sequence=reverse.Sequence;
         var available = await DetectEncodersAsync(token);
         var candidates = ExportProfiles.Candidates(settings, available);
         if (!GpuWorkloadAdmission.Shared.NativeGpuAllowed)

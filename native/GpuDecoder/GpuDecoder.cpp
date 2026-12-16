@@ -34,6 +34,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <utility>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -136,6 +137,7 @@ struct FfmpegApi {
     decltype(&::av_frame_alloc) av_frame_alloc{};
     decltype(&::av_frame_free) av_frame_free{};
     decltype(&::av_frame_unref) av_frame_unref{};
+    decltype(&::av_frame_ref) av_frame_ref{};
     decltype(&::av_packet_alloc) av_packet_alloc{};
     decltype(&::av_packet_free) av_packet_free{};
     decltype(&::av_packet_unref) av_packet_unref{};
@@ -180,6 +182,7 @@ struct FfmpegApi {
         BIND(util, av_frame_alloc);
         BIND(util, av_frame_free);
         BIND(util, av_frame_unref);
+        BIND(util, av_frame_ref);
         BIND(util, av_packet_alloc);
         BIND(util, av_packet_free);
         BIND(util, av_packet_unref);
@@ -686,7 +689,8 @@ struct Decoder {
     // negative = fatal error, returned with cv_gpu_error() for software fallback.
     int DecodeAt(double seconds, unsigned int slot,
         double* actualSeconds, int* bits, bool strictExport=false,
-        int64_t* canonicalPts=nullptr) {
+        int64_t* canonicalPts=nullptr,
+        void (__cdecl *pairCallback)(void*,int,double,int)=nullptr, void* pairContext=nullptr) {
         if(canonicalPts)*canonicalPts=AV_NOPTS_VALUE;
         // A scrub miss has a canonical cold-seek selection, independent
         // of the previous playback/seek cursor. Keep the viewer tolerance
@@ -696,8 +700,8 @@ struct Decoder {
             (input->pb->seekable & AVIO_SEEKABLE_NORMAL) &&
             stream->start_time!=AV_NOPTS_VALUE &&
             stream->time_base.num>0 && stream->time_base.den>0;
-        if(canonical || canonicalCursor)forceSeek=true;
-        canonicalCursor=canonical;
+        if(canonical || canonicalCursor || pairCallback)forceSeek=true;
+        canonicalCursor=canonical || pairCallback;
         inputWaitMs=0;
         if(fatal) Fail("Native decoder is no longer reusable.");
         if (!std::isfinite(seconds) || seconds < 0 || slot >= outputCount)
@@ -731,6 +735,9 @@ struct Decoder {
             if(!std::isfinite(timebase) || timebase<=0)
                 Fail("Invalid native export timestamp timebase.");
         }
+        if(pairCallback && (!input->pb || !input->iformat ||
+            !(input->pb->seekable & AVIO_SEEKABLE_NORMAL) || (input->iformat->flags & AVFMT_TS_DISCONT)))
+            Fail("Optical flow requires a seekable continuous timestamp stream.");
         const double tolerance=strictExport ? std::min(.002, timebase*.51+1e-6) :
             (timebase>0?timebase:.001)+.01;
         if(outputCount==1 && convertedValid && !forceSeek &&
@@ -770,6 +777,21 @@ struct Decoder {
             convertedValid=false;
             lastDecodedTime = -1;
         }
+        struct HeldFrame {
+            FfmpegApi& api; AVFrame* value=nullptr;
+            ~HeldFrame(){if(value)api.av_frame_free(&value);}
+        } lower{api};
+        double lowerPts=-1;
+        if(pairCallback) {lower.value=api.av_frame_alloc();if(!lower.value)Fail("Cannot retain optical flow frame.");}
+        auto emitLower=[&]() {
+            if(lowerPts<0)Fail("No preceding optical flow frame.");
+            std::swap(frame,lower.value);
+            int depth;
+            try {depth=ConvertFrame(slot);} catch(...) {std::swap(frame,lower.value);throw;}
+            std::swap(frame,lower.value);
+            if(depth==1)Fail("Optical flow source slot busy.");
+            pairCallback(pairContext,0,lowerPts,depth);
+        };
         int64_t previousCanonicalPts=AV_NOPTS_VALUE;
         bool canonicalSequenceValid=true;
         for (int packetCount = 0; packetCount < kMaximumPacketsPerRequest;
@@ -777,7 +799,7 @@ struct Decoder {
             const int decoded = api.avcodec_receive_frame(codec, frame);
             if (decoded == 0) {
                 const int64_t timestamp = frame->best_effort_timestamp;
-                if(canonical) {
+                if(canonical || pairCallback) {
                     if(timestamp==AV_NOPTS_VALUE ||
                         (previousCanonicalPts!=AV_NOPTS_VALUE && timestamp<=previousCanonicalPts) ||
                         (frame->flags & AV_FRAME_FLAG_CORRUPT))
@@ -794,6 +816,28 @@ struct Decoder {
                 const double pts = timestamp != AV_NOPTS_VALUE ?
                     (timestamp - origin) * rate : std::max(seconds, 0.0);
                 lastDecodedTime = pts;
+                if(pairCallback) {
+                    if(!canonicalSequenceValid || !std::isfinite(pts) || pts<0 ||
+                        frame->width!=sourceWidth || frame->height!=sourceHeight ||
+                        (frame->sample_aspect_ratio.num>0 && frame->sample_aspect_ratio.den>0 &&
+                         frame->sample_aspect_ratio.num!=frame->sample_aspect_ratio.den))
+                        Fail("Invalid optical flow presentation sequence.");
+                    const double epsilon=std::min(1e-7,timebase*.01);
+                    if(pts<=seconds+epsilon) {
+                        api.av_frame_unref(lower.value);
+                        CheckAv(api.av_frame_ref(lower.value,frame),"Retain preceding optical flow frame");
+                        lowerPts=pts;
+                        api.av_frame_unref(frame);
+                        if(std::abs(pts-seconds)<=epsilon) {emitLower();return 0;}
+                        continue;
+                    }
+                    emitLower();
+                    const int depth=ConvertFrame(slot);
+                    api.av_frame_unref(frame);
+                    if(depth==1)Fail("Optical flow source slot busy.");
+                    pairCallback(pairContext,1,pts,depth);
+                    return 0;
+                }
                 if (strictExport ? pts < seconds-tolerance :
                     pts + (rate > 0 ? rate : 0.001) < seconds - 0.01) {
                     api.av_frame_unref(frame);
@@ -832,13 +876,20 @@ struct Decoder {
             }
             if (decoded != AVERROR(EAGAIN) && decoded != AVERROR_EOF)
                 CheckAv(decoded, "avcodec_receive_frame");
-            if (decoded == AVERROR_EOF) return 1;
-            if (reachedEof) return 1;
+            if (decoded == AVERROR_EOF) {
+                if(pairCallback && lowerPts>=0) {emitLower();return 0;}
+                return 1;
+            }
+            if (reachedEof) {
+                // EAGAIN after draining is not a certified EOF bracket.
+                return 1;
+            }
             const auto readStart=std::chrono::steady_clock::now();
             const int read = api.av_read_frame(input, packet);
             inputWaitMs+=std::chrono::duration<double,std::milli>(
                 std::chrono::steady_clock::now()-readStart).count();
             if (read < 0) {
+                if(pairCallback && read!=AVERROR_EOF)CheckAv(read,"Read optical flow source");
                 reachedEof = true;
                 api.avcodec_send_packet(codec, nullptr); // drain delayed frames
                 continue;
@@ -935,6 +986,16 @@ int __cdecl cv_gpu_decode_export(
         reinterpret_cast<Decoder*>(handle)->fatal=true;
         return -1;
     }
+}
+// Internal exact presentation bracket API. Callback synchronously consumes
+// each published keyed texture before the next conversion can overwrite it.
+int __cdecl cv_gpu_decode_bracket(void* handle,double seconds,
+    void (__cdecl *callback)(void*,int,double,int),void* context) noexcept {
+    if(!handle || !callback)return -1;
+    auto* decoder=reinterpret_cast<Decoder*>(handle);
+    try {return decoder->DecodeAt(seconds,0,nullptr,nullptr,true,nullptr,callback,context);}
+    catch(const std::exception& e) {decoder->fatal=true;decoder->error=Utf16(e.what());return -1;}
+    catch(...) {decoder->fatal=true;return -1;}
 }
 // Internal scrub-only API. The raw timestamp identifies the selected
 // frame of this immutable stream; INT64_MIN means no certified identity.

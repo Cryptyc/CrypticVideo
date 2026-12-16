@@ -59,7 +59,7 @@ internal static class GpuAdvancedContractTests
     {
         _cases = 0;
         Require(Marshal.SizeOf<GpuLayerConstants>() == GpuLayerConstants.AbiBytes,
-            "Managed native/HLSL shader uniform ABI must be 60640 bytes.");
+            "Managed native/HLSL shader uniform ABI must be 65376 bytes.");
 
         // Same compact ABI layout as the native compute shader. Validate
         // each plane, reject incomplete or invalid samples, and check RGB

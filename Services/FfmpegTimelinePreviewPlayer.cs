@@ -691,6 +691,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     {
         if (frame < 0 || frame >= SequenceTimecode.LastExclusive(window.DurationSeconds, window.FrameRate))
             throw new ArgumentOutOfRangeException(nameof(frame));
+        await using var reverse=await OpticalReversePreparation.PrepareAsync(window,token,preview:true);
+        window=reverse.Sequence;
         var graph = TimelinePreviewGraph.VideoFilter(window);
         const string pad = "[vout]";
         if (!graph.EndsWith(pad, StringComparison.Ordinal))
@@ -950,9 +952,11 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             shouldRetain is null ? null : index =>
                 shouldRetain(resumeAt + index);
 
-        var cuda = mode == PreviewDecodeMode.Auto &&
+        await using var reverse=await OpticalReversePreparation.PrepareAsync(frameWindow,token,preview:true);
+        frameWindow=reverse.Sequence;
+        var cuda = !reverse.Changed && mode == PreviewDecodeMode.Auto &&
             GpuCompositingSupport.CanTry(frameWindow);
-        var hardware = mode == PreviewDecodeMode.Auto &&
+        var hardware = !reverse.Changed && mode == PreviewDecodeMode.Auto &&
             OperatingSystem.IsWindows() &&
             !frameWindow.Clips.Any(c => c.NestedSequence is not null) &&
             !frameWindow.Clips.Any(c => !c.IsAudio &&

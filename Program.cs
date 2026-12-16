@@ -8,6 +8,11 @@ internal static class Program
     [STAThread]
     public static void Main(string[] args)
     {
+        if (NativeOpticalFlowTracker.IsMode(args))
+        {
+            Environment.ExitCode=NativeOpticalFlowTracker.Run();
+            return;
+        }
         if (NativeExportWorker.IsMode(args))
         {
             Environment.ExitCode = NativeExportWorker.Run();

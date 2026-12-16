@@ -45,11 +45,18 @@ internal static class NativeGpuPrerender
         VideoHistoryOrigin=sequence.VideoHistoryOrigin is {} origin?VideoOnly(origin):null
     };
 
+    private static bool FlowOnlyHistory(RenderSequence slice)=>GpuOpticalFlowTiming.Enabled &&
+        slice.Clips.Any(GpuOpticalFlowTiming.HasShutter) && slice.Clips.All(c=>c.NestedSequence is null &&
+            (c.SoftwareEffectStack??c.Effects.EffectStack)?.Any(e=>e.Enabled && e.Kind!=StackEffectKind.OpticalFlowMotionBlur &&
+                (StackEffectRules.IsTemporal(e.Kind) || StackEffectRules.HasParameterKeys(e) ||
+                 e.Kind is StackEffectKind.FilmGrain or StackEffectKind.AnimatedFilmGrain))!=true);
+
     internal static RenderSequence? HdrCandidate(RenderSequence slice)
     {
+        bool flowHistory=FlowOnlyHistory(slice);
         if (!VideoColourManagement.Hdr(slice.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709) ||
-            slice.VideoPrerollFrames != 0 || Math.Abs(slice.Settings.AspectRatio - 16d / 9d) > .001 ||
-            !slice.FrameRate.IsValid || TemporalVideoHistory.HasClockEffects(slice) ||
+            (slice.VideoPrerollFrames != 0 && !flowHistory) || Math.Abs(slice.Settings.AspectRatio - 16d / 9d) > .001 ||
+            !slice.FrameRate.IsValid || (TemporalVideoHistory.HasClockEffects(slice) && !flowHistory) ||
             !NativeGpuExportService.IsFrameAligned(slice.DurationSeconds, slice.FrameRate) ||
             slice.Clips.Count is < 1 or > GpuCompositePlan.MaximumVideoSources ||
             !slice.Clips.Any(c => c.Start == 0 && c.Duration > 0)) return null;
@@ -57,8 +64,9 @@ internal static class NativeGpuPrerender
         // Admit only static original video; other HDR content stays live.
         if (slice.Clips.Any(c => c.IsAudio || c.IsStillImage || c.IsAdjustmentLayer ||
             c.NestedSequence is not null || c.PreviewVideoPath is not null ||
-            c.PreviewIntermediate is not null || c.TimeRemap.Enabled ||
-            c.StableVideoClock || c.Keyframes.Count != 0 ||
+            c.PreviewIntermediate is not null ||
+            (c.TimeRemap.Enabled && (!GpuOpticalFlowTiming.Enabled || c.TimeRemap.FrameInterpolation!=TimeRemapInterpolation.OpticalFlow)) ||
+            (c.StableVideoClock && !flowHistory && !GpuOpticalFlowTiming.WantsFlow(c)) || c.Keyframes.Count != 0 ||
             c.Effects.Grade is { Enabled: true, IsNeutral: false } ||
             c.Effects.EffectPreset is not (ClipEffectPreset.None or ClipEffectPreset.Grayscale) ||
             c.BlendMode != ClipBlendMode.Normal || c.CaptionText is not null ||
@@ -68,13 +76,17 @@ internal static class NativeGpuPrerender
             c.VideoTransition != VideoTransitionKind.None || c.VideoFadeIn != 0 ||
             c.VideoFadeOut != 0 || c.VideoFadeLead > 1e-8 ||
             c.Effects.Masks?.Any(m => m.Enabled) == true ||
-            (c.SoftwareEffectStack ?? c.Effects.EffectStack)?.Any(e => e.Enabled) == true ||
+            (c.SoftwareEffectStack ?? c.Effects.EffectStack)?.Any(e => e.Enabled &&
+                !(flowHistory && e.Kind==StackEffectKind.OpticalFlowMotionBlur)) == true ||
             !NativeGpuExportService.IsFrameAligned(c.Start, slice.FrameRate) ||
             !NativeGpuExportService.IsFrameAligned(c.Duration, slice.FrameRate) ||
-            !NativeGpuExportService.IsFrameAligned(c.SourceIn, slice.FrameRate))) return null;
-        return slice with { Clips = slice.Clips.Select(c => c with
+            (!GpuOpticalFlowTiming.WantsFlow(c) && !NativeGpuExportService.IsFrameAligned(c.SourceIn, slice.FrameRate)))) return null;
+        return slice with {
+            DurationSeconds=slice.DurationSeconds+SequenceTimecode.SecondsAt(slice.VideoPrerollFrames,slice.FrameRate),
+            VideoPrerollFrames=0, Clips = slice.Clips.Select(c => c with
         {
-            HasAudio = false, SoftwareEffectStack = null, SoftwareEffectTimeOffset = 0
+            HasAudio = false, SoftwareEffectStack = null, SoftwareEffectTimeOffset = 0,
+            StableVideoClock=flowHistory?false:c.StableVideoClock
         }).ToArray() };
     }
 
@@ -105,7 +117,8 @@ internal static class NativeGpuPrerender
             {
                 if(candidate is null)throw new NotSupportedException("Canonical HDR graph requires software preparation.");
                 await NativeGpuExportService.RenderAsync(candidate, settings, null, token,
-                    maximumVideoBytes: budget,maximumParityScratchBytes:scratch).ConfigureAwait(false);
+                    maximumVideoBytes: budget,maximumParityScratchBytes:scratch,
+                    outputReference:canonical, firstFrame:canonical.VideoPrerollFrames).ConfigureAwait(false);
             }
             catch(Exception ex) when(ex is NotSupportedException or InvalidOperationException or
                 IOException or InvalidDataException or UnauthorizedAccessException or TimeoutException or ArgumentException or
@@ -151,6 +164,8 @@ internal static class NativeGpuPrerender
         string destination,long budget,long scratch,CancellationToken token)
     {
         var script=destination+".filter";
+        await using var reverse=await OpticalReversePreparation.PrepareAsync(sequence,token).ConfigureAwait(false);
+        sequence=reverse.Sequence;
         try
         {
             await File.WriteAllTextAsync(script,TimelineRenderService.BuildFilterGraph(sequence,settings,includeAudio:false),token)
@@ -203,27 +218,30 @@ internal static class NativeGpuPrerender
 
     internal static RenderSequence? Candidate(RenderSequence slice)
     {
-        if (slice.VideoPrerollFrames != 0 ||
+        bool flowOnlyHistory=FlowOnlyHistory(slice);
+        if ((slice.VideoPrerollFrames != 0 && !flowOnlyHistory) ||
             (slice.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709) != VideoColourSpace.Rec709 ||
             Math.Abs(slice.Settings.AspectRatio - 16d / 9d) > .001 ||
             !slice.FrameRate.IsValid ||
             !NativeGpuExportService.IsFrameAligned(slice.DurationSeconds, slice.FrameRate) ||
-            TemporalVideoHistory.HasClockEffects(slice) ||
+            (TemporalVideoHistory.HasClockEffects(slice) && !flowOnlyHistory) ||
             !slice.Clips.Any(c => !c.IsAudio && !c.IsAdjustmentLayer && !c.IsStillImage))
             return null;
         foreach (var c in slice.Clips)
         {
             if (c.IsAudio || c.IsStillImage || c.NestedSequence is not null ||
+                (c.TimeRemap.Enabled && (!GpuOpticalFlowTiming.Enabled || c.TimeRemap.FrameInterpolation!=TimeRemapInterpolation.OpticalFlow)) ||
                 !string.IsNullOrEmpty(c.PreviewVideoPath) ||
                 (!c.IsAdjustmentLayer && (c.SourcePath.StartsWith(@"\\", StringComparison.Ordinal) ||
-                    !NativeGpuExportService.IsFrameAligned(c.SourceIn, slice.FrameRate))) ||
+                    (!GpuOpticalFlowTiming.WantsFlow(c) && !NativeGpuExportService.IsFrameAligned(c.SourceIn, slice.FrameRate)))) ||
                 !NativeGpuExportService.IsFrameAligned(c.Start, slice.FrameRate) ||
                 !NativeGpuExportService.IsFrameAligned(c.Duration, slice.FrameRate) ||
                 c.VideoFadeLead > 1e-8 || c.VideoTransition != VideoTransitionKind.None ||
                 c.VideoFadeIn != 0 || c.VideoFadeOut != 0 ||
                 c.Keyframes.Count != 0 ||
                 (c.SoftwareEffectStack ?? c.Effects.EffectStack)?.Any(e => e.Enabled &&
-                    (StackEffectRules.HasParameterKeys(e) || StackEffectRules.IsTemporal(e.Kind) ||
+                    ((StackEffectRules.HasParameterKeys(e) && e.Kind!=StackEffectKind.OpticalFlowMotionBlur) || (StackEffectRules.IsTemporal(e.Kind) &&
+                        !(flowOnlyHistory && e.Kind==StackEffectKind.OpticalFlowMotionBlur)) ||
                         e.Kind is StackEffectKind.FilmGrain or StackEffectKind.AnimatedFilmGrain)) == true ||
                 c.ColourInfo is { } colour && (colour.Profile != VideoColourSpace.Rec709 ||
                     colour.BitDepth != 8 || colour.FullRange || colour.Rgb ||
@@ -232,9 +250,14 @@ internal static class NativeGpuPrerender
         }
         return slice with
         {
+            // Native shutter reconstructs its own history from the padded source.
+            // Worker emits only the requested output indices, not the lead frames.
+            DurationSeconds=slice.DurationSeconds+SequenceTimecode.SecondsAt(slice.VideoPrerollFrames,slice.FrameRate),
+            VideoPrerollFrames=0,
             Clips = slice.Clips.Select(c => c with
             {
-                SoftwareEffectStack = null, SoftwareEffectTimeOffset = 0
+                SoftwareEffectStack = null, SoftwareEffectTimeOffset = 0,
+                StableVideoClock=flowOnlyHistory?false:c.StableVideoClock
             }).ToArray()
         };
     }
@@ -267,11 +290,10 @@ internal static class NativeGpuPrerender
                 if (!asset.HasVideo || asset.ColourInfo is not
                     { BitDepth: 8, FullRange: false, Rgb: false, Profile: VideoColourSpace.Rec709 } ||
                     asset.PixelFormat is not ("yuv420p" or "nv12") ||
-                    asset.RotationDegrees != 0 || asset.VariableFrameCadence == true ||
-                    !double.IsFinite(asset.FramesPerSecond) ||
-                    !double.IsFinite(asset.NominalFramesPerSecond) ||
-                    Math.Abs(asset.FramesPerSecond - candidate.FramesPerSecond) > .001 ||
-                    Math.Abs(asset.NominalFramesPerSecond - candidate.FramesPerSecond) > .001)
+                    asset.RotationDegrees != 0 ||
+                    (!NativeGpuExportService.HasExactVideoCadence(asset,candidate.FrameRate) &&
+                        !(GpuOpticalFlowTiming.Enabled && candidate.Clips.Where(c=>!c.IsAdjustmentLayer &&
+                            string.Equals(c.SourcePath,path,StringComparison.OrdinalIgnoreCase)).All(GpuOpticalFlowTiming.WantsFlow))))
                     throw new NotSupportedException("Native pre-render requires matching unrotated 8-bit Rec.709 video.");
                 assets.Add(asset);
             }
@@ -279,8 +301,10 @@ internal static class NativeGpuPrerender
             var bitrate = Math.Clamp((int)(segment.Width * (long)segment.Height * 30 / 1000), 8000, 120000);
             var settings = new ExportSettings(destination, gpuEncode ? "auto" : "png",
                 segment.Width, segment.Height, bitrate);
+            var renderedWitnesses=new FlowParityWitnesses();
             await NativeExportWorker.EncodeAsync(plan, candidate, settings, destination,
-                segment.FrameCount, null, token, maximum, transparent, gpuEncode).ConfigureAwait(false);
+                segment.FrameCount, null, token, maximum, transparent, gpuEncode,
+                firstFrame:segment.Slice.VideoPrerollFrames,witnesses:renderedWitnesses).ConfigureAwait(false);
             if (!File.Exists(destination) || new FileInfo(destination).Length > maximum)
                 throw new IOException("Native intermediate exceeded its disk allowance.");
             token.ThrowIfCancellationRequested();
@@ -305,7 +329,8 @@ internal static class NativeGpuPrerender
                     encoded.Height != segment.Height)
                     throw new InvalidDataException("Invalid GPU lossless RGBA intermediate.");
             }
-            await ValidateSamplesAsync(segment, softwareInputs, script, destination, token)
+            await ValidateSamplesAsync(segment, softwareInputs, script, destination, token,
+                requiredFrames:renderedWitnesses.Merge(SampleFrames(segment.FrameCount).Select(i=>(long)i),segment.FrameCount))
                 .ConfigureAwait(false);
             RendererProfiler.Observe("Native GPU pre-render validated tiles", 1);
             return true;
@@ -362,10 +387,12 @@ internal static class NativeGpuPrerender
                 deliveryCanvas:true,deliveryWidth:segment.Width,deliveryHeight:segment.Height);
             var settings=new ExportSettings(destination,"ffv1",segment.Width,segment.Height,20000,
                 Codec:ExportVideoCodec.Hevc,OutputColour:plan.NativeHdrProfile);
+            var witnesses=new FlowParityWitnesses();
             await NativeExportWorker.EncodeAsync(plan,candidate,settings,destination,segment.FrameCount,
-                null,token,maximum,transparent:true).ConfigureAwait(false);
+                null,token,maximum,transparent:true,witnesses:witnesses).ConfigureAwait(false);
             await ValidateHdrAlphaFormatAsync(segment,destination,token).ConfigureAwait(false);
-            await ValidateSamplesAsync(segment,softwareInputs,script,destination,token,hdrAlpha:true).ConfigureAwait(false);
+            await ValidateSamplesAsync(segment,softwareInputs,script,destination,token,hdrAlpha:true,
+                requiredFrames:witnesses.Merge(NativeGpuExportService.ParityFrames(segment.Slice,segment.Width,segment.Height),segment.FrameCount)).ConfigureAwait(false);
             return true;
         }
         catch(Exception ex) when(!requireNative && (ex is NotSupportedException or InvalidOperationException or
@@ -387,9 +414,9 @@ internal static class NativeGpuPrerender
     }
 
     private static async Task ValidateSamplesAsync(BackgroundPreviewCache.Segment segment,
-        ProcessStartInfo softwareInputs, string script, string destination, CancellationToken token,bool hdrAlpha=false)
+        ProcessStartInfo softwareInputs, string script, string destination, CancellationToken token,bool hdrAlpha=false,IReadOnlyList<long>? requiredFrames=null)
     {
-        var frames = hdrAlpha ? NativeGpuExportService.ParityFrames(segment.Slice,segment.Width,segment.Height)
+        var frames = requiredFrames is not null?requiredFrames.Select(i=>checked((int)i)).ToArray():hdrAlpha ? NativeGpuExportService.ParityFrames(segment.Slice,segment.Width,segment.Height)
             .Select(f=>checked((int)f)).ToArray() : SampleFrames(segment.FrameCount);
         var expression = string.Join("+", frames.Select(f =>
             "eq(n," + f.ToString(CultureInfo.InvariantCulture) + ")"));

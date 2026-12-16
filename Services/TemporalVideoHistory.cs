@@ -17,6 +17,7 @@ internal static class TemporalVideoHistory
             {
                 StackEffectKind.MotionTrails => 4,
                 StackEffectKind.TemporalShutterBlur => 2,
+                StackEffectKind.OpticalFlowMotionBlur => 2,
                 _ => 0
             });
 
@@ -30,7 +31,7 @@ internal static class TemporalVideoHistory
         if (depth > 32)
             throw new InvalidOperationException("Nested temporal render graph exceeds its depth limit.");
         return sequence.Clips.Any(c => Visible(sequence, c) &&
-            ((c.SoftwareEffectStack ?? c.Effects.EffectStack)?.Any(e => e.Enabled &&
+            ((c.SoftwareEffectStack ?? c.Effects.EffectStack)?.Any(e => e.Enabled && (e.Kind!=StackEffectKind.OpticalFlowMotionBlur || GpuOpticalFlowTiming.IsActiveShutter(e)) &&
                 (StackEffectRules.IsTemporal(e.Kind) || StackEffectRules.HasParameterKeys(e) ||
                  e.Kind == StackEffectKind.AnimatedFilmGrain)) == true ||
              c.NestedSequence is { } nested && NeedsClock(nested, depth + 1)));
@@ -54,8 +55,8 @@ internal static class TemporalVideoHistory
             var proxyClock = !string.IsNullOrEmpty(c.PreviewVideoPath) &&
                 Math.Abs(sequence.FramesPerSecond - ProxyMediaService.ProxyFramesPerSecond) > .001;
             var nestedClock = nested is not null && nested.FrameRate != sequence.FrameRate;
-            var stable = c.StableVideoClock || ((temporal || proxyClock || nestedClock) &&
-                !c.IsAudio && !c.IsStillImage && !c.IsAdjustmentLayer && !c.TimeRemap.Enabled);
+            var stable = !c.PreparedOpticalReverse && (c.StableVideoClock || ((temporal || proxyClock || nestedClock) &&
+                !c.IsAudio && !c.IsStillImage && !c.IsAdjustmentLayer && !c.TimeRemap.Enabled));
             if (ReferenceEquals(nested, c.NestedSequence) && stable == c.StableVideoClock) return c;
             changed = true;
             return c with { NestedSequence = nested, StableVideoClock = stable };
@@ -84,7 +85,8 @@ internal static class TemporalVideoHistory
                 if(StackEffectRules.HasParameterKeys(effect))
                     total=checked(total+(long)w*h*bytesPerPixel*3*StackEffectRules.EndpointBranches(effect));
                 if (!StackEffectRules.IsTemporal(effect.Kind)) continue;
-                var slots = effect.Kind == StackEffectKind.MotionTrails ? 7 : 5;
+                var slots = effect.Kind == StackEffectKind.MotionTrails ? 7 :
+                    effect.Kind==StackEffectKind.OpticalFlowMotionBlur ? 24 : 5;
                 var branches = 0;
                 if (effect.AmountKeys is { Count: > 0 } keys)
                 {

@@ -80,7 +80,7 @@ internal static class AdaptivePreviewPolicy
             // Expensive per-pixel expressions, multi-pass and history
             // filters are weighted for preview resolution/window policy.
             StackEffectKind.DropShadow => 5,
-            StackEffectKind.MotionTrails or StackEffectKind.TemporalShutterBlur => 4,
+            StackEffectKind.MotionTrails or StackEffectKind.TemporalShutterBlur or StackEffectKind.OpticalFlowMotionBlur => 4,
             StackEffectKind.DirectionalMotionBlur or StackEffectKind.RadialBlur or
                 StackEffectKind.Glow or StackEffectKind.Halation or
                 StackEffectKind.TiltShift or StackEffectKind.FilmGrain or

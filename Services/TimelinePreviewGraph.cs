@@ -137,6 +137,11 @@ internal static class TimelinePreviewGraph
             (clip.NestedSequence is { } child
                 ? Math.Min(12, child.Clips.Count * .75 + AdaptivePreviewPolicy.EffectiveVideoEffects(child) * .4) : 0);
 
+        bool HasReverse(RenderClip clip)=>TimeRemapFilterBuilder.NeedsOpticalReverse(clip) || OpticalReversePreparation.NeedsHighPrecision(clip) ||
+            clip.NestedSequence is {} child && child.Clips.Any(HasReverse);
+        // Avoid staging an entire 120-second reverse preview before the
+        // first interactive frame. Long export uses the disk-backed spool.
+        if(visible.Any(HasReverse))return Math.Max(1,Math.Floor(fps))/fps;
         var complexity = visible.Sum(Cost);
         var ceiling = complexity switch
         {

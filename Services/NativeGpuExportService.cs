@@ -5,12 +5,78 @@ using CrypticVideo.Models;
 
 namespace CrypticVideo.Services;
 
-/// <summary>
-/// Experimental Windows D3D11/HLSL -> NV12/P010 hardware exporter. The native
-/// video loop never reads back pixels. FFmpeg remains the authoritative
-/// audio mixer, container muxer and production fallback. Only completed,
-/// independently checked output is published.
-/// </summary>
+/// <summary>Bounded parity proof witnesses reported by actual native rendering.</summary>
+internal sealed class FlowParityWitnesses
+{
+    internal const int EventBytes=24,StageBytes=872,WireBytes=StageBytes*GpuCompositePlan.MaximumStages;
+    private readonly record struct Event(uint Kind,long Lower,long Upper);
+    private sealed class Stage
+    {
+        internal readonly long[] First=Enumerable.Repeat(-1L,6).ToArray(),Last=Enumerable.Repeat(-1L,6).ToArray();
+        internal uint Previous;
+        internal HashSet<Event> Events=new();
+    }
+    private readonly Stage[] _stages=Enumerable.Range(0,GpuCompositePlan.MaximumStages).Select(_=>new Stage()).ToArray();
+    private readonly SortedSet<long> _mandatory=new();
+    private long _index=-1;
+    // Compatibility helper for simple condition tests; real wire packets include exact PTS identities.
+    internal void Observe(long index,byte flags)
+    {
+        var wire=new byte[WireBytes];wire[0]=flags;Observe(index,wire);
+    }
+    internal void Observe(long index,ReadOnlySpan<byte> packet)
+    {
+        if(index!=_index+1 || packet.Length!=WireBytes)throw new InvalidDataException("Invalid optical flow witness sequence.");
+        for(int stageIndex=0;stageIndex<_stages.Length;stageIndex++)
+        {
+            var data=packet.Slice(stageIndex*StageBytes,StageBytes);
+            uint flags=System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(data);
+            uint count=System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(data[4..]);
+            if((flags&~63u)!=0 || count>36)throw new InvalidDataException("Invalid optical flow witness stage.");
+            var events=new HashSet<Event>();
+            for(int k=0;k<count;k++)
+            {
+                var e=data.Slice(8+k*EventBytes,EventBytes);
+                long lower=System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(e);
+                long upper=System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(e[8..]);
+                uint kind=System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(e[16..]);
+                if(kind is not (2 or 4 or 32) || (flags&kind)==0 ||
+                    !double.IsFinite(BitConverter.Int64BitsToDouble(lower)) ||
+                    !double.IsFinite(BitConverter.Int64BitsToDouble(upper)))
+                    throw new InvalidDataException("Invalid optical flow event.");
+                events.Add(new(kind,lower,upper));
+            }
+            var stage=_stages[stageIndex];
+            for(int bit=0;bit<6;bit++)if((flags&(1u<<bit))!=0)
+            {
+                if(stage.First[bit]<0)stage.First[bit]=index;
+                stage.Last[bit]=index;
+            }
+            if(((stage.Previous^flags)&(2|4|32))!=0 || !stage.Events.SetEquals(events))
+            {
+                if(index>0)_mandatory.Add(index-1);
+                _mandatory.Add(index);
+            }
+            stage.Previous=flags;stage.Events=events;
+        }
+        _index=index;
+        if(_mandatory.Count>NativeGpuExportService.MaximumParitySamples)
+            throw new NotSupportedException("Rendered optical flow boundaries exceed parity budget.");
+    }
+    internal long[] Merge(IEnumerable<long> structural,long count)
+    {
+        if(_index!=count-1)throw new InvalidDataException("Incomplete optical flow witness stream.");
+        var all=new SortedSet<long>(structural);
+        foreach(long f in _stages.SelectMany(s=>s.First.Concat(s.Last)).Concat(_mandatory))if(f>=0 && f<count)all.Add(f);
+        if(all.Count>NativeGpuExportService.MaximumParitySamples)
+            throw new NotSupportedException("Rendered optical flow witnesses exceed parity budget.");
+        return all.ToArray();
+    }
+}
+
+/// <summary>Experimental Windows native delivery. Only a tiny cut classifier
+/// result is read back for optical-flow proof; decoded video stays on GPU.
+/// FFmpeg remains the authoritative muxer and independent parity reference.</summary>
 internal static class NativeGpuExportService
 {
     internal const string OptInVariable = "CRYPTICVIDEO_EXPERIMENTAL_NATIVE_GPU_EXPORT";
@@ -71,7 +137,7 @@ internal static class NativeGpuExportService
         sequence.Clips.Where(c=>!c.IsAudio).All(c=>
             IsFrameAligned(c.Start,sequence.FrameRate) && c.Duration>0 &&
             IsFrameAligned(c.Duration,sequence.FrameRate) &&
-            (c.IsStillImage || c.IsAdjustmentLayer || IsFrameAligned(c.SourceIn,sequence.FrameRate)));
+            (c.IsStillImage || c.IsAdjustmentLayer || (GpuOpticalFlowTiming.Enabled && GpuOpticalFlowTiming.WantsFlow(c)) || IsFrameAligned(c.SourceIn,sequence.FrameRate)));
 
     internal static bool HasExactVideoCadence(MediaAsset asset, SequenceFrameRate rate) =>
         asset.HasVideo && asset.RotationDegrees==0 && asset.VariableFrameCadence==false &&
@@ -124,6 +190,19 @@ internal static class NativeGpuExportService
         {
             Around(clip.Start); Around(clip.Start + clip.Duration);
             Add(Frame(clip.Start + clip.Duration / 2));
+            if (clip.TimeRemap.Enabled && clip.TimeRemap.FrameInterpolation==TimeRemapInterpolation.OpticalFlow)
+            {
+                foreach(var key in clip.TimeRemap.SpeedPoints)
+                {
+                    double local=key.Time-clip.TimeRemap.CurveOffsetSeconds;
+                    if(local>=0 && local<clip.Duration)Around(clip.Start+local);
+                }
+                // Sample consecutive output timestamps around the beginning,
+                // middle and end. Never infer source phase from the sequence lattice.
+                long start=Frame(clip.Start), length=Frame(clip.Duration);
+                foreach(long anchor in new[]{0L,length/2,Math.Max(0,length-3)})
+                    for(long j=anchor;j<Math.Min(length,anchor+3);j++) Add(start+j);
+            }
             if (clip.VideoFadeIn > 0)
                 Around(clip.Start + clip.VideoFadeIn / 2);
             if (clip.VideoFadeOut > 0)
@@ -289,6 +368,69 @@ internal static class NativeGpuExportService
         return samples.ToArray();
     }
 
+    // Real presentation witnesses supplement the structural parity samples.
+    // A bounded packet window may begin at a preceding keyframe; only two
+    // observed adjacent PTS can certify an interpolated output timestamp.
+    internal static async Task<long[]> AddFlowWitnessesAsync(RenderSequence sequence,
+        IReadOnlyList<MediaAsset> media,long[] structural,CancellationToken token)
+    {
+        if(!GpuOpticalFlowTiming.Enabled)return structural;
+        var samples=new SortedSet<long>(structural);
+        var rate=sequence.FrameRate;
+        foreach(var clip in sequence.Clips.Where(GpuOpticalFlowTiming.WantsFlow))
+        {
+            token.ThrowIfCancellationRequested();
+            var asset=media.FirstOrDefault(m=>string.Equals(m.FilePath,clip.SourcePath,StringComparison.OrdinalIgnoreCase));
+            if(asset is null)continue;
+            var info=Tool("ffprobe");
+            Add(info,"-v","error","-select_streams","v:0","-show_entries","stream=start_time","-of","json",asset.FilePath);
+            using var header=JsonDocument.Parse(await RunTextAsync(info,"Optical flow source origin",token,TimeSpan.FromSeconds(12)).ConfigureAwait(false));
+            var streams=header.RootElement.GetProperty("streams");
+            if(streams.GetArrayLength()!=1)throw new NotSupportedException("Cannot certify optical flow source clock.");
+            var stream=streams[0];
+            double origin=0;
+            if(stream.TryGetProperty("start_time",out var startValue) &&
+                double.TryParse(startValue.ToString(),NumberStyles.Float,CultureInfo.InvariantCulture,out var parsedOrigin))
+                origin=parsedOrigin;
+            var start=SequenceTimecode.FrameAt(clip.Start,rate);
+            var length=SequenceTimecode.FrameAt(clip.Duration,rate);
+            foreach(long anchor in new[]{0L,length/2,Math.Max(0,length-12)}.Distinct())
+            {
+                var targets=Enumerable.Range(0,(int)Math.Min(12,length-anchor)).Select(j=>
+                {
+                    long index=anchor+j;
+                    var local=SequenceTimecode.SecondsAt(index,rate);
+                    return (Index:start+index,Time:clip.TimeRemap.SourceAt(clip.SourceIn,local));
+                }).ToArray();
+                if(targets.Length==0)continue;
+                double begin=origin+Math.Max(0,targets.Min(t=>t.Time)-1);
+                var probe=Tool("ffprobe");
+                Add(probe,"-v","error","-select_streams","v:0","-read_intervals",
+                    begin.ToString("0.#########",CultureInfo.InvariantCulture)+"%+#2048",
+                    "-show_frames","-show_entries","frame=best_effort_timestamp_time","-of","json",asset.FilePath);
+                using var doc=JsonDocument.Parse(await RunTextAsync(probe,"Optical flow presentation witness",token,TimeSpan.FromSeconds(12)).ConfigureAwait(false));
+                if(!doc.RootElement.TryGetProperty("frames",out var frames))continue;
+                var times=frames.EnumerateArray().Select(x=>x.TryGetProperty("best_effort_timestamp_time",out var pts) &&
+                    double.TryParse(pts.ToString(),NumberStyles.Float,CultureInfo.InvariantCulture,out var t)?t-origin:double.NaN).ToArray();
+                if(times.Length<2 || times.Any(t=>!double.IsFinite(t)) ||
+                    times.Zip(times.Skip(1),(a,b)=>b>a).Any(ok=>!ok))continue;
+                foreach(var target in targets)
+                {
+                    int at=Array.BinarySearch(times,target.Time);
+                    if(at>=0)continue;
+                    int next=~at;
+                    if(next==0 || next>=times.Length || target.Time-times[next-1]<=1e-6 ||
+                        times[next]-target.Time<=1e-6)continue;
+                    samples.Add(target.Index);
+                    break;
+                }
+            }
+        }
+        if(samples.Count>MaximumParitySamples)
+            throw new NotSupportedException("Optical flow presentation witnesses exceed parity budget.");
+        return samples.ToArray();
+    }
+
     private static double ProjectiveResidual(double[] a,double[] b,double[] actual,double t)
     {
         double L(int k)=>a[k]+(b[k]-a[k])*t;
@@ -341,8 +483,18 @@ internal static class NativeGpuExportService
 
     internal static async Task<ExportResult> RenderAsync(RenderSequence sequence,
         ExportSettings settings, IProgress<RenderProgress>? progress, CancellationToken token,
-        long? maximumVideoBytes = null,long? maximumParityScratchBytes=null)
+        long? maximumVideoBytes = null,long? maximumParityScratchBytes=null,
+        RenderSequence? outputReference=null,long firstFrame=0)
     {
+        var reference=outputReference??sequence;
+        // A padded native graph is used only for a silent cache tile. Its
+        // independent reference retains the canonical software preroll.
+        if(firstFrame<0 || reference.FrameRate!=sequence.FrameRate ||
+            FrameCount(reference)<=0 || firstFrame>FrameCount(sequence)-FrameCount(reference) ||
+            (outputReference is not null && (TimelineRenderService.HasAudio(reference) ||
+             firstFrame!=reference.VideoPrerollFrames || firstFrame+FrameCount(reference)!=FrameCount(sequence))) ||
+            (outputReference is null && firstFrame!=0))
+            throw new NotSupportedException("Invalid native delivery output window.");
         if (!ShouldTry(sequence, settings, background: false))
             throw new NotSupportedException("Native GPU export is not eligible.");
         await NativeSession.WaitAsync(token).ConfigureAwait(false);
@@ -352,9 +504,6 @@ internal static class NativeGpuExportService
             var hdr = VideoColourManagement.Hdr(settings.OutputColour);
             var videoSequence=hdr?NativeHdrNestedPlan.Flatten(sequence):sequence;
             var samples = ParityFrames(videoSequence, settings.Width, settings.Height);
-            var scratch=ParityScratchBytes(settings.Width,settings.Height,samples.Length,hdr);
-            if(maximumParityScratchBytes is {} reserved && scratch>reserved)
-                throw new IOException("Native delivery exceeds the reserved parity scratch budget.");
             using var sourceLease = new SourceReadLease(sequence, token);
             // Probe originals rather than using UI media/proxy metadata or
             // inventing dimensions from the sequence canvas.
@@ -370,11 +519,21 @@ internal static class NativeGpuExportService
                         info.BitDepth != 8 || info.Profile != settings.OutputColour) ||
                     (info.BitDepth==10 ? asset.PixelFormat is not ("yuv420p10le" or "p010le") :
                         asset.PixelFormat is not ("yuv420p" or "nv12")) ||
-                    !HasExactVideoCadence(asset,sequence.FrameRate))
+                    (!HasExactVideoCadence(asset,sequence.FrameRate) && !(GpuOpticalFlowTiming.Enabled &&
+                        videoSequence.Clips.Where(c=>!c.IsAudio && !c.IsStillImage && !c.IsAdjustmentLayer &&
+                            string.Equals(c.SourcePath,source,StringComparison.OrdinalIgnoreCase)).All(GpuOpticalFlowTiming.WantsFlow))))
                     throw new NotSupportedException("Native export requires matching colour profile, bit depth, " +
                         "unrotated original video and sequence cadence. Other sources use FFmpeg.");
                 media.Add(asset);
             }
+            samples=await AddFlowWitnessesAsync(videoSequence,media,samples,token).ConfigureAwait(false);
+            if(outputReference is not null)
+                samples=samples.Where(i=>i>=firstFrame && i<firstFrame+FrameCount(reference))
+                    .Select(i=>i-firstFrame).Concat(new[]{0L,FrameCount(reference)-1}).Distinct().OrderBy(i=>i).ToArray();
+            if(samples.Length>MaximumParitySamples)throw new NotSupportedException("Output window exceeds parity sample budget.");
+            var scratch=ParityScratchBytes(settings.Width,settings.Height,samples.Length,hdr);
+            if(maximumParityScratchBytes is {} reserved && scratch>reserved)
+                throw new IOException("Native delivery exceeds the reserved parity scratch budget.");
             // WIC converts PNGs to BGRA8. Reject high-precision originals
             // even when a still's captured colour metadata was absent.
             foreach (var still in videoSequence.Clips.Where(c => !c.IsAudio &&
@@ -412,27 +571,32 @@ internal static class NativeGpuExportService
             var script = Path.Combine(Path.GetTempPath(), $"crypticvideo-native-{id}.txt");
             try
             {
-                var count = FrameCount(sequence);
+                var count = FrameCount(reference);
                 // The isolated worker owns its scheduled CPU/disk lease;
                 // never nest a managed resource lease around a child process.
                 string encoderName;
+                var renderedWitnesses=new FlowParityWitnesses();
                 using (RendererProfiler.Measure("Native export encode phase"))
                     encoderName = await NativeExportWorker.EncodeAsync(plan, videoSequence, settings,
-                        video, count, progress, token, maximumOutputBytes: maximumVideoBytes).ConfigureAwait(false);
+                        video, count, progress, token, maximumOutputBytes: maximumVideoBytes, firstFrame:firstFrame,witnesses:renderedWitnesses).ConfigureAwait(false);
+                samples=renderedWitnesses.Merge(samples,count);
+                if(maximumParityScratchBytes is {} actualReserved &&
+                    ParityScratchBytes(settings.Width,settings.Height,samples.Length,hdr)>actualReserved)
+                    throw new IOException("Rendered optical flow witnesses exceed reserved parity scratch.");
                 token.ThrowIfCancellationRequested();
                 progress?.Report(new RenderProgress(.88, "Mixing audio and muxing native video…"));
                 using (RendererProfiler.Measure("Native export audio mux phase"))
-                    await MuxAsync(sequence, settings, video, output, script, token,maximumVideoBytes).ConfigureAwait(false);
+                    await MuxAsync(reference, settings, video, output, script, token,maximumVideoBytes).ConfigureAwait(false);
                 if (maximumVideoBytes is { } maximum && new FileInfo(output).Length > maximum)
                     throw new IOException("Native mux exceeded its output allowance.");
                 progress?.Report(new RenderProgress(.94, "Checking native export frame count and colour…"));
-                var expectedAudioSamples = await ExpectedAudioSamplesAsync(sequence, settings, script, token).ConfigureAwait(false);
-                await ValidateContainerAsync(sequence, settings, output, count, expectedAudioSamples, token).ConfigureAwait(false);
+                var expectedAudioSamples = await ExpectedAudioSamplesAsync(reference, settings, script, token).ConfigureAwait(false);
+                await ValidateContainerAsync(reference, settings, output, count, expectedAudioSamples, token).ConfigureAwait(false);
                 if (settings.OutputColour == VideoColourSpace.Rec2020Pq)
-                    await ValidateHdrLightAsync(sequence,output,token).ConfigureAwait(false);
+                    await ValidateHdrLightAsync(reference,output,token).ConfigureAwait(false);
                 progress?.Report(new RenderProgress(.97, "Comparing decoded delivery against FFmpeg reference…"));
                 using (RendererProfiler.Measure("Native export parity phase"))
-                    await ValidateParityAsync(sequence, settings, output, script,
+                    await ValidateParityAsync(reference, settings, output, script,
                         samples, token,maximumParityScratchBytes).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 if (new FileInfo(output).Length <= 0)
@@ -685,6 +849,8 @@ internal static class NativeGpuExportService
         var select = Select(frames, sequence.FrameRate,format);
         // Reference is the production output graph at the requested delivery
         // resolution and YUV420p, not the 960x540 viewer or a rebased slice.
+        await using var reverse=await OpticalReversePreparation.PrepareAsync(sequence,token).ConfigureAwait(false);
+        sequence=reverse.Sequence;
         var graph = TimelineRenderService.BuildFilterGraph(sequence, settings,
             includeAudio: false);
         await File.WriteAllTextAsync(script,

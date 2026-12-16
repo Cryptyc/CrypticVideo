@@ -210,6 +210,7 @@ try {
     Invoke-Step 'ffprobe-version' $ffprobe @('-version') -Needs @('managed-app-build') -PassPattern '^ffprobe version 9\.0\.2(?:[-\s]|$)'
     Invoke-Step 'native-build' $legacy @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $sourceScripts 'Build-GpuDecoder.ps1'),'-TargetDirectory',$app,'-BuildDirectory',$nativeBuild,'-SmokeTest') -TimeoutSeconds 3600
     Invoke-Step 'shader-compile' (Join-Path $nativeBuild 'Release/CrypticVideo.ShaderCompileSmoke.exe') @((Join-Path $repo 'native/GpuDecoder')) -Needs @('native-build')
+    Invoke-Step 'optical-flow-warp' (Join-Path $nativeBuild 'Release/CrypticVideo.OpticalFlowSmoke.exe') @() -Needs @('native-build','shader-compile') -PassPattern '^PASS optical flow'
     Invoke-Step 'vst3-worker-build' $legacy @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $sourceScripts 'Build-Vst3Worker.ps1'),'-TargetDirectory',$app) -TimeoutSeconds 3600
     try {
         if (($steps | Where-Object { $_.name -eq 'native-build' -and $_.status -eq 'Passed' }) -and
@@ -255,17 +256,20 @@ try {
     } else { Add-Step 'subject-inference' 'NotRun' 'Provide a trusted ONNX model and subject video.' }
     if ($Hardware) {
         $gpuNeeds = @('native-stage','benchmark-fixtures')
+        Invoke-Step 'optical-flow-hardware-benchmark' (Join-Path $nativeBuild 'Release/CrypticVideo.OpticalFlowSmoke.exe') @('--benchmark') -Needs @('native-build','shader-compile','optical-flow-warp') -TimeoutSeconds 600 -PassPattern '^PASS optical flow hardware benchmark'
         # Dedicated tagged SDR fixture avoids undefined colour metadata and
         # makes the no-fallback export check exercise an eligible source.
         $exportFixture = Join-Path $media 'native-export-rec709.mp4'
         Invoke-Step 'native-export-fixture' $ffmpeg @('-hide_banner','-loglevel','error','-nostdin','-f','lavfi','-i','testsrc2=size=1920x1080:rate=30','-f','lavfi','-i','sine=frequency=440:sample_rate=48000','-t','4','-map','0:v:0','-map','1:a:0','-vf','setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709','-c:v','libx264','-preset','veryfast','-pix_fmt','yuv420p','-color_range','tv','-colorspace','bt709','-color_trc','bt709','-color_primaries','bt709','-c:a','aac','-movflags','+write_colr',$exportFixture) -Needs @('ffmpeg-version')
+        $vfrFixture=Join-Path $media 'optical-flow-vfr.mp4'
+        Invoke-Step 'optical-flow-vfr-fixture' $ffmpeg @('-hide_banner','-loglevel','error','-nostdin','-f','lavfi','-i','testsrc2=size=320x180:rate=30:duration=1.2','-vf','select=not(eq(mod(n\,3)\,2)),setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709','-fps_mode','vfr','-c:v','libx264','-pix_fmt','yuv420p','-color_range','tv','-colorspace','bt709','-color_trc','bt709','-color_primaries','bt709','-movflags','+write_colr',$vfrFixture) -Needs @('ffmpeg-version')
         Invoke-Step 'gpu-decode' (Join-Path $app 'gpu-native/CrypticVideo.GpuDecodeSmoke.exe') @($a) -Needs $gpuNeeds -PassPattern 'GPU-native decoder smoke test PASSED'
         # Hardware qualification must exercise actual cache hits, not just
         # pass the cold renderer when optional allocation is denied.
         $previousCacheTestMode = $env:CV_GPU_CACHE_TEST_MODE
         try {
             $env:CV_GPU_CACHE_TEST_MODE = 'required'
-            Invoke-Step 'gpu-composite' (Join-Path $app 'gpu-native/CrypticVideo.GpuCompositeSmoke.exe') @($a,$b,$exportFixture) -Needs ($gpuNeeds+@('native-export-fixture')) -PassPattern 'GPU compositor shaders and fixed output pool PASSED' -SkipPattern 'SKIPPED'
+            Invoke-Step 'gpu-composite' (Join-Path $app 'gpu-native/CrypticVideo.GpuCompositeSmoke.exe') @($a,$b,$exportFixture,$vfrFixture) -Needs ($gpuNeeds+@('native-export-fixture','optical-flow-vfr-fixture')) -PassPattern 'GPU compositor shaders and fixed output pool PASSED' -SkipPattern 'SKIPPED'
         } finally {
             $env:CV_GPU_CACHE_TEST_MODE = $previousCacheTestMode
         }

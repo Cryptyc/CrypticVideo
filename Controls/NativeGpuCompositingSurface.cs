@@ -166,7 +166,10 @@ internal sealed class NativeGpuCompositingSurface : Control
                     for (int i = 0; i < paths.Length; i++)
                     {
                         attempt.Token.ThrowIfCancellationRequested();
-                        session.Prepare(paths[i], times[i], layers[i].Additional.W != 0);
+                        // Bracket requests have no single exact PTS to prewarm.
+                        // Reserve the decoder only; the compositor certifies the pair.
+                        session.Prepare(paths[i], layers[i].Additional.W>=4?-1:times[i],
+                            layers[i].Additional.W is 1 or 2 or 3);
                     }
                     attempt.Token.ThrowIfCancellationRequested();
                     return session;
@@ -675,10 +678,11 @@ internal sealed class NativeGpuCompositingSurface : Control
             Unsupported("A previous GPU session has not retired. Software preview remains active.");
             return false;
         }
-        if (!GpuWorkloadAdmission.Shared.NativeGpuAllowed)
+        if (!GpuWorkloadAdmission.Shared.TryInteractiveNative())
         {
-            Unsupported("Native GPU work quarantined until editor restart: " +
-                GpuWorkloadAdmission.Shared.NativeQuarantineReason);
+            Unsupported(GpuWorkloadAdmission.Shared.NativeQuarantineReason is {} reason?
+                "Native GPU work quarantined until editor restart: "+reason:
+                "A GPU tracking session is retiring; software preview remains active.");
             return false;
         }
         if (!OperatingSystem.IsWindows() || !NativeGpuDecoder.IsInstalled)
@@ -848,9 +852,9 @@ internal sealed class NativeGpuCompositingSurface : Control
         if (!_ready || plan is null || compositor is null ||
             !double.IsFinite(timelineTime) || timelineTime < 0)
             return false;
-        if (!GpuWorkloadAdmission.Shared.NativeGpuAllowed)
+        if (!GpuWorkloadAdmission.Shared.TryInteractiveNative())
         {
-            Fail("Native GPU work quarantined until editor restart.");
+            Fail("Native GPU is quarantined or another native session is retiring.");
             return false;
         }
         var rolling = RollingPlan;

@@ -105,6 +105,12 @@ internal sealed class NativeGpuCompositor : IDisposable
         _handle == IntPtr.Zero ? FrameMetrics.Unavailable :
             _api.Metrics(_handle);
 
+    internal void ReadFlowWitnesses(byte[] output)
+    {
+        if(output.Length!=FlowParityWitnesses.WireBytes || _api.FlowWitnesses(_handle,output)!=0)
+            throw new InvalidOperationException("Native flow witness read failed.");
+    }
+
     internal sealed record AdapterIdentity(string Description, uint VendorId, uint DeviceId, string? DxgiDriverVersion);
     internal AdapterIdentity? ReadAdapterIdentity() =>
         _handle == IntPtr.Zero ? null : _api.AdapterIdentityOf(_handle);
@@ -215,7 +221,7 @@ internal sealed class NativeGpuCompositor : IDisposable
             throw new ArgumentException("Invalid native HDR source colour contract.", nameof(hdrSourceProfiles));
         if (deliveryRasters is not null && ((transparent && (hdrSourceProfiles is null || paths.Count!=1)) || deliveryRasters.Length != paths.Count * 2))
             throw new ArgumentException("Invalid delivery raster table.", nameof(deliveryRasters));
-        GpuWorkloadAdmission.Shared.RequireNativeGpu();
+        using var nativeFrame=GpuWorkloadAdmission.Shared.EnterNativeFrame();
         if (!NativeGpuDecoder.IsInstalled)
             throw new NotSupportedException(
                 "The optional native FFmpeg 9 D3D11VA library is not installed. " +
@@ -285,6 +291,7 @@ internal sealed class NativeGpuCompositor : IDisposable
             slot is < 0 or >= MaximumSurfaces)
             throw new ArgumentException(
                 "Invalid Phase 5 compositing stage count, parameters or output slot.");
+        using var nativeFrame=GpuWorkloadAdmission.Shared.EnterNativeFrame();
         using var times = new PinnedArray<double>(sourceTimes);
         using var constants = new PinnedArray<GpuLayerConstants>(layers);
         var status = _api.Render(_handle, times.Pointer, constants.Pointer,
@@ -474,7 +481,7 @@ internal sealed class NativeGpuCompositor : IDisposable
 
     private sealed class Api
     {
-        private const uint ExpectedAbi = 25;
+        private const uint ExpectedAbi = 31;
         private static readonly Lazy<Api> Loader =
             new(OpenExports, LazyThreadSafetyMode.ExecutionAndPublication);
         private readonly AbiDelegate _abi;
@@ -562,6 +569,7 @@ internal sealed class NativeGpuCompositor : IDisposable
         public bool ReadScopes(IntPtr handle, IntPtr output, int capacity) =>
             HasScopes && _scopeRead!(handle, output, capacity) == 0;
         private readonly MetricsDelegate? _metrics;
+        private readonly FlowWitnessDelegate _flowWitness;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
         private delegate int AdapterInfoDelegate(IntPtr handle,
             [Out] System.Text.StringBuilder name, int capacity, out uint vendor, out uint device, out ulong driver);
@@ -715,6 +723,10 @@ internal sealed class NativeGpuCompositor : IDisposable
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         internal delegate int MetricsDelegate(IntPtr handle, out FrameMetrics metrics);
 
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int FlowWitnessDelegate(IntPtr handle,[Out] byte[] output,int bytes);
+        internal int FlowWitnesses(IntPtr handle,byte[] output)=>_flowWitness(handle,output,output.Length);
+
         private Api(IntPtr dll)
         {
             T Get<T>(string name) where T : Delegate =>
@@ -727,7 +739,8 @@ internal sealed class NativeGpuCompositor : IDisposable
             if (_abi() != ExpectedAbi)
                 throw new NotSupportedException(
                     "GPU compositor ABI mismatch. Rebuild the native GPU DLL " +
-                    "with -p:BuildNativeGpuDecoder=true (advanced colour grading ABI 25).");
+                    "with -p:BuildNativeGpuDecoder=true (GPU optical flow ABI 31).");
+            _flowWitness=Get<FlowWitnessDelegate>("cv_composite_flow_witnesses");
             _reservationOpen = Get<ReservationOpenDelegate>("cv_reservation_open");
             _reservationAdd = Get<ReservationAddDelegate>("cv_reservation_add");
             _reservationClose = Get<CloseDelegate>("cv_reservation_close");

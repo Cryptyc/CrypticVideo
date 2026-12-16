@@ -26,7 +26,8 @@ public enum StackEffectKind
     DropShadow,
     AnimatedFilmGrain,
     MotionTrails,
-    TemporalShutterBlur
+    TemporalShutterBlur,
+    OpticalFlowMotionBlur
 }
 
 /// <summary>
@@ -104,6 +105,7 @@ internal static class StackEffectRules
         StackEffectKind.AnimatedFilmGrain => "Film Grain (Animated)",
         StackEffectKind.MotionTrails => "Motion Trails",
         StackEffectKind.TemporalShutterBlur => "Temporal Shutter Blur",
+        StackEffectKind.OpticalFlowMotionBlur => "Optical Flow Motion Blur",
         _ => "Unknown"
     };
 
@@ -144,6 +146,7 @@ internal static class StackEffectRules
         StackEffectKind.AnimatedFilmGrain => (0, 40, 12, "strength"),
         StackEffectKind.MotionTrails => (0, 1, 0.55, "strength"),
         StackEffectKind.TemporalShutterBlur => (0, 1, 0.7, "strength"),
+        StackEffectKind.OpticalFlowMotionBlur => (0, 1, 0.5, "shutter"),
         _ => throw new ArgumentOutOfRangeException(nameof(kind))
     };
 
@@ -208,7 +211,7 @@ internal static class StackEffectRules
     }
 
     public static bool IsTemporal(StackEffectKind kind) =>
-        kind is StackEffectKind.MotionTrails or StackEffectKind.TemporalShutterBlur;
+        kind is StackEffectKind.MotionTrails or StackEffectKind.TemporalShutterBlur or StackEffectKind.OpticalFlowMotionBlur;
 
     // Source effects are explicitly static; history belongs to timeline clips.
     public static bool CanApplyToSource(StackEffectKind kind) =>
