@@ -80,6 +80,7 @@ internal static class MotionGraphicsTemplateLibrary
             (ClipKeyframeProperty.PositionX or ClipKeyframeProperty.PositionY or
              ClipKeyframeProperty.Zoom or ClipKeyframeProperty.Rotation) ||
             !Enum.IsDefined(key.Easing) ||
+            !ClipKeyframeMath.ValidTimeControls(key.BezierTimeOut, key.BezierTimeIn) ||
             !double.IsFinite(key.BezierOut) || key.BezierOut is < -1 or > 1 ||
             !double.IsFinite(key.BezierIn) || key.BezierIn is < -1 or > 1 ||
             !double.IsFinite(key.Time) || key.Time < 0 || key.Time > duration ||

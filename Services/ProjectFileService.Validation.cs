@@ -511,6 +511,7 @@ internal static partial class ProjectFileService
             _ => false
         };
         if (!Enum.IsDefined(keyframe.Property) || !Enum.IsDefined(keyframe.Easing) ||
+            !ClipKeyframeMath.ValidTimeControls(keyframe.BezierTimeOut, keyframe.BezierTimeIn) ||
             !double.IsFinite(keyframe.BezierOut) || keyframe.BezierOut is < -1 or > 1 ||
             !double.IsFinite(keyframe.BezierIn) || keyframe.BezierIn is < -1 or > 1 ||
             (clip.IsAdjustmentLayer && keyframe.Property != ClipKeyframeProperty.AdjustmentStrength) ||

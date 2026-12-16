@@ -58,13 +58,48 @@ internal static class ClipKeyframeMath
             3 * u * t * t * c + t * t * t * d;
     }
 
+    public static bool ValidTimeControls(double x1, double x2) =>
+        double.IsFinite(x1) && double.IsFinite(x2) && x1 >= 0 && x2 <= 1 && x1 <= x2;
+
+    public static double TimeParameter(double fraction, double x1, double x2)
+    {
+        var t = Math.Clamp(fraction, 0, 1);
+        if (t == 0 || t == 1 || (x1 == 1.0 / 3 && x2 == 2.0 / 3)) return t;
+        if (!ValidTimeControls(x1, x2)) return t;
+        double lo = 0, hi = 1;
+        for (var i = 0; i < 48; i++)
+        {
+            var mid = (lo + hi) * .5;
+            if (Cubic(0, x1, x2, 1, mid) < t) lo = mid;
+            else hi = mid;
+        }
+        return (lo + hi) * .5;
+    }
+
+    public static double CubicDerivative(double a, double b, double c, double d, double t)
+    {
+        var u = 1 - t;
+        return 3 * (u * u * (b - a) + 2 * u * t * (c - b) + t * t * (d - c));
+    }
+
+    // Restrict either coordinate of a cubic to [u0,u1] without resampling.
+    public static (double A, double B, double C, double D) Subcurve(
+        double a, double b, double c, double d, double u0, double u1)
+    {
+        var start = Cubic(a, b, c, d, u0);
+        var end = Cubic(a, b, c, d, u1);
+        var scale = (u1 - u0) / 3;
+        return (start, start + CubicDerivative(a,b,c,d,u0) * scale,
+            end - CubicDerivative(a,b,c,d,u1) * scale, end);
+    }
+
     public static double Segment(ClipKeyframe left, ClipKeyframe right, double fraction)
     {
         var t = Math.Clamp(fraction, 0, 1);
         if (left.Easing != KeyframeEasing.Bezier)
             return left.Value + (right.Value - left.Value) * Ease(t, left.Easing);
         var (b, c) = BezierControls(left, right);
-        return Cubic(left.Value, b, c, right.Value, t);
+        return Cubic(left.Value, b, c, right.Value, TimeParameter(t, left.BezierTimeOut, left.BezierTimeIn));
     }
 
     // Derivative with respect to clip seconds. Hold jumps are discontinuities,
@@ -78,8 +113,9 @@ internal static class ClipKeyframeMath
         if (left.Easing == KeyframeEasing.Bezier)
         {
             var (b, c) = BezierControls(left, right);
-            return 3 * (u * u * (b - left.Value) + 2 * u * t * (c - b) +
-                t * t * (right.Value - c)) / duration;
+            t = TimeParameter(t, left.BezierTimeOut, left.BezierTimeIn);
+            var dx = CubicDerivative(0, left.BezierTimeOut, left.BezierTimeIn, 1, t);
+            return CubicDerivative(left.Value, b, c, right.Value, t) / (duration * Math.Max(dx, 1e-9));
         }
         var derivative = left.Easing switch
         {
@@ -164,15 +200,21 @@ internal static class ClipKeyframeMath
                 var length = right.Time - left.Time;
                 var t0 = (begin - left.Time) / length;
                 var t1 = (end - left.Time) / length;
-                var a = Segment(left, right, t0);
-                var d = Segment(left, right, t1);
-                var b = a + SegmentVelocity(left, right, t0) * (end - begin) / 3;
-                var c = d - SegmentVelocity(left, right, t1) * (end - begin) / 3;
+                var u0 = TimeParameter(t0, left.BezierTimeOut, left.BezierTimeIn);
+                var u1 = TimeParameter(t1, left.BezierTimeOut, left.BezierTimeIn);
+                var (v1, v2) = BezierControls(left, right);
+                var (a, b, c, d) = Subcurve(left.Value, v1, v2, right.Value, u0, u1);
+                var (x0, x1, x2, x3) = Subcurve(0, left.BezierTimeOut, left.BezierTimeIn, 1, u0, u1);
+                var xSpan = x3 - x0;
+                var tx1 = Math.Clamp((x1 - x0) / xSpan, 0, 1);
+                var tx2 = Math.Clamp((x2 - x0) / xSpan, tx1, 1);
                 var (min, max) = Range(property);
                 Insert(new ClipKeyframe(property, begin - from, a, KeyframeEasing.Bezier)
                 {
                     BezierOut = Math.Clamp((b - a) / (max - min), -1, 1),
-                    BezierIn = Math.Clamp((c - d) / (max - min), -1, 1)
+                    BezierIn = Math.Clamp((c - d) / (max - min), -1, 1),
+                    BezierTimeOut = tx1,
+                    BezierTimeIn = tx2
                 });
                 continue;
             }

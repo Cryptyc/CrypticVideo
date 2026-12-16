@@ -24,6 +24,11 @@ internal sealed class KeyframeCurveEditor : Control
     private bool _changed;
     private int _handle;
     private double _handleAnchor;
+    private double _handleEndTime;
+    private double _velocityDragLimit;
+    private double _viewStart, _viewScale = 1;
+    public void ResetView() { _viewStart = 0; _viewScale = 1; InvalidateVisual(); }
+    private double ViewDuration => Math.Max(1e-6, (EditedClip?.Duration ?? 1) / _viewScale);
     public bool ShowVelocity { get; set; }
     private double _velocityLimit = 1;
     private (double Min, double Max) DisplayRange => ShowVelocity
@@ -35,7 +40,7 @@ internal sealed class KeyframeCurveEditor : Control
         get => _editedClip;
         set
         {
-            if (!ReferenceEquals(_editedClip, value)) EndDrag();
+            if (!ReferenceEquals(_editedClip, value)) { EndDrag(); ResetView(); }
             _editedClip = value;
         }
     }
@@ -61,7 +66,7 @@ internal sealed class KeyframeCurveEditor : Control
     private double TimeAt(double x)
     {
         if (EditedClip is null) return 0;
-        return Math.Clamp((x - Graph.X) / Graph.Width, 0, 1) * EditedClip.Duration;
+        return Math.Clamp(_viewStart + Math.Clamp((x - Graph.X) / Graph.Width, 0, 1) * ViewDuration, 0, EditedClip.Duration);
     }
 
     private double ValueAt(double y)
@@ -75,7 +80,7 @@ internal sealed class KeyframeCurveEditor : Control
     {
         var (min, max) = DisplayRange;
         var fraction = Math.Clamp((value - min) / (max - min), 0, 1);
-        return new Point(Graph.X + time / Math.Max(1e-6, EditedClip?.Duration ?? 1) * Graph.Width,
+        return new Point(Graph.X + (time - _viewStart) / ViewDuration * Graph.Width,
             Graph.Bottom - fraction * Graph.Height);
     }
 
@@ -124,7 +129,7 @@ internal sealed class KeyframeCurveEditor : Control
             var x = rect.X + index * rect.Width / 4;
             context.DrawLine(new Pen(_grid, .6),
                 new Point(x, rect.Y), new Point(x, rect.Bottom));
-            Label(context, (clip.Duration * index / 4).ToString("0.##",
+            Label(context, (_viewStart + ViewDuration * index / 4).ToString("0.##",
                 CultureInfo.CurrentCulture) + "s",
                 Math.Min(x, rect.Right - 40), rect.Bottom + 4, _label);
         }
@@ -135,11 +140,11 @@ internal sealed class KeyframeCurveEditor : Control
         var baseline = ClipKeyframeMath.BaseValue(clip.GetEffects(), Property);
         double Sample(double t) => ShowVelocity ? ClipKeyframeMath.VelocitySorted(points, t)
             : ClipKeyframeMath.EvaluateSorted(baseline, points, t);
-        var previous = ToPoint(0, Sample(0));
+        var previous = ToPoint(_viewStart, Sample(_viewStart));
         var pen = new Pen(_curve, 2);
-        var samples = Enumerable.Range(1, count).Select(i => clip.Duration * i / count)
+        var samples = Enumerable.Range(1, count).Select(i => _viewStart + ViewDuration * i / count)
             .Concat(points.Select(k => k.Time))
-            .Where(t => t > 0 && t <= clip.Duration).Distinct().OrderBy(t => t);
+            .Where(t => t > _viewStart && t <= _viewStart + ViewDuration && t <= clip.Duration).Distinct().OrderBy(t => t);
         foreach (var time in samples)
         {
             var next = ToPoint(time, Sample(time));
@@ -147,31 +152,31 @@ internal sealed class KeyframeCurveEditor : Control
             previous = next;
         }
 
-        if (!ShowVelocity)
+        using (context.PushClip(rect))
         {
             foreach (var h in Handles(points))
             {
-                context.DrawLine(new Pen(_label, 1), ToPoint(h.AnchorTime, h.Anchor), h.Position);
+                if (!ShowVelocity) context.DrawLine(new Pen(_label, 1), ToPoint(h.AnchorTime, h.Anchor), h.Position);
                 context.DrawRectangle(_label, new Pen(_background), new Rect(h.Position.X - 3.5,
                     h.Position.Y - 3.5, 7, 7));
             }
         }
         foreach (var keyframe in points)
         {
-            if (ShowVelocity) continue;
+            if (ShowVelocity || keyframe.Time < _viewStart || keyframe.Time > _viewStart + ViewDuration) continue;
             var point = ToPoint(keyframe.Time, keyframe.Value);
             context.DrawEllipse(_point, new Pen(_background, 1.2),
                 point, 5.5, 5.5);
         }
 
         var localTime = PlayheadTime - clip.Start;
-        if (localTime >= 0 && localTime <= clip.Duration)
+        if (localTime >= _viewStart && localTime <= _viewStart + ViewDuration && localTime <= clip.Duration)
         {
             var x = ToPoint(localTime, min).X;
             context.DrawLine(new Pen(_playhead, 1),
                 new Point(x, rect.Y), new Point(x, rect.Bottom));
         }
-        Label(context, ShowVelocity ? "Velocity (units/s) · click to seek"
+        Label(context, ShowVelocity ? "Velocity (units/s) · drag slope handles"
             : "Drag dots or square Bézier handles · double-click to add",
             rect.X, Bounds.Height - 13, _label);
     }
@@ -186,8 +191,20 @@ internal sealed class KeyframeCurveEditor : Control
             if (left.Easing != KeyframeEasing.Bezier) continue;
             var (b, c) = ClipKeyframeMath.BezierControls(left, right);
             var duration = right.Time - left.Time;
-            yield return (left, 1, ToPoint(left.Time + duration / 3, b), left.Value, left.Time);
-            yield return (left, 2, ToPoint(left.Time + duration * 2 / 3, c), right.Value, right.Time);
+            if (ShowVelocity)
+            {
+                // Two independent endpoint slope controls are shown slightly
+                // inside the segment to keep incoming/outgoing handles distinct.
+                yield return (left, 1, ToPoint(left.Time + duration * .08,
+                    ClipKeyframeMath.SegmentVelocity(left,right,0)), left.Value, left.Time);
+                yield return (left, 2, ToPoint(right.Time - duration * .08,
+                    ClipKeyframeMath.SegmentVelocity(left,right,1)), right.Value, right.Time);
+            }
+            else
+            {
+                yield return (left, 1, ToPoint(left.Time + duration * left.BezierTimeOut, b), left.Value, left.Time);
+                yield return (left, 2, ToPoint(left.Time + duration * left.BezierTimeIn, c), right.Value, right.Time);
+            }
         }
     }
 
@@ -213,13 +230,7 @@ internal sealed class KeyframeCurveEditor : Control
         Focus();
         var point = e.GetPosition(this);
         if (!Graph.Contains(point)) return;
-        if (ShowVelocity)
-        {
-            SeekRequested?.Invoke(EditedClip.Start + TimeAt(point.X));
-            e.Handled = true;
-            return;
-        }
-        var hit = Hit(point);
+        var hit = ShowVelocity ? null : Hit(point);
         if (hit is null)
         {
             var keys = EditedClip.Keyframes.Where(k => k.Property == Property)
@@ -232,6 +243,8 @@ internal sealed class KeyframeCurveEditor : Control
                 _dragging = handle.Left;
                 _handle = handle.Side;
                 _handleAnchor = handle.Anchor;
+                _handleEndTime = keys.First(k => k.Time > handle.Left.Time).Time;
+                _velocityDragLimit = _velocityLimit;
                 _changed = false;
                 EditStarting?.Invoke();
                 e.Pointer.Capture(this);
@@ -251,7 +264,7 @@ internal sealed class KeyframeCurveEditor : Control
         }
 
         var time = Math.Round(TimeAt(point.X) * FrameRate) / FrameRate;
-        if (e.ClickCount >= 2)
+        if (!ShowVelocity && e.ClickCount >= 2)
         {
             EditStarting?.Invoke();
             EditedClip.SetKeyframe(Property, time, ValueAt(point.Y));
@@ -274,9 +287,21 @@ internal sealed class KeyframeCurveEditor : Control
         {
             if (!EditedClip.Keyframes.Contains(original)) return;
             var (min, max) = ClipKeyframeMath.Range(original.Property);
-            var offset = Math.Clamp((ValueAt(position.Y) - _handleAnchor) / (max - min), -1, 1);
-            moved = _handle == 1 ? original with { BezierOut = offset }
-                : original with { BezierIn = offset };
+            var duration = _handleEndTime - original.Time;
+            if (duration <= 0) return;
+            var time = Math.Clamp((TimeAt(position.X) - original.Time) / duration, 0, 1);
+            double offset;
+            if (ShowVelocity)
+            {
+                var slope = (2 * Math.Clamp((Graph.Bottom-position.Y)/Graph.Height,0,1)-1)*_velocityDragLimit;
+                var dx = _handle == 1 ? original.BezierTimeOut : 1-original.BezierTimeIn;
+                offset = Math.Clamp(slope * duration * Math.Max(dx, 1e-9) / (max-min) * (_handle == 1 ? 1 : -1), -1, 1);
+                time = _handle == 1 ? original.BezierTimeOut : original.BezierTimeIn;
+            }
+            else offset = Math.Clamp((ValueAt(position.Y) - _handleAnchor) / (max - min), -1, 1);
+            moved = _handle == 1 ? original with { BezierOut = offset,
+                    BezierTimeOut = Math.Min(time,original.BezierTimeIn) }
+                : original with { BezierIn = offset, BezierTimeIn = Math.Max(time,original.BezierTimeOut) };
             if (moved == original) return;
             EditedClip.Keyframes[EditedClip.Keyframes.IndexOf(original)] = moved;
         }
@@ -310,6 +335,24 @@ internal sealed class KeyframeCurveEditor : Control
         EndDrag();
         e.Pointer.Capture(null);
         e.Handled = true;
+    }
+
+    protected override void OnPointerWheelChanged(PointerWheelEventArgs e)
+    {
+        base.OnPointerWheelChanged(e);
+        if (EditedClip is not { Duration: > 0 } clip || _dragging is not null ||
+            !Graph.Contains(e.GetPosition(this)) || !e.KeyModifiers.HasFlag(KeyModifiers.Control)) return;
+        if (e.KeyModifiers.HasFlag(KeyModifiers.Shift))
+            _viewStart = Math.Clamp(_viewStart - e.Delta.Y * ViewDuration * .15, 0, Math.Max(0, clip.Duration-ViewDuration));
+        else
+        {
+            var ratio = Math.Clamp((e.GetPosition(this).X-Graph.X)/Graph.Width,0,1);
+            var anchor = _viewStart + ratio*ViewDuration;
+            _viewScale = Math.Clamp(_viewScale*Math.Pow(1.25,e.Delta.Y),1,128);
+            _viewStart = Math.Clamp(anchor-ratio*ViewDuration,0,Math.Max(0,clip.Duration-ViewDuration));
+        }
+        e.Handled = true;
+        InvalidateVisual();
     }
 
     protected override void OnPointerCaptureLost(PointerCaptureLostEventArgs e)

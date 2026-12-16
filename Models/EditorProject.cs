@@ -550,6 +550,8 @@ public sealed record ClipKeyframe(
     // fractions of the property's range. Time controls are fixed at 1/3, 2/3.
     public double BezierOut { get; init; }
     public double BezierIn { get; init; }
+    public double BezierTimeOut { get; init; } = 1.0 / 3;
+    public double BezierTimeIn { get; init; } = 2.0 / 3;
 }
 
 /// <summary>A media angle aligned to a shared multicam time base.</summary>
@@ -722,7 +724,9 @@ public sealed class TimelineClip
             easing ?? existing?.Easing ?? KeyframeEasing.Linear)
         {
             BezierOut = existing?.BezierOut ?? 0,
-            BezierIn = existing?.BezierIn ?? 0
+            BezierIn = existing?.BezierIn ?? 0,
+            BezierTimeOut = existing?.BezierTimeOut ?? 1.0 / 3,
+            BezierTimeIn = existing?.BezierTimeIn ?? 2.0 / 3
         });
         Keyframes.Sort((a, b) => a.Time.CompareTo(b.Time));
     }

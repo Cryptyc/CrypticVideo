@@ -104,8 +104,11 @@ internal sealed class KeyframePanel : UserControl
             path.InvalidateVisual();
         };
         panel.Children.Add(graphMode);
-        panel.Children.Add(EditorTheme.Help("Choose Custom Bézier on an outgoing key, then drag its square handles vertically. " +
-            "Velocity is read-only; the spatial graph edits matching-time X/Y keys together."));
+        panel.Children.Add(EditorTheme.Help("Choose Custom Bézier on an outgoing key, then drag its square handles in time/value. " +
+            "Drag velocity slope handles; Ctrl+wheel zooms and Ctrl+Shift+wheel pans. Spatial graph edits paired X/Y keys."));
+        var resetGraph = new Button { Content = "Fit graph" };
+        resetGraph.Click += (_,_) => _curve.ResetView();
+        panel.Children.Add(resetGraph);
         panel.Children.Add(_curve);
         path.IsVisible = false;
         panel.Children.Add(path);

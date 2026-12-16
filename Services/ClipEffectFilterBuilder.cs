@@ -74,6 +74,18 @@ internal static class ClipEffectFilterBuilder
         _ => values.VolumeDb
     };
 
+    // FFmpeg root() evaluates its argument with ld(0) as the candidate.
+    // It is monotonic for ordered temporal controls. Default timing avoids
+    // the solver entirely. Repeated roots avoid shared mutable registers
+    // across composed filter expressions.
+    internal static string CubicParameter(string fraction, double x1, double x2)
+    {
+        if (x1 == 1.0 / 3 && x2 == 2.0 / 3) return fraction;
+        string N(double v) => v.ToString("G17", CultureInfo.InvariantCulture);
+        var p = N(3 * x1); var q = N(3 * (x2 - 2 * x1)); var r = N(1 + 3 * (x1 - x2));
+        return $"root(ld(0)*(({p})+ld(0)*(({q})+ld(0)*({r})))-({fraction})\\,1)";
+    }
+
     public static string Curve(ClipEffects values, IEnumerable<ClipKeyframe> keyframes,
         ClipKeyframeProperty property, string clock = "t")
     {
@@ -113,7 +125,8 @@ internal static class ClipEffectFilterBuilder
                 var p = 3 * (b - left.Value);
                 var q = 3 * (left.Value - 2 * b + c);
                 var r = right.Value - left.Value + 3 * (b - c);
-                interpolated = $"(({a})+{fraction}*(({N(p)})+{fraction}*(({N(q)})+{fraction}*({N(r)}))))";
+                var u = CubicParameter(fraction, left.BezierTimeOut, left.BezierTimeIn);
+                interpolated = $"(({a})+{u}*(({N(p)})+{u}*(({N(q)})+{u}*({N(r)}))))";
             }
             result = $"if(lt({clock}\\,{end})\\,{interpolated}\\,{result})";
         }
