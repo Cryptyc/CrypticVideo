@@ -57,7 +57,6 @@ internal sealed class KeyframePanel : UserControl
             return false;
         }
         _acceptedKeys = clip.Keyframes.ToArray();
-        _host.ClipChangedLive(clip);
         return true;
     }
 
@@ -113,9 +112,10 @@ internal sealed class KeyframePanel : UserControl
 
         _curve.EditStarting += BeginLinkedGesture;
         _curve.EditCompleted += EndLinkedGesture;
+        _curve.AcceptEdit = LinkedGestureChanged;
         _curve.Edited += () =>
         {
-            LinkedGestureChanged();
+            if (_gestureClip is { } clip) _host.ClipChangedLive(clip);
         };
         _curve.SeekRequested += _host.SeekTo;
         var graphMode = new ComboBox
@@ -155,9 +155,10 @@ internal sealed class KeyframePanel : UserControl
         _dope = new KeyframeDopeSheet();
         _dope.ActiveProperty = ActiveProperty;
         _dope.EditStarting += BeginLinkedGesture;
+        _dope.AcceptEdit = LinkedGestureChanged;
         _dope.Edited += () =>
         {
-            LinkedGestureChanged();
+            if (_gestureClip is { } clip) _host.ClipChangedLive(clip);
         };
         _dope.EditCompleted += EndLinkedGesture;
         _dope.SeekRequested += _host.SeekTo;
@@ -303,9 +304,9 @@ internal sealed class KeyframePanel : UserControl
             BeginLinkedGesture();
             clip.Keyframes.AddRange(keys);
             clip.Keyframes.Sort((a,b) => a.Time.CompareTo(b.Time));
-            LinkedGestureChanged();
+            var accepted=LinkedGestureChanged();
             EndLinkedGesture();
-            _host.ClipChanged(clip);
+            if(accepted)_host.ClipChanged(clip);
         };
         var deleteCustom = new Button { Content = "Delete saved preset" };
         deleteCustom.Click += (_,_) =>
@@ -399,6 +400,8 @@ internal sealed class KeyframePanel : UserControl
                 (ActiveProperty == ClipKeyframeProperty.AdjustmentStrength) &&
             WithLinkedVolume(clip, ActiveProperty).All(item =>
                 !_host.Project.LockedTracks[item.TrackIndex] &&
+                _host.Project.PlayheadSeconds >= item.Start &&
+                _host.Project.PlayheadSeconds <= item.Start+item.Duration &&
                 _curveClipboard.CanPaste(item, ActiveProperty,
                     EffectSlider.ClipTime(_host.Project, item), _host.Project.FrameRate));
     }
@@ -478,7 +481,7 @@ internal sealed class KeyframePanel : UserControl
         if (_host.Project.LockedTracks[clip.TrackIndex]) return;
         BeginLinkedGesture();
         var changed = clip.RemoveKeyframe(property,time);
-        if (changed) changed=LinkedGestureChanged();
+        if (changed && !LinkedGestureChanged()) { EndLinkedGesture(); return; }
         EndLinkedGesture();
         if (changed) _host.ClipChanged(clip);
         _host.SetStatus(changed ? "Keyframe removed." : "No keyframe at this playhead position.");
@@ -529,9 +532,9 @@ internal sealed class KeyframePanel : UserControl
         clip.Keyframes.Remove(keyframe);
         clip.Keyframes.Add(keyframe with { Easing = easing });
         clip.Keyframes.Sort((a,b) => a.Time.CompareTo(b.Time));
-        LinkedGestureChanged();
+        var accepted=LinkedGestureChanged();
         EndLinkedGesture();
-        _host.ClipChanged(clip);
+        if(accepted)_host.ClipChanged(clip);
     }
 
     private void RefreshEasing(TimelineClip? clip)

@@ -18,7 +18,8 @@ internal static class LinkedAnimationEditing
         var removed = old.Except(current).ToArray();
         var added = current.Except(old).ToArray();
         if (removed.Length == 0 && added.Length == 0) return true;
-        if (project.LockedTracks[clip.TrackIndex]) return false;
+        if (project.LockedTracks[clip.TrackIndex] || clip.Keyframes.Count>2048 ||
+            current.Select(k=>Math.Round(k.Time*240)).Distinct().Count()!=current.Length) return false;
         var plans = new List<(TimelineClip Clip, List<ClipKeyframe> Keys)>();
         foreach (var target in Targets(project,clip).Where(c => c.Id != clip.Id))
         {
@@ -31,6 +32,8 @@ internal static class LinkedAnimationEditing
             {
                 var time = Map(key.Time);
                 if (time < -1e-6 || time > target.Duration+1e-6) return false;
+                // A linked lane may have no corresponding old key (legacy
+                // independently edited clips). Never delete an adjacent key.
                 keys.RemoveAll(k => SameTime(k,time));
             }
             foreach (var key in added)

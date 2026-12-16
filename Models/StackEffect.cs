@@ -42,7 +42,7 @@ public sealed record StackAmountKeyframe(
     // appearances and allow fast polynomial evaluation per blend pixel.
     public double CurveOut { get; init; }
     public double CurveIn { get; init; } = 1;
-    public bool ValidCurve => double.IsFinite(CurveOut) && double.IsFinite(CurveIn) &&
+    internal bool ValidCurve => double.IsFinite(CurveOut) && double.IsFinite(CurveIn) &&
         CurveOut >= 0 && CurveIn <= 1 && CurveOut <= CurveIn;
 }
 

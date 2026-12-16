@@ -38,6 +38,12 @@ public partial class MainWindow
         if (_maskOverlay is not null) _maskOverlay.IsHitTestVisible = false;
         if (_viewerTransform is not null)
             _viewerTransform.IsHitTestVisible = false;
+        if (_viewerMotionPath is not null)
+        {
+            _viewerMotionPath.FinishGesture();
+            _viewerMotionPath.IsHitTestVisible = false;
+            _viewerMotionPath.IsVisible = false;
+        }
         _inspector?.Keying.ShowPicking(true);
         SetStatus("Click the green/blue backdrop in the viewer to sample its colour.");
     }

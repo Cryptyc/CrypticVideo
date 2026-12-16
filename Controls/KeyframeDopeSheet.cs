@@ -43,6 +43,7 @@ internal sealed class KeyframeDopeSheet : Control
     public int SelectionCount => _selected.Count;
     public event Action? EditStarting;
     public event Action? Edited;
+    public Func<bool>? AcceptEdit { get; set; }
     public event Action? EditCompleted;
     public event Action? SelectionChanged;
     public event Action<double>? SeekRequested;
@@ -91,6 +92,7 @@ internal sealed class KeyframeDopeSheet : Control
         if (EditedClip is not { } clip || !IsEnabled || _selected.Count == 0) return 0;
         EditStarting?.Invoke();
         var changed = InspectorKeyframeWorkflow.SetEasing(clip, _selected, easing);
+        if (changed.Count > 0 && AcceptEdit?.Invoke()==false) changed=Array.Empty<ClipKeyframe>();
         if (changed.Count > 0)
         {
             _selected.Clear();
@@ -108,8 +110,8 @@ internal sealed class KeyframeDopeSheet : Control
         if (EditedClip is not { } clip || !IsEnabled || _selected.Count == 0) return 0;
         EditStarting?.Invoke();
         var removed = InspectorKeyframeWorkflow.Remove(clip, _selected);
-        _selected.Clear();
-        if (removed != 0) Edited?.Invoke();
+        if (removed != 0 && AcceptEdit?.Invoke()==false) removed=0;
+        if (removed != 0) { _selected.Clear(); Edited?.Invoke(); }
         EditCompleted?.Invoke();
         SelectionChanged?.Invoke();
         InvalidateVisual();
@@ -270,7 +272,7 @@ internal sealed class KeyframeDopeSheet : Control
         var previousEarliest = _selected.Min(key => key.Time);
         var moved = InspectorKeyframeWorkflow.Translate(
             clip, _selected, step, FrameRate);
-        if (moved.Count == 0) return;
+        if (moved.Count == 0 || AcceptEdit?.Invoke()==false) return;
         var actual = (long)Math.Round(
             (moved.Min(key => key.Time) - previousEarliest) * FrameRate,
             MidpointRounding.AwayFromZero);
@@ -317,6 +319,7 @@ internal sealed class KeyframeDopeSheet : Control
                 frames, FrameRate)
             : InspectorKeyframeWorkflow.AdjustValues(clip, _selected,
                 valuePercent);
+        if (changed.Count > 0 && AcceptEdit?.Invoke()==false) changed=Array.Empty<ClipKeyframe>();
         if (changed.Count > 0)
         {
             _selected.Clear();

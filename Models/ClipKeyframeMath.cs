@@ -206,8 +206,8 @@ internal static class ClipKeyframeMath
                 var (a, b, c, d) = Subcurve(left.Value, v1, v2, right.Value, u0, u1);
                 var (x0, x1, x2, x3) = Subcurve(0, left.BezierTimeOut, left.BezierTimeIn, 1, u0, u1);
                 var xSpan = x3 - x0;
-                var tx1 = Math.Clamp((x1 - x0) / xSpan, 0, 1);
-                var tx2 = Math.Clamp((x2 - x0) / xSpan, tx1, 1);
+                var tx1 = xSpan>1e-14?Math.Clamp((x1-x0)/xSpan,0,1):1.0/3;
+                var tx2 = xSpan>1e-14?Math.Clamp((x2-x0)/xSpan,tx1,1):2.0/3;
                 var (min, max) = Range(property);
                 Insert(new ClipKeyframe(property, begin - from, a, KeyframeEasing.Bezier)
                 {
@@ -234,6 +234,15 @@ internal static class ClipKeyframeMath
                 Insert(new ClipKeyframe(property, localTime,
                     Evaluate(initial, points, property, from + localTime)));
             }
+        }
+        // The last authored key's outgoing mode has no original segment.
+        // Extending a cropped curve past it must remain constant even if
+        // that key retained unused custom controls from an earlier edit.
+        if (to > points[^1].Time && points[^1].Time >= from)
+        {
+            var slot=Frame(points[^1].Time-from);
+            if(selected.TryGetValue(slot,out var last) && last.Time < duration)
+                selected[slot]=last with {Easing=KeyframeEasing.Linear};
         }
         return selected.Values.OrderBy(k => k.Time).ToArray();
     }

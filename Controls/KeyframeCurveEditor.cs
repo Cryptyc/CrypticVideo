@@ -49,6 +49,7 @@ internal sealed class KeyframeCurveEditor : Control
     public double PlayheadTime { get; set; }
     public event Action? EditStarting;
     public event Action? Edited;
+    public Func<bool>? AcceptEdit { get; set; }
     public event Action? EditCompleted;
     public event Action<double>? SeekRequested;
 
@@ -269,7 +270,7 @@ internal sealed class KeyframeCurveEditor : Control
         {
             EditStarting?.Invoke();
             EditedClip.SetKeyframe(Property, time, ValueAt(point.Y));
-            Edited?.Invoke();
+            if (AcceptEdit?.Invoke()!=false) Edited?.Invoke();
             EditCompleted?.Invoke();
             InvalidateVisual();
         }
@@ -308,8 +309,8 @@ internal sealed class KeyframeCurveEditor : Control
         }
         else moved = EditedClip.MoveKeyframe(original, TimeAt(position.X),
             ValueAt(position.Y), FrameRate);
+        if (moved == original || AcceptEdit?.Invoke()==false) return;
         _dragging = moved;
-        if (moved == original) return;
         _changed = true;
         Edited?.Invoke();
         InvalidateVisual();

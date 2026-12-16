@@ -547,7 +547,8 @@ public sealed record ClipKeyframe(
     KeyframeEasing Easing = KeyframeEasing.Linear)
 {
     // Outgoing segment control values relative to its two endpoints, as
-    // fractions of the property's range. Time controls are fixed at 1/3, 2/3.
+    // fractions of the property's range. Time controls are normalized and
+    // ordered along the segment, defaulting to 1/3 and 2/3.
     public double BezierOut { get; init; }
     public double BezierIn { get; init; }
     public double BezierTimeOut { get; init; } = 1.0 / 3;

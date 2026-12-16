@@ -97,13 +97,15 @@ internal static class StackEffectAutomation
     {
         var points = effect.AmountKeys;
         if (points is not { Count: > 0 }) return N(effect.Amount);
-        var expression = N(points[^1].Amount);
+        var precise=points.Any(k=>k.Easing==KeyframeEasing.Bezier);
+        string F(double v)=>precise?v.ToString("G17",System.Globalization.CultureInfo.InvariantCulture):N(v);
+        var expression = F(points[^1].Amount);
         for (var i = points.Count - 2; i >= 0; i--)
         {
             var a = points[i];
             var b = points[i + 1];
-            var span = N(b.Time - a.Time);
-            var fraction = $"(({clock}-{N(a.Time)})/{span})";
+            var span = F(b.Time - a.Time);
+            var fraction = $"(({clock}-({F(a.Time)}))/({span}))";
             var eased = a.Easing switch
             {
                 KeyframeEasing.EaseIn => $"{fraction}*{fraction}",
@@ -112,13 +114,13 @@ internal static class StackEffectAutomation
                 KeyframeEasing.EaseInOut =>
                     $"{fraction}*{fraction}*(3-2*{fraction})",
                 KeyframeEasing.Hold => "0",
-                KeyframeEasing.Bezier => $"({fraction}*(({N(3*a.CurveOut)})+{fraction}*(({N(3*(a.CurveIn-2*a.CurveOut))})+{fraction}*({N(1+3*(a.CurveOut-a.CurveIn))}))))",
+                KeyframeEasing.Bezier => $"({fraction}*(({F(3*a.CurveOut)})+{fraction}*(({F(3*(a.CurveIn-2*a.CurveOut))})+{fraction}*({F(1+3*(a.CurveOut-a.CurveIn))}))))",
                 _ => fraction
             };
-            var next = $"({N(a.Amount)}+({N(b.Amount - a.Amount)})*({eased}))";
-            expression = $"if(lt({clock}\\,{N(b.Time)})\\,{next}\\,{expression})";
+            var next = $"({F(a.Amount)}+({F(b.Amount - a.Amount)})*({eased}))";
+            expression = $"if(lt({clock}\\,{F(b.Time)})\\,{next}\\,{expression})";
         }
-        return $"if(lt({clock}\\,{N(points[0].Time)})\\,{N(points[0].Amount)}\\,{expression})";
+        return $"if(lt({clock}\\,{F(points[0].Time)})\\,{F(points[0].Amount)}\\,{expression})";
     }
 
     public static StackEffect Rebase(StackEffect effect,double from,double duration,double fps=30)

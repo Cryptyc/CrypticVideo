@@ -121,6 +121,12 @@ internal static class AdvancedKeyframeChecks
         v.SetKeyframe(ClipKeyframeProperty.VolumeDb,0,-5);
         Require(!LinkedAnimationEditing.TryMirror(links,v,previous) && au.Keyframes.Count==1,
             "out-of-bounds companion partially mutated");
+        // Tail beyond the last key stays constant even if the final key
+        // has dormant outgoing custom controls.
+        var dormant=d with {Easing=KeyframeEasing.Bezier,BezierOut=.2,BezierIn=-.1};
+        var tail=ClipKeyframeMath.CropAndRebase(clip.GetEffects(),new[]{a,dormant},property,2,6,60);
+        Require(Math.Abs(ClipKeyframeMath.EvaluateSorted(0,tail,3)-d.Value)<1e-9,
+            "crop animated beyond final key");
         Console.WriteLine("PASS advanced keyframe animation contracts");
     }
 }
