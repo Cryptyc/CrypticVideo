@@ -430,9 +430,7 @@ internal static class TimelineRenderService
             throw new ArgumentException("Video bitrate must be 0.5–120 Mbps and audio 64–320 kbps.");
         if (!Enum.IsDefined(settings.AudioLayout)) throw new ArgumentException("Invalid audio channel layout.");
         if (settings.AudioLayout == AudioDeliveryLayout.Surround51) NativeSurroundRouting.Validate(sequence);
-        if (settings.AudioLayout == AudioDeliveryLayout.Surround51 &&
-            Vst3EffectRules.Active(sequence.MasterAudio?.Vst3Effects).Count != 0)
-            throw new ArgumentException("5.1 output requires stereo-only master VST3 inserts to be bypassed. Submix inserts remain supported.");
+        // 5.1 master inserts are negotiated by the isolated offline worker.
         if (!Enum.IsDefined(settings.OutputColour) ||
             !ColourManagementSettings.IsValid(sequence.ColourSettings))
             throw new ArgumentException("Invalid HDR output or working colour settings.");

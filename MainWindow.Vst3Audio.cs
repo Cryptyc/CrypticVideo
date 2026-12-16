@@ -88,7 +88,8 @@ public partial class MainWindow
                 throw new InvalidOperationException("Install the updated VST3 worker before starting playback.");
             return true;
         }
-        var key = VstPreviewKey(sequence) + (_surroundMonitoring ? ":51" : ":stereo");
+        var recover = _vstPreparedRecoveryRevision == _revision;
+        var key = VstPreviewKey(sequence) + (_surroundMonitoring ? ":51" : ":stereo") + (recover ? ":recovery" : "");
         if (_vstPreparedAudio is { } prepared && _vstPreparedKey == key)
         {
             // Undo may restore the cached graph while a different bounce
@@ -114,18 +115,18 @@ public partial class MainWindow
         SetStatus("Preparing continuous restoration / VST3 audio stems for playback. " +
             "The original project and video frames remain unchanged…");
         _ = PrepareVstAudioPreviewAsync(sequence, key, revision, sequenceId,
-            cancel, cancel.Token, _surroundMonitoring);
+            cancel, cancel.Token, _surroundMonitoring, recover);
         return false;
     }
 
     private async Task PrepareVstAudioPreviewAsync(RenderSequence source,
         string key, long revision, string sequenceId, CancellationTokenSource owner,
-        CancellationToken token, bool surround)
+        CancellationToken token, bool surround, bool recover)
     {
         Vst3PreparedAudio? prepared = null;
         try
         {
-            prepared = await Vst3AudioPreparation.PrepareAsync(source, token, prepareRestoration: true, surround: surround);
+            prepared = await Vst3AudioPreparation.PrepareAsync(source, token, prepareRestoration: true, surround: surround, recoverPreview: recover);
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
                 if (_closing || token.IsCancellationRequested ||
@@ -136,6 +137,8 @@ public partial class MainWindow
                 // revision moved on; PlayCurrentSegment re-checks the key.
                 var old = _vstPreparedAudio;
                 _vstPreparedAudio = prepared;
+                if (prepared.RecoveredFrames > 0)
+                    DiagnosticsLog.Write($"Degraded VST3 preview: {prepared.RecoveredFrames} missing wet frames replaced by bounded dry bridges. Export remains strict.");
                 prepared = null;
                 _vstPreparedKey = key;
                 _vstPreparingKey = null;

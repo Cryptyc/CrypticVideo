@@ -60,8 +60,7 @@ internal static class AudioStemExportService
         if (!Directory.Exists(parent)) throw new DirectoryNotFoundException(parent);
         if (layout == AudioDeliveryLayout.Surround51) NativeSurroundRouting.Validate(source);
         var master = source.MasterAudio ?? new MasterAudioSettings();
-        if (layout == AudioDeliveryLayout.Surround51 && Vst3EffectRules.Active(master.Vst3Effects).Count > 0)
-            throw new InvalidOperationException("Bypass stereo-only master VST3 inserts for 5.1 delivery.");
+        // Master inserts are processed on the selected delivery layout.
         var plan = Plan(source, tracks, buses, layout);
         var frameCount = checked((long)Math.Round(source.DurationSeconds * 48000));
         var staging = Path.Combine(parent, ".crypticvideo-stems-" + Guid.NewGuid().ToString("N"));
@@ -91,7 +90,7 @@ internal static class AudioStemExportService
                     {
                         MasterAudio = (mix.MasterAudio ?? new MasterAudioSettings()) with
                             { Vst3Effects = master.Vst3Effects }
-                    }, token, progress);
+                    }, token, progress, surround: layout == AudioDeliveryLayout.Surround51);
                     await WriteAsync(wet.Sequence, target, layout, frameCount, token);
                 }
                 else

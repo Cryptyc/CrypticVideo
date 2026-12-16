@@ -2505,12 +2505,7 @@ public partial class MainWindow : Window
             // CanKeepPlaybackAudio still sees that plug-ins are involved.
             var captured = sequence;
             if (_surroundMonitoring) NativeSurroundRouting.Validate(sequence);
-            if (_surroundMonitoring && Vst3EffectRules.Active(sequence.MasterAudio?.Vst3Effects).Count != 0)
-            {
-                PausePlayback();
-                SetStatus("5.1 monitoring requires stereo-only master VST3 inserts to be bypassed. Clip, track and bus inserts use prepared stereo stems.");
-                return;
-            }
+            // Surround inserts use the negotiated offline worker; never stream through the stereo wire protocol.
             var exportReference = _exportReferenceMonitoring && !_professionalTrimPlaybackEnd.HasValue;
             var streamVst3 = !exportReference && !_surroundMonitoring && CanStreamVst3Preview(sequence);
             if (!ResolveVst3PreviewAudio(ref sequence, streamVst3)) return;
@@ -2582,6 +2577,8 @@ public partial class MainWindow : Window
                 ? HasEligibleHdrFirstPlan() ? "Native HDR10 • audio master • no CPU video pipe" :
                     "GPU-first • D3D11VA/HLSL • audio master • no CPU video pipe"
                 : "Buffering FFmpeg composite preview • continuous audio clock";
+            if (_vstPreparedAudio is { RecoveredFrames: > 0 } recovered && ReferenceEquals(sequence, recovered.Sequence))
+                _previewBackendLabel += $" • degraded VST3 preview ({recovered.RecoveredFrames / 48d:0.0} ms dry recovery)";
             if (_viewerDetail is not null)
                 _viewerDetail.Text = _previewBackendLabel;
             SetStatus(hybrid is not null

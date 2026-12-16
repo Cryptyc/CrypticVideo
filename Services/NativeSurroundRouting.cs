@@ -41,9 +41,7 @@ internal static class NativeSurroundRouting
             if (clip.NestedSequence is not null || clip.SourceAudioMapping != SourceAudioMapping.Original)
                 throw new InvalidOperationException("Source51 requires an original discrete source, not nested or remapped stereo audio.");
             _ = Normalize(clip.SourceAudioLayout);
-            if (Vst3EffectRules.Active(clip.Vst3Effects).Count > 0 ||
-                Vst3EffectRules.Active(strip.Vst3Effects).Count > 0)
-                throw new InvalidOperationException("Source51 clip and track VST3 chains require native 5.1 insert support. Bypass them or use a 5.1 master insert.");
+            // The isolated worker negotiates six channels for Source51 inserts.
         }
     }
 }
