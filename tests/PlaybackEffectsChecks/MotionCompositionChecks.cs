@@ -236,6 +236,19 @@ internal static class MotionCompositionChecks
         Require(!NativeMotionCompositionPreparation.Eligible(group, group.NestedSequence!,
             new ExportSettings("fixture.mp4", "mpeg4", 1080, 1920, 1000)),
             "unsupported staging canvas accepted");
+        Require(MotionTextLayout.VisualOrder(new byte[] { 0, 1, 1, 0 }).SequenceEqual(new[] { 0, 2, 1, 3 }),
+            "bidirectional visual level order");
+        using (var paint = new SKPaint { Typeface = SKTypeface.Default, TextSize = 92 })
+        using (var layout = new MotionTextLayout(paint, "Arial"))
+        {
+            var mixed = "ABC שלום 123";
+            var shaped = layout.Shape(mixed, 0);
+            Require(shaped.Width > 0 && shaped.Runs.SelectMany(run => run.Clusters)
+                .All(cluster => cluster >= 0 && cluster < mixed.Length), "glyph cluster indices lost through fallback");
+            if (OperatingSystem.IsWindows())
+                Require(MotionTextLayout.Itemize(mixed).Any(run => (run.Level & 1) != 0),
+                    "Windows itemizer failed to resolve RTL text");
+        }
         Console.WriteLine("PASS advanced motion composition contracts");
     }
 }

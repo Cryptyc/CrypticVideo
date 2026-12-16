@@ -49,7 +49,7 @@ internal static class GraphicOverlayService
             throw new InvalidOperationException("Animated compositions must use their render sequence, not a still.");
         // Keep historic cache keys for the original 16:9 raster.
         var recipe = (width == CanvasWidth && height == CanvasHeight
-            ? "titles-1920x1080-v6|" : $"titles-{width}x{height}-v6|") +
+            ? "titles-1920x1080-v7|" : $"titles-{width}x{height}-v7|") +
             JsonSerializer.Serialize(title with { Composition = null });
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(recipe)))
             .ToLowerInvariant();
@@ -389,24 +389,16 @@ internal static class GraphicOverlayService
         canvas.Restore();
 
         float bottomInset = canvasHeight - CanvasHeight;
-        using var shaper = title.ShapedTypography && title.Layout != TitleLayout.Caption
-            ? new SKShaper(textPaint.Typeface) : null;
+        using var layout = title.ShapedTypography && title.Layout != TitleLayout.Caption
+            ? new MotionTextLayout(textPaint, title.FontFamily) : null;
         var trackingAmount = (float)title.Tracking;
         var widths = new Dictionary<string, float>(StringComparer.Ordinal);
-        SKShaper.Result Shape(string text)
-        {
-            using var buffer = new HarfBuzzSharp.Buffer();
-            buffer.AddUtf16(text);
-            buffer.GuessSegmentProperties();
-            return shaper!.Shape(buffer, textPaint);
-        }
         float Measure(string text)
         {
-            if (shaper is null) return MeasuredTextWidth(textPaint, text, trackingAmount);
+            if (layout is null) return MeasuredTextWidth(textPaint, text, trackingAmount);
             if (text.Length == 0) return 0;
             if (widths.TryGetValue(text, out var cached)) return cached;
-            var shaped = Shape(text);
-            return widths[text] = shaped.Width + trackingAmount * Math.Max(0, shaped.Clusters.Distinct().Count() - 1);
+            return widths[text] = layout.Shape(text, trackingAmount).Width;
         }
         var lines = Wrap(title.Text, textPaint, canvasWidth - 280, trackingAmount, Measure);
         var lineHeight = (float)title.FontSize * 1.22f;
@@ -477,11 +469,11 @@ internal static class GraphicOverlayService
             shadowPaint.MaskFilter = SKMaskFilter.CreateBlur(
                 SKBlurStyle.Normal, (float)title.ShadowBlur);
 
-        if (shaper is not null)
+        if (layout is not null)
         {
-            // Shape the entire line before partitioning glyph clusters.
-            // Ligatures belong to the first logical grapheme of the cluster.
-            using var font = new SKFont(textPaint.Typeface, textPaint.TextSize);
+            // Resolve directional/script/font runs before splitting logical
+            // layers. A shaped glyph cluster always belongs to its first
+            // logical grapheme, even when displayed in right-to-left order.
             var map = MotionCompositionService.UnitMap(title.Text, title.TextUnit);
             var cursor = 0;
             for (var i = 0; i < lines.Length; i++)
@@ -501,53 +493,56 @@ internal static class GraphicOverlayService
                     }
                     at += element.Length;
                 }
-                var shaped = Shape(line);
-                var glyphs = new List<ushort>();
-                var points = new List<SKPoint>();
-                var whitespace = new List<bool>();
-                var visualCluster = -1;
-                uint? previous = null;
-                for (var j = 0; j < shaped.Codepoints.Length; j++)
-                {
-                    var cluster = shaped.Clusters[j];
-                    if (previous != cluster) { visualCluster++; previous = cluster; }
-                    if (title.TextUnit != MotionTextUnit.Whole &&
-                        (cluster >= logical.Length || logical[(int)cluster] != title.TextUnitIndex)) continue;
-                    glyphs.Add((ushort)shaped.Codepoints[j]);
-                    whitespace.Add(cluster < logical.Length && logical[(int)cluster] < 0);
-                    points.Add(new SKPoint(shaped.Points[j].X + visualCluster * trackingAmount,
-                        shaped.Points[j].Y));
-                }
-                if (glyphs.Count == 0) continue;
-                using var builder = new SKTextBlobBuilder();
-                builder.AddPositionedRun(glyphs.ToArray(), font, points.ToArray());
-                using var blob = builder.Build();
+                var shaped = layout.Shape(line, trackingAmount);
+                var blobs = new List<SKTextBlob>();
+                using var outline = vectors is null ? null : new SKPath();
                 var x = TextX(line);
                 var y = baseline + i * lineHeight;
-                if (shadowPaint.Color.Alpha > 0)
-                    canvas.DrawText(blob, x + (float)title.ShadowX, y + (float)title.ShadowY, shadowPaint);
-                if (title.OutlineWidth > 0) canvas.DrawText(blob, x, y, outlinePaint);
-                canvas.DrawText(blob, x, y, textPaint);
-                if (vectors is not null)
+                try
                 {
-                    using var outline = new SKPath();
-                    for (var j = 0; j < glyphs.Count; j++)
+                    foreach (var run in shaped.Runs)
                     {
-                        if (whitespace[j]) continue;
-                        using var glyphPath = font.GetGlyphPath(glyphs[j]);
-                        if (glyphPath is null || glyphPath.IsEmpty)
-                        { vectors.Reject(); break; } // colour/bitmap-only glyph: use PNG
-                        outline.AddPath(glyphPath, x + points[j].X, y + points[j].Y);
+                        using var font = new SKFont(run.Face, textPaint.TextSize);
+                        var glyphs = new List<ushort>();
+                        var points = new List<SKPoint>();
+                        for (var j = 0; j < run.Glyphs.Length; j++)
+                        {
+                            var cluster = run.Clusters[j];
+                            if (cluster < 0 || cluster >= logical.Length ||
+                                title.TextUnit != MotionTextUnit.Whole &&
+                                logical[cluster] != title.TextUnitIndex) continue;
+                            glyphs.Add(run.Glyphs[j]);
+                            points.Add(run.Points[j]);
+                            if (outline is null || logical[cluster] < 0) continue;
+                            using var glyphPath = font.GetGlyphPath(run.Glyphs[j]);
+                            if (glyphPath is null || glyphPath.IsEmpty)
+                            { vectors!.Reject(); continue; }
+                            outline.AddPath(glyphPath, x + run.Points[j].X, y + run.Points[j].Y);
+                        }
+                        if (glyphs.Count == 0) continue;
+                        using var builder = new SKTextBlobBuilder();
+                        builder.AddPositionedRun(glyphs.ToArray(), font, points.ToArray());
+                        if (builder.Build() is { } blob) blobs.Add(blob);
                     }
                     if (shadowPaint.Color.Alpha > 0)
+                        foreach (var blob in blobs)
+                            canvas.DrawText(blob, x + (float)title.ShadowX, y + (float)title.ShadowY, shadowPaint);
+                    if (title.OutlineWidth > 0)
+                        foreach (var blob in blobs) canvas.DrawText(blob, x, y, outlinePaint);
+                    foreach (var blob in blobs) canvas.DrawText(blob, x, y, textPaint);
+                    if (outline is not null)
                     {
-                        using var shadow = new SKPath(outline);
-                        shadow.Offset((float)title.ShadowX, (float)title.ShadowY);
-                        vectors.Add(shadow, shadowPaint, canvas.TotalMatrix, (float)title.ShadowBlur);
+                        if (shadowPaint.Color.Alpha > 0)
+                        {
+                            using var shadow = new SKPath(outline);
+                            shadow.Offset((float)title.ShadowX, (float)title.ShadowY);
+                            vectors!.Add(shadow, shadowPaint, canvas.TotalMatrix, (float)title.ShadowBlur);
+                        }
+                        if (title.OutlineWidth > 0) vectors!.Add(outline, outlinePaint, canvas.TotalMatrix);
+                        vectors!.Add(outline, textPaint, canvas.TotalMatrix);
                     }
-                    if (title.OutlineWidth > 0) vectors.Add(outline, outlinePaint, canvas.TotalMatrix);
-                    vectors.Add(outline, textPaint, canvas.TotalMatrix);
                 }
+                finally { foreach (var blob in blobs) blob.Dispose(); }
             }
             return;
         }
@@ -724,7 +719,7 @@ internal static class GraphicOverlayService
         foreach (var paragraph in text.Replace("\r", "").Split('\n'))
         {
             var line = "";
-            foreach (var word in paragraph.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            foreach (var word in System.Text.RegularExpressions.Regex.Split(paragraph.Trim(), @"\s+").Where(w => w.Length != 0))
             {
                 var candidate = line.Length == 0 ? word : line + " " + word;
                 if (measure(candidate) <= maxWidth)
