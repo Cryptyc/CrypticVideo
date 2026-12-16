@@ -1717,6 +1717,23 @@ Check("high precision CPU flow preserves endpoints and reconstructs translated l
         "reverse chunk exceeds planned raster budget");
 });
 
+Check("optical preparation maps compatible YUV layouts without changing sampling", () =>
+{
+    foreach(var (input,expected) in new[]{
+        ("nv21","yuv420p"),("nv16","yuv422p"),("yuyv422","yuv422p"),
+        ("uyvy422","yuv422p"),("yvyu422","yuv422p"),("p016le","yuv420p16le"),
+        ("p210le","yuv422p10le"),("p216le","yuv422p16le"),
+        ("p410le","yuv444p10le"),("p416le","yuv444p16le")})
+        Expect(OpticalReversePreparation.PlanarStorageFormat(input)==expected,
+            "optical storage changes source depth or sampling: "+input);
+    try
+    {
+        OpticalReversePreparation.PlanarStorageFormat("rgba");
+        throw new InvalidOperationException("unsupported alpha was silently discarded");
+    }
+    catch(NotSupportedException) { }
+});
+
 Check("optical staging budget accounts for retained output and free disk", () =>
 {
     const long GiB=1024L*1024*1024;
