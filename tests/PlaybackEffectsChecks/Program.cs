@@ -1696,9 +1696,39 @@ Check("high precision CPU flow preserves endpoints and reconstructs translated l
     var cut=new HighPrecisionOpticalFlow.Pair(first,second,raster,CancellationToken.None);
     cut.Synthesize(.25,result,CancellationToken.None);
     Expect(result.SequenceEqual(first),"high precision flow blended across a hard cut");
+    // Constant luma must not hide an isoluminant chroma cut.
+    foreach(string format in new[]{"yuv444p10le","yuv420p10le","yuv422p12le"})
+    {
+        var chroma=HighPrecisionOpticalFlow.Raster.From(96,96,format);
+        int luma=chroma.Width*chroma.Height,peak=(1<<chroma.Bits)-1;
+        var a=new ushort[chroma.Samples];var b=new ushort[chroma.Samples];
+        var reconstructed=new ushort[chroma.Samples];
+        Array.Fill(a,(ushort)(peak/2));Array.Fill(b,(ushort)(peak/2));
+        Array.Fill(a,(ushort)(peak/8),luma,chroma.ChromaWidth*chroma.ChromaHeight);
+        Array.Fill(b,(ushort)(peak*7/8),luma,chroma.ChromaWidth*chroma.ChromaHeight);
+        var chromaCut=new HighPrecisionOpticalFlow.Pair(a,b,chroma,CancellationToken.None);
+        chromaCut.Synthesize(.25,reconstructed,CancellationToken.None);
+        Expect(reconstructed.SequenceEqual(a),"precision flow blended an isoluminant cut: "+format);
+        chromaCut.Synthesize(.75,reconstructed,CancellationToken.None);
+        Expect(reconstructed.SequenceEqual(b),"precision flow selected the wrong chroma cut endpoint: "+format);
+    }
     Expect(OpticalReversePreparation.ChunkFrames(3840,2160,8)>0 &&
         (long)(OpticalReversePreparation.ChunkFrames(3840,2160,8)+1)*3840*2160*8<=OpticalReversePreparation.ReverseMemoryBytes,
         "reverse chunk exceeds planned raster budget");
+});
+
+Check("optical staging budget accounts for retained output and free disk", () =>
+{
+    const long GiB=1024L*1024*1024;
+    Expect(OpticalReversePreparation.AvailableSpoolBudget(0,100*GiB)==64*GiB,
+        "global optical staging ceiling is missing");
+    Expect(OpticalReversePreparation.AvailableSpoolBudget(20*GiB,100*GiB)==44*GiB,
+        "retained staging bytes were ignored");
+    Expect(OpticalReversePreparation.AvailableSpoolBudget(20*GiB,2*GiB)==2*GiB-256L*1024*1024,
+        "physical disk reserve was ignored");
+    Expect(OpticalReversePreparation.AvailableSpoolBudget(64*GiB,100*GiB)==0 &&
+        OpticalReversePreparation.AvailableSpoolBudget(0,128L*1024*1024)==0,
+        "exhausted staging budget was accepted");
 });
 
 Check("tracking admission is retained until isolated worker retires", () =>
