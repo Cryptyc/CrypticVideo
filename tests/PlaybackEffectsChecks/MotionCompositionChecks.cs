@@ -447,11 +447,11 @@ internal static class MotionCompositionChecks
         finally { Environment.SetEnvironmentVariable(NativeMotionResidentPlan.OptInVariable, oldResident); }
         var shapeA = new MotionShape(Width: 200);
         var shapeB = new MotionShape(Width: 300);
-        var authored = new TitleGraphic(Text: "Title", Shapes: new[] { shapeA, shapeB },
+        var authoredTitle = new TitleGraphic(Text: "Title", Shapes: new[] { shapeA, shapeB },
             Composition: new MotionComposition(new LayeredMotionSettings(Stagger: 0,
                 Overrides: new[] { new MotionLayerOverride(0, X: 50), new MotionLayerOverride(2, Y: 60) }), 4, .2));
-        var reordered = MotionCompositionService.MigrateArtwork(authored,
-            authored with { Shapes = new[] { shapeB, shapeA } });
+        var reordered = MotionCompositionService.MigrateArtwork(authoredTitle,
+            authoredTitle with { Shapes = new[] { shapeB, shapeA } });
         Require(reordered.Composition!.Settings.Overrides!.Single(o=>o.X==50).Index==1 &&
             reordered.Composition.Settings.Overrides.Single(o=>o.Y==60).Index==2,
             "reordering shape transferred override to wrong artwork");

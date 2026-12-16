@@ -380,7 +380,7 @@ internal sealed class TitleMotionPanel : UserControl
         var velocity = new CheckBox { Content = "Velocity graph" };
         velocity.IsCheckedChanged += (_, _) => curve.ShowVelocity = velocity.IsChecked == true;
         var apply = new Button { Content = "Apply layer curves" };
-        var reset = new Button { Content = "Clear custom curves" };
+        var reset = new Button { Content = "Restore preset curves" };
         var cancel = new Button { Content = "Cancel" };
         var panel = new StackPanel { Spacing = 8, Margin = new Thickness(12) };
         panel.Children.Add(new TextBlock { Text = layer.Name + " · custom animation", FontWeight = FontWeight.SemiBold });

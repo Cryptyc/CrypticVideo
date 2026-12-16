@@ -170,6 +170,9 @@ internal static class MotionCompositionService
         if (after.Composition is not { } target) return after;
         var oldShapes = before.Shapes ?? Array.Empty<MotionShape>();
         var newShapes = (after.Shapes ?? Array.Empty<MotionShape>()).ToArray();
+        if (newShapes.Any(s => s is null) || oldShapes.Any(s => s is null) || after.Text is null ||
+            target.Settings is null || target.Settings.Overrides?.Any(o => o is null) == true)
+            throw new InvalidDataException("Invalid composition artwork edit.");
         var used = new HashSet<int>();
         var oldIds = oldShapes.Select((s,i) => s.LayerId ?? "legacy-" + i).ToArray();
         for (var i = 0; i < newShapes.Length; i++)
@@ -177,7 +180,15 @@ internal static class MotionCompositionService
             var shape = newShapes[i];
             var match = Enumerable.Range(0, oldShapes.Count).FirstOrDefault(j =>
                 !used.Contains(j) && (shape.LayerId is not null ? shape.LayerId == oldIds[j] :
-                    ReferenceEquals(shape, oldShapes[j]) || shape == oldShapes[j]), -1);
+                    ReferenceEquals(shape, oldShapes[j])), -1);
+            // Prefer object identity for duplicate legacy shapes. Structural
+            // matching is safe only when the old match is unambiguous.
+            if (match < 0 && shape.LayerId is null)
+            {
+                var equal = Enumerable.Range(0, oldShapes.Count)
+                    .Where(j => !used.Contains(j) && shape == oldShapes[j]).ToArray();
+                if (equal.Length == 1) match = equal[0];
+            }
             if (match < 0 && newShapes.Length == oldShapes.Count && !used.Contains(i) &&
                 shape.LayerId is null && !newShapes.Where((_,j) => j != i).Any(s =>
                     ReferenceEquals(s,oldShapes[i]) || s == oldShapes[i])) match = i;
@@ -226,7 +237,8 @@ internal static class MotionCompositionService
             !double.IsFinite(duration) || duration is < .5 or > 120 ||
              !double.IsFinite(fadeOut) || fadeOut < 0 ||
             graphic.Layout == TitleLayout.Caption || graphic.TextUnit != MotionTextUnit.Whole ||
-            graphic.SuppressText || graphic.SuppressPanel || graphic.HighlightWordIndex != -1)
+            graphic.SuppressText || graphic.SuppressPanel || graphic.HighlightWordIndex != -1 ||
+            graphic.Text is null)
             throw new InvalidDataException("Invalid layered composition. Use an ordinary non-caption title.");
         var ids = LayerIds(graphic, settings.Unit);
         if (ids.Length is < 1 or > MaxLayers || ids.Distinct().Count() != ids.Length ||

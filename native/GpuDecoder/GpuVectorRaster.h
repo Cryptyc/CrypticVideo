@@ -16,6 +16,9 @@
 #include <cstdint>
 #include <cstring>
 #include <cmath>
+#include <algorithm>
+#include <string>
+#include <cwchar>
 #include <stdexcept>
 
 namespace cvgraphics {
@@ -233,7 +236,7 @@ inline ComPtr<ID3D11Texture2D> Render(ID3D11Device* device,ID3D11DeviceContext* 
     const auto sx=float(w)/float(cw),sy=float(h)/float(ch);
     const auto transform=D2D1::Matrix3x2F::Scale(sx,sy);
     dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    dc->SetTarget(main.Get());dc->BeginDraw();dc->Clear(D2D1::ColorF(0,0.f));
+    dc->SetTarget(main.Get());dc->BeginDraw();dc->Clear(D2D1::ColorF(0u,0.f));
     Hr(dc->EndDraw(),"Clear vector target.");
     ComPtr<ID3D11Texture2D> shadowTexture;ComPtr<ID2D1Bitmap1> shadow;
     for(const auto& draw:draws) {
@@ -242,7 +245,7 @@ inline ComPtr<ID3D11Texture2D> Render(ID3D11Device* device,ID3D11DeviceContext* 
         if(draw.blur>0) {
             if(!shadow) {shadowTexture=Texture(device,w,h);shadow=Bitmap(dc.Get(),shadowTexture.Get());}
             dc->SetTarget(shadow.Get());dc->SetTransform(transform);
-            dc->BeginDraw();dc->Clear(D2D1::ColorF(0,0.f));
+            dc->BeginDraw();dc->Clear(D2D1::ColorF(0u,0.f));
             dc->FillGeometry(draw.geometry.Get(),brush.Get());
             Hr(dc->EndDraw(),"Draw vector shadow.");
             dc->SetTarget(main.Get());dc->SetTransform(D2D1::Matrix3x2F::Identity());
