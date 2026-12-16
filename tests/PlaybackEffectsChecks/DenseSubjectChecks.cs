@@ -13,6 +13,15 @@ internal static class DenseSubjectChecks
         var mask=new ClipMask("dense",ClipMaskShape.DenseSubject,Feather:0,DenseMatte:matte);
         if(!ClipMask.IsValid(mask,2)||ClipMask.IsValid(mask with {DenseMatte=new("garbage")},2))
             throw new InvalidOperationException("Dense mask validation");
+        if(DenseSubjectCodec.Valid(new(Convert.ToBase64String(new byte[8]))))
+            throw new InvalidOperationException("Invalid dense header accepted.");
+        var bound=matte with { MediaId="media",SourceStart=10,AnalyzedDuration=1 };
+        if(!DenseSubjectCodec.SourceCompatible(bound,"media",10,1,false,false,false) ||
+            DenseSubjectCodec.SourceCompatible(bound,"media",10.2,1,false,false,false) ||
+            DenseSubjectCodec.SourceCompatible(bound,"media",10,2,false,false,false) ||
+            DenseSubjectCodec.SourceCompatible(bound,"media",10,1,false,true,false) ||
+            DenseSubjectCodec.SourceCompatible(bound,"media",10,1,false,false,true))
+            throw new InvalidOperationException("Dense source mapping validation");
         var cropped=mask.Crop(.5,1);
         var raster=new SoftwareMaskRasterizer(new(new[]{cropped},0,8,false,320,new(4,4,SequenceFrameRate.Fps30,.5)));
         raster.BeginFrame(0);var row=new byte[4];raster.Row(0,row);

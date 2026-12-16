@@ -4,6 +4,11 @@ using System.Text.Json;
 using CrypticVideo.Models;
 using CrypticVideo.Services;
 
+if (SubjectInferenceWorker.IsMode(args))
+{
+    Environment.ExitCode=SubjectInferenceWorker.Run();
+    return;
+}
 if (NativeOpticalFlowTracker.IsMode(args))
 {
     Environment.ExitCode=NativeOpticalFlowTracker.Run();

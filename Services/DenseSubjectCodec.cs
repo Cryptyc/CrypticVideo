@@ -82,9 +82,30 @@ internal static class DenseSubjectCodec
     {
         if(!double.IsFinite(matte.Offset)||Math.Abs(matte.Offset)>86400)return false;
         try{_=Banks.GetValue(matte,Read);return true;}
-        catch(Exception ex) when(ex is IOException or FormatException or ArgumentException){return false;}
+        catch(Exception ex) when(ex is IOException or InvalidDataException or FormatException or ArgumentException){return false;}
     }
     internal static int Count(DenseSubjectMatte matte)=>Banks.GetValue(matte,Read).Entries.Length;
+    internal static double[] Times(DenseSubjectMatte matte)=>Banks.GetValue(matte,Read).Entries.Select(e=>e.Time).ToArray();
+    internal static bool SourceCompatible(DenseSubjectMatte matte,string media,double sourceIn,double duration,bool still,
+        bool remapped,bool stabilized)
+    {
+        if(remapped || stabilized || !Valid(matte))return false;
+        if(matte.MediaId is null || matte.SourceStart is null || matte.AnalyzedDuration is null)return false;
+        return matte.MediaId==media && double.IsFinite(matte.SourceStart.Value) &&
+            double.IsFinite(matte.AnalyzedDuration.Value) && matte.AnalyzedDuration.Value>0 &&
+            (still ? Math.Abs(sourceIn-matte.SourceStart.Value)<1e-6 :
+                Math.Abs(sourceIn-(matte.SourceStart.Value+matte.Offset))<1e-6 &&
+                matte.Offset>=-1e-6 && matte.Offset+duration<=matte.AnalyzedDuration.Value+1e-6);
+    }
+    internal static IEnumerable<double> ParityTimes(DenseSubjectMatte matte)
+    {
+        var entries=Banks.GetValue(matte,Read).Entries;
+        for(int i=0;i<entries.Length;i++)
+        {
+            yield return entries[i].Time-matte.Offset;
+            if(i>0)yield return (entries[i-1].Time+entries[i].Time)*.5-matte.Offset;
+        }
+    }
     internal sealed class Sampler
     {
         private readonly Entry[] _entries;

@@ -290,6 +290,17 @@ internal static class NativeGpuExportService
             foreach (var mask in clip.Effects.Masks??Array.Empty<ClipMask>())
             {
                 if (!mask.Enabled) continue;
+                if(mask.DenseMatte is { } matte)
+                {
+                    foreach(var at in DenseSubjectCodec.ParityTimes(matte))
+                    {
+                        double local=at-clip.MaskLocalStart;
+                        if(local>=0 && local<clip.Duration)Add(Frame(clip.Start+local));
+                    }
+                    if(samples.Count>MaximumParitySamples)
+                        throw new NotSupportedException("Dense matte animation exceeds native parity witness budget.");
+                    continue;
+                }
                 double shutter = mask.HasMotionBlur ? mask.MotionBlurSeconds / 2 : 0;
                 double first = clip.MaskLocalStart - shutter;
                 double last = clip.MaskLocalStart + clip.Duration + shutter;

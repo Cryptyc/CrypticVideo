@@ -35,14 +35,14 @@ internal static class SubjectModelCache
     }
 
     internal static T Use<T>(SubjectModelSettings identity,CancellationToken token,
-        Func<InferenceSession,CancellationToken,T> run) => WithGate(token,()=>{
+        Func<InferenceSession,CancellationToken,T> run,bool allowGpu=false) => WithGate(token,()=>{
         using var file=OpenModel(identity.Path);
         if(!Hash(file,token).Equals(identity.Sha256,StringComparison.OrdinalIgnoreCase))
         {
             Evict();
             throw new InvalidOperationException("The configured ONNX model changed. Select and validate it again.");
         }
-        using var gpu=OperatingSystem.IsWindows() && !_directMLFailed &&
+        using var gpu=allowGpu && OperatingSystem.IsWindows() && !_directMLFailed &&
             Environment.GetEnvironmentVariable("CRYPTICVIDEO_SUBJECT_CPU")!="1" && DirectMLBuild
             ?GpuWorkloadAdmission.Shared.TryAcquireTracking():null;
         using var linked=CancellationTokenSource.CreateLinkedTokenSource(token,gpu?.Preemption??CancellationToken.None);
@@ -58,7 +58,7 @@ internal static class SubjectModelCache
                 result=run(session,runToken);
                 runToken.ThrowIfCancellationRequested();
             }
-            catch(Exception ex) when(_usingDirectML && !token.IsCancellationRequested &&
+            catch(Exception ex) when(!allowGpu && _usingDirectML && !token.IsCancellationRequested &&
                 (ex is OnnxRuntimeException || ex is OperationCanceledException && linked.IsCancellationRequested))
             {
                 // Restart the entire pure inference batch: never mix partial GPU and CPU results.
@@ -83,7 +83,7 @@ internal static class SubjectModelCache
         }
     });
 
-    private static bool DirectMLBuild =>
+    internal static bool DirectMLBuild =>
 #if SUBJECT_DIRECTML
         true;
 #else

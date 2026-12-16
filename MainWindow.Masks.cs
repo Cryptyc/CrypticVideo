@@ -233,6 +233,8 @@ public partial class MainWindow
                 }
                 cancellation.Token.ThrowIfCancellationRequested();
                 if(!Current()) {SetStatus("Isolation discarded: clip or source changed.");return;}
+                if(mask.DenseMatte is { } bank)mask=mask with { DenseMatte=bank with {
+                    MediaId=clip.MediaId,SourceStart=sourceIn,AnalyzedDuration=duration } };
                 if(!ClipMask.IsValid(mask,duration)) throw new InvalidOperationException("Invalid AI contour.");
                 BeginEdit();
                 clip.Masks.Add(mask);

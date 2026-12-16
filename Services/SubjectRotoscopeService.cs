@@ -72,14 +72,16 @@ internal static class SubjectRotoscopeService
             }
             return fields;
         },lease.Token):null;
-        var result=await Task.Run(()=>SubjectModelCache.Use(model,lease.Token,(session,inferenceToken)=>{
+        var result=await Task.Run(()=>{
+            var inferenceToken=lease.Token;
+            var predictions=SubjectInferenceWorker.PredictBatch(model,frames,inferenceToken);
             var contours=new List<SubjectIsolationService.SubjectContour>(frames.Count);
             using var writer=new DenseSubjectCodec.Writer();
             for(int i=0;i<frames.Count;i++)
             {
                 inferenceToken.ThrowIfCancellationRequested();
                 progress?.Report($"AI segmentation {i+1}/{frames.Count}…");
-                var prediction=SubjectIsolationService.Predict(session,frames[i],inferenceToken);
+                var prediction=predictions[i];
                 if(dense)writer.Add(Time(indices[i]),DenseSubjectCodec.FromPrediction(prediction),
                     motion![i]);
                 else contours.Add(Refine(SubjectIsolationService.ExtractContours(prediction,inferenceToken),prediction));
@@ -89,7 +91,7 @@ internal static class SubjectRotoscopeService
                 Feather:0,DenseMatte:writer.Finish());
             if(!ClipMask.IsValid(mask,duration))throw new InvalidOperationException("Invalid dense AI matte.");
             return mask;
-        }),lease.Token);
+        },lease.Token);
         lease.Token.ThrowIfCancellationRequested();
         if(MaskGeometry.FileRevision(path)!=revision)throw new InvalidOperationException("AI source changed during analysis.");
         if(cache is not null && result.DenseMatte is { } matte)

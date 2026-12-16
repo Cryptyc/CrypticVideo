@@ -19,7 +19,7 @@ DirectML is admitted only when the shared GPU scheduler grants exclusive trackin
 ownership; CPU otherwise. GPU sessions are disposed before releasing admission;
 preemption or runtime provider failure restarts the pure batch on CPU. Model
 validation is CPU-only. CRYPTICVIDEO_SUBJECT_CPU=1 disables GPU selection.
-GPU admission is cooperative, not a hard VRAM cap or isolated process watchdog.
+DirectML inference now runs in a bounded child process with parent GPU admission, startup/frame deadlines, confirmed exit and CPU retry. VRAM is not hard capped.
 
 ## Qualification still required
 Run PlaybackEffectsChecks and actual Windows CPU/DirectML inference and preview/export
@@ -39,3 +39,5 @@ prefix/scrub results; dense geometry bypasses the analytic mask raster cache. Th
 is reused while active and released during idle trim. CPU temporal alpha reconstruction
 is intentionally unchanged. Native GPU warping and actual Windows pixel qualification
 remain outstanding. Managed and native smoke contracts were added but not executed here.
+
+Source-bound dense mattes reject incompatible timeline transactions (slip, extension, retime, stabilization); replacement removes old dense analysis. Native export witnesses include every matte anchor and midpoint or fall back when the parity budget is exceeded.

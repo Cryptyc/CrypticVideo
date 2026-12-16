@@ -27,7 +27,7 @@ internal static class SubjectAnalysisCache
             if(!DenseSubjectCodec.Valid(matte))throw new InvalidDataException("Invalid subject cache.");
             PersistentCacheBudget.Shared.Hit(path);return matte;
         }
-        catch(Exception ex) when(PersistentCacheBudget.Recoverable(ex))
+        catch(Exception ex) when(ex is InvalidDataException || PersistentCacheBudget.Recoverable(ex))
         {PersistentCacheBudget.Shared.Miss();return null;}
     }
     internal static async Task PublishAsync(string path,DenseSubjectMatte matte,Func<bool> current,CancellationToken token)

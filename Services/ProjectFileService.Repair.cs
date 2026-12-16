@@ -542,6 +542,7 @@ internal static partial class ProjectFileService
             var pinSeen=false;
             clip.Masks = clip.IsAudio ? new List<ClipMask>() : clip.Masks
                 .Where(mask => ClipMask.IsValid(mask, clip.Duration) && ids.Add(mask.Id))
+                .Where(mask=>mask.DenseMatte is null || (!clip.TimeRemap.Enabled && !clip.Stabilization.Enabled))
                 .Where(mask=>mask.Application!=MaskApplication.CornerPin ||
                     (!clip.IsAdjustmentLayer && !pinSeen && (pinSeen=true)))
                 .Take(ClipMask.MaxPerClip).ToList();
