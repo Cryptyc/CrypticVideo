@@ -54,7 +54,7 @@ internal static class NativeMotionHdrQualification
                     }
                     native.CaptureHdrSignalFrame(0,packed);
                     ConvertToYuv420(packed,yuv,width,height);
-                    if(!HdrScopeMath.PassesTenBitYuv420Parity(reference,yuv,width,height))
+                    if(!PassesSignalParity(reference,yuv,width,height))
                         throw new NotSupportedException($"Resident HDR signal failed independent parity at frame {frames[i]}.");
                 },timeout.Token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
@@ -62,7 +62,39 @@ internal static class NativeMotionHdrQualification
         }
         catch(OperationCanceledException) when(!token.IsCancellationRequested)
         { throw new TimeoutException("Resident HDR confidence proof exceeded its startup budget."); }
-        finally { try { File.Delete(script); } catch(IOException ex) { DiagnosticsLog.LogIgnored("HDR motion proof cleanup",ex); } }
+        finally
+        {
+            try { File.Delete(script); }
+            catch(IOException ex) { DiagnosticsLog.LogIgnored("HDR motion proof cleanup",ex); }
+            catch(UnauthorizedAccessException ex) { DiagnosticsLog.LogIgnored("HDR motion proof cleanup",ex); }
+        }
+    }
+
+    // A sparse title cannot be qualified merely because almost every
+    // pixel is black. In addition to the existing whole-frame policy,
+    // measure the union of non-black luma/non-neutral chroma samples.
+    internal static bool PassesSignalParity(ReadOnlySpan<byte> expected,ReadOnlySpan<byte> actual,int width,int height)
+    {
+        if(!HdrScopeMath.PassesTenBitYuv420Parity(expected,actual,width,height))return false;
+        int plane=checked(width*height*2),chroma=plane/4;
+        static bool ActivePlane(ReadOnlySpan<byte> a,ReadOnlySpan<byte> b,int neutral)
+        {
+            long count=0,error=0,large=0,severe=0;
+            for(int i=0;i<a.Length;i+=2)
+            {
+                int x=BinaryPrimitives.ReadUInt16LittleEndian(a.Slice(i,2));
+                int y=BinaryPrimitives.ReadUInt16LittleEndian(b.Slice(i,2));
+                if(Math.Abs(x-neutral)<=4 && Math.Abs(y-neutral)<=4)continue;
+                int delta=Math.Abs(x-y);
+                count++;error+=delta;
+                if(delta>16)large++;
+                if(delta>32)severe++;
+            }
+            return error<=4*count && large*20<=count && severe*100<=count;
+        }
+        return ActivePlane(expected[..plane],actual[..plane],64) &&
+            ActivePlane(expected.Slice(plane,chroma),actual.Slice(plane,chroma),512) &&
+            ActivePlane(expected[(plane+chroma)..],actual[(plane+chroma)..],512);
     }
 
     // DXGI R10G10B10A2 is full-range transfer encoded Rec.2020 RGB. Convert

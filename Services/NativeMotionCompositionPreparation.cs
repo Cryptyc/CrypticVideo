@@ -117,6 +117,24 @@ internal sealed class NativeMotionCompositionPreparation : IAsyncDisposable
             if(lease.PreparedGroups==0)await lease.DisposeAsync().ConfigureAwait(false);
             return lease;
         }
+        catch(OperationCanceledException)
+        {
+            await lease.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+        catch(Exception ex) when(ex is NotSupportedException or InvalidOperationException or
+            IOException or InvalidDataException or UnauthorizedAccessException or TimeoutException or
+            ArgumentException or System.ComponentModel.Win32Exception)
+        {
+            // Even an initial source lease or staging-directory failure is
+            // optional acceleration failure, not a failed software export.
+            await lease.DisposeAsync().ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            DiagnosticsLog.LogIgnored("Native motion preparation fallback",ex);
+            lease.PreparedGroups=0;
+            lease.Sequence=sequence;
+            return lease;
+        }
         catch { await lease.DisposeAsync().ConfigureAwait(false); throw; }
     }
 

@@ -543,6 +543,18 @@ internal static class MotionCompositionChecks
             Require(Enumerable.Range(0,4).All(i=>Math.Abs(Code(i*2)-y)<=1) &&
                 Math.Abs(Code(8)-u)<=1 && Math.Abs(Code(10)-v)<=1,"HDR packed signal conversion mismatch");
         }
+        // A nearly all-black frame must not hide one missing bright glyph.
+        const int sparseWidth=128,sparseHeight=128;
+        var sparsePacked=new byte[sparseWidth*sparseHeight*4];
+        var sparseActual=new byte[sparseWidth*sparseHeight*3];
+        NativeMotionHdrQualification.ConvertToYuv420(sparsePacked,sparseActual,sparseWidth,sparseHeight);
+        var sparseExpected=sparseActual.ToArray();
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(sparseExpected.AsSpan(100,2),940);
+        Require(HdrScopeMath.PassesTenBitYuv420Parity(sparseExpected,sparseActual,sparseWidth,sparseHeight) &&
+            !NativeMotionHdrQualification.PassesSignalParity(sparseExpected,sparseActual,sparseWidth,sparseHeight),
+            "HDR proof diluted a missing glyph over black canvas");
+        Require(NativeMotionHdrQualification.PassesSignalParity(sparseExpected,sparseExpected,sparseWidth,sparseHeight),
+            "HDR proof rejected identical sparse artwork");
         // A child entrance lasting 1s is retained from source .6s to .9s.
         // Its witness must lie in the retained interval, not at .5s.
         var witnessParent=snapshot.Clips.Single();

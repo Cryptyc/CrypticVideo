@@ -130,3 +130,5 @@ reference blobs. They require Windows Arial and Nirmala UI and ICU, and do
 not silently treat missing fonts as conformance. This checks the application
 layout wrapper, not an independent implementation of HarfBuzz itself or the
 full Unicode conformance corpus.
+
+Follow-up review hardening: source-lease failures before staging fall back to the unchanged software graph. HDR proof additionally evaluates the union of active luma/chroma samples, preventing sparse artwork errors from being diluted over a black canvas. A standalone Linux FFmpeg 7.1.5 zscale check of seven uniform Rec.2020 RGB patches matched the new conversion formula exactly; this is not a Windows GPU test.
