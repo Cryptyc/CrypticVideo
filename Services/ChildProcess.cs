@@ -405,7 +405,6 @@ internal sealed class ChildProcess : IDisposable, IAsyncDisposable
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool GetProcessIoCounters(IntPtr process, out IoCounters counters); 
     }
-    }
 
     /// <summary>Drain a stream completely, keeping only its last <paramref name="limit"/> characters.</summary>
     public static async Task<string> ReadTailAsync(StreamReader reader, int limit)
