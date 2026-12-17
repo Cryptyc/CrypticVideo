@@ -135,7 +135,7 @@ public partial class MainWindow
         var all=new Button{Content="Select all"};
         var none=new Button{Content="Select none"};
         var matches=new Button{Content="Keep transcript matches"};
-        var create=new Button{Content="Create rough-cut sequence from selected ranges"};
+        var create=new Button{Content="Create rough-cut sequence from selected ranges",IsEnabled=false};
         var abort=new Button{Content="Cancel analysis",IsEnabled=false};
         selectionRow.Children.Add(all);selectionRow.Children.Add(none);
         selectionRow.Children.Add(matches);selectionRow.Children.Add(abort);
@@ -152,6 +152,7 @@ public partial class MainWindow
 
         var current=new List<(SmartEditRange Range,CheckBox Choice)>();
         var busyFlag=false;
+        var picking=false;
         bool Stale() => closed || _closing || _loadingProject || !ReferenceEquals(originProject,_project) ||
             _project.FrameRate!=originalFps || !ReferenceEquals(media.SourceSettings,originalSettings) ||
             !originalStamp.Value.Matches(media.FilePath) ||
@@ -217,7 +218,7 @@ public partial class MainWindow
 
         async Task<bool> AnalyzeAsync(Func<CancellationToken,Task<IReadOnlyList<SmartEditRange>>> job)
         {
-            if(busyFlag || Stale()) { status.Text="Source changed. Reopen the workspace."; return false; }
+            if(busyFlag || picking || Stale()) { status.Text="Source changed. Reopen the workspace."; return false; }
             busyFlag=true;
             import.IsEnabled=false;transcribe.IsEnabled=false;
             scenes.IsEnabled=false;silence.IsEnabled=false;
@@ -305,7 +306,7 @@ public partial class MainWindow
         });
         reframe.Click+=async(_,_) =>
         {
-            if(busyFlag || Stale() || SelectedClip()?.Id!=sourceId)
+            if(busyFlag || picking || Stale() || SelectedClip()?.Id!=sourceId)
             { status.Text="Select the original video clip before reframing."; return; }
             window.Close();
             await AutoReframeSelectedClipAsync();
@@ -328,7 +329,8 @@ public partial class MainWindow
         });
         import.Click+=async(_,_)=>
         {
-            if(busyFlag)return;
+            if(busyFlag || picking || Stale())return;
+            picking=true;
             try
             {
                 var files=await StorageProvider.OpenFilePickerAsync(
@@ -358,13 +360,18 @@ public partial class MainWindow
                 DiagnosticsLog.Write("Transcript import failed",ex);
                 status.Text="Transcript import failed: "+ex.Message;
             }
+            finally { picking=false; }
         };
         transcribe.Click+=async(_,_)=>
         {
+            if(busyFlag || picking || Stale())return;
             if(!media.HasAudio)
             {
                 status.Text="The source has no audio track.";return;
             }
+            picking=true;
+            try
+            {
             var exe=await StorageProvider.OpenFilePickerAsync(
                 new FilePickerOpenOptions
                 {
@@ -389,6 +396,7 @@ public partial class MainWindow
                 });
             var model=models.FirstOrDefault()?.TryGetLocalPath();
             if(model is null)return;
+            picking=false;
             await AnalyzeAsync(async token=>
             {
                 var p=new Progress<string>(message=>status.Text=message);
@@ -396,12 +404,15 @@ public partial class MainWindow
                     analysisClip,media,tool,model,p,token);
                 return SmartEditingService.Transcript(cues,selected.Duration);
             });
+            }
+            catch(Exception ex) { status.Text="Transcription setup failed: "+ex.Message; }
+            finally { picking=false; }
         };
         void CreateRoughCut(bool allRanges)
         {
             try
             {
-                if(busyFlag || !create.IsEnabled || Stale())
+                if(busyFlag || picking || !create.IsEnabled || Stale())
                     throw new InvalidOperationException(
                         "Analysis is running or source sequence changed.");
                 var selectedRanges=current.Where(x=>allRanges ||
