@@ -1,19 +1,41 @@
 # PR 17 — AI-assisted editing
 
-Open Edit > AI-Assisted Editing with an ordinary online timeline clip selected. Existing Professional Transcript Editing and Intelligent Media Search supply the analyses; this workflow does not install models or overwrite transcripts.
+The editor uses existing local, opt-in transcription, voice activity detection, media search and subject inference components. No new network service, model installer or credential store is introduced.
 
-- Use saved / indexed transcript: select all passages or search by text and exact anonymous speaker label. Authored transcripts take precedence over generated indexes. Mixed-speaker passages use explicit aligned word bounds where available; no identity recognition is performed.
-- Suggest neural speech cut: requires complete aligned speech analysis for the selected source interval. Retains VAD and transcript evidence, with configurable handles. Review before creating the new sequence. Non-speech is not necessarily silence.
-- Detect silence and Suggest speech rough cut retain the level-based fallback, now requiring explicit creation rather than automatically creating a sequence.
-- Find matching footage: enter a visual query and choose a window length. Uses existing visual index for the selected recording; configure CLIP in Intelligent Media Search or uncheck semantic search for cached tag matching. Ranked, non-overlapping sampled windows are presented chronologically, up to 30. Samples are approximate and can miss subjects. This is single-source footage selection, not a multi-source automated montage.
-- Track and reframe source clip opens the existing subject tracking workflow on the selected source clip. Reframing edits the original clip, unlike rough cuts; undo is available. It follows a mask or frame centre rather than detecting subjects automatically and does not compensate clip rotation.
+## Selected source clip
 
-Rough-cut creation retains the original sequence and media. Source replacement, source settings changes, recording changes, active sequence changes and frame rate changes invalidate suggestions. More than 500 ranges blocks creation rather than silently dropping the tail. Unsupported nested, multicam, still and time-remapped sources are excluded.
+Open Edit > AI-Assisted Editing with an ordinary online timeline clip selected.
+
+- Use saved / indexed transcript: select all passages or search by text and exact anonymous speaker label. Authored transcripts take precedence over generated indexes. Mixed-speaker passages use explicit aligned word bounds where available.
+- Suggest neural speech cut: requires complete aligned speech analysis for the selected source interval. Retains VAD and transcript evidence, with configurable handles. Non-speech is not necessarily silence.
+- Detect silence and Suggest speech rough cut retain the level-based fallback. Review and explicitly create a sequence.
+- Find matching footage: enter a visual query and choose a window length. Uses the existing visual index for the selected recording; configure CLIP in Intelligent Media Search or uncheck semantic search for cached tag matching. Ranked non-overlapping sampled windows are presented chronologically, up to 30.
+- Track and reframe source clip follows an existing mask or frame-centre anchor.
+- Detect subject and reframe uses a locally configured U²-Net ONNX model (or prompts for a trusted model) to identify the dominant foreground component at the current playhead, finds an interior anchor excluding holes, then tracks it forwards and backwards. No mask is added to the clip. This is foreground saliency, not person recognition; tracking loss can hold the last known location and rotation is not compensated. Split difficult multi-shot recordings into individual shots. Both reframe actions change the original clip and support undo.
+
+Rough-cut creation retains the original sequence and media. Source replacement, source settings changes, recording changes, active sequence changes and frame-rate changes invalidate suggestions. More than 500 ranges blocks creation rather than silently dropping the tail. Nested, multicam, still and time-remapped sources are excluded.
+
+## Project montage
+
+Open Edit > AI-Assisted Project Montage without needing a selected clip. Index video assets in Intelligent Media Search beforehand. Enter a visual query, shot length (0.25–30 seconds), and maximum total duration (up to 1800 seconds); optionally use the configured local CLIP model. Candidate search limits each recording to 12 hits and the global set to 500 hits. Text and embedding evidence are calibrated and repeated sources and nearby shots are discounted. The planner selects frame-aligned, non-overlapping source windows, capped at 100 shots and the requested duration. It may produce a shorter montage if indexed material is insufficient.
+
+Review the proposed order, remove unwanted shots, move shots up or down, and explicitly create an independent sequence. Optional source audio creates aligned linked audio clips; otherwise embedded audio is suppressed. The sequence uses the active canvas and frame rate with default tracks and clean source footage, not effects from existing timeline instances. Source identity is rechecked at publication. Project count and serialized size are checked on a detached model before publishing, and creation marks the project dirty. Original sequences and media remain untouched.
+
+Visual sampling is approximate; no guarantee of comprehensive subject coverage or narrative continuity. This is query-driven montage construction, not generative script-to-video editing.
 
 ## Qualification
 
-Run on Windows: `dotnet run --project tests/PlaybackEffectsChecks -p:BundleFFmpeg=false`. Added checks cover clipped source coordinates, mixed-speaker timing, incomplete VAD coverage, transcript evidence, ranking and overlap suppression. Build and runtime results have not been verified in this environment.
+Run on Windows:
 
-Manually qualify: trimmed two-speaker recording; partial VAD rejection; stale source replacement; cancellation and overlapping file pickers; actual CLIP model and cached tags; no-hit and over-limit selections; linked A/V rough cut and export; tracking a masked subject in a portrait sequence, existing animated positions, source replacement during tracking and undo. Confirm model inference and playback responsiveness with representative footage.
+    dotnet run --project tests/PlaybackEffectsChecks -p:BundleFFmpeg=false
 
-Remaining scope: project-wide multi-source montage planning, automatic subject discovery/reframe without a user anchor, comprehensive integration/runtime qualification, and broader semantic ranking improvements.
+Registered checks cover trimmed source coordinates, mixed-speaker timing, VAD coverage, transcript evidence, ranking, overlap suppression, multi-source diversity, exact frame budgets, original timeline preservation, linked audio alignment, stale recordings, foreground anchor geometry and deterministic 480-candidate planning. They have not been executed in this environment.
+
+Manual qualification:
+- Trimmed two-speaker recording, partial VAD rejection, cancelled analysis and overlapping file pickers.
+- Actual CLIP inference, cached tags, stale index, no-hit and over-limit selections.
+- Montage from several videos at fractional frame rates; reordering, deletion, optional linked audio, save/reopen, export and preservation of the original sequence.
+- Automatic reframing with the trusted model on a moving subject in a portrait sequence; multi-subject, occluded or lost tracks, existing animated positions, source replacement during tracking, and undo.
+- Realistic footage playback responsiveness, cancellation and resource admission.
+
+Windows build, runtime, actual model inference and performance qualification are outstanding. No CI workflow is added.
