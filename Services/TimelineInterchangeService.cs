@@ -668,7 +668,8 @@ internal static partial class TimelineInterchangeService
         double VideoFadeIn = 0,
         AudioTransitionKind AudioTransition = AudioTransitionKind.None,
         double AudioFadeIn = 0, double Opacity = 1, double VolumeDb = 0,
-        bool? SuppressEmbeddedAudio = null);
+        bool? SuppressEmbeddedAudio = null, double Zoom = 1, double Rotation = 0,
+        double XHeightFraction = 0, double YHeightFraction = 0);
 
     internal sealed record MediaNeed(string Path, bool OnVideo, bool OnAudio,
         double RequiredSeconds, double? SourceTimecodeSeconds = null);
@@ -1288,6 +1289,7 @@ internal static partial class TimelineInterchangeService
                 }
             }
 
+            var space = _settings.FitWithin(FfmpegMediaService.PreviewWidth, FfmpegMediaService.PreviewHeight);
             var clip = new TimelineClip
             {
                 Name = ClipName(item.Name), MediaId = asset.Id, TrackIndex = track,
@@ -1301,6 +1303,10 @@ internal static partial class TimelineInterchangeService
                 // clip's own soundtrack would otherwise play twice.
                 SuppressEmbeddedAudio = !audioTrack && (item.SuppressEmbeddedAudio ?? hasAudioClips),
                 Opacity = audioTrack ? 1 : item.Opacity,
+                Zoom = audioTrack ? 1 : item.Zoom,
+                RotationDegrees = audioTrack ? 0 : item.Rotation,
+                PositionX = audioTrack ? 0 : item.XHeightFraction * space.Height,
+                PositionY = audioTrack ? 0 : item.YHeightFraction * space.Height,
                 VolumeDb = audioTrack ? item.VolumeDb : 0,
                 Fit = audioTrack ? CanvasFit.Fit : EditorProject.DefaultCanvasFit(asset, _settings)
             };

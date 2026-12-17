@@ -18,10 +18,10 @@ internal static partial class TimelineInterchangeService
             if (clip.Keyframes.Count > 0)
                 warnings.Add("{0} clip(s) use animated parameters/keyframes not " +
                     "translated to native " + format + " animation.");
-            if (Math.Abs(clip.RotationDegrees) > 1e-6 ||
+            if ((format != "FCPXML" && (Math.Abs(clip.RotationDegrees) > 1e-6 ||
                 Math.Abs(clip.Zoom - 1) > 1e-6 ||
                 Math.Abs(clip.PositionX) > 1e-6 ||
-                Math.Abs(clip.PositionY) > 1e-6 ||
+                Math.Abs(clip.PositionY) > 1e-6)) ||
                 clip.Fit != CanvasFit.Fit)
                 warnings.Add("{0} clip(s) have transforms or framing not " +
                     "translated to native " + format + " controls.");

@@ -15,6 +15,7 @@ internal static partial class TimelineInterchangeService
         var warnings = new Warnings();
         var settings = sequence.Settings;
         var rate = settings.FrameRate;
+        var space = settings.FitWithin(FfmpegMediaService.PreviewWidth, FfmpegMediaService.PreviewHeight);
         string Time(long frames) => FormattableString.Invariant(
             $"{checked(frames * (long)rate.Denominator)}/{rate.Numerator}s");
         long Frame(double seconds) => SequenceTimecode.FrameAt(seconds, rate);
@@ -90,6 +91,12 @@ internal static partial class TimelineInterchangeService
                             new XElement("timept", new XAttribute("time", Time(source)), new XAttribute("value", Time(first)), new XAttribute("interp", "linear")),
                             new XElement("timept", new XAttribute("time", Time(source + frames)), new XAttribute("value", Time(last)), new XAttribute("interp", "linear"))));
                     }
+                    if (!audio && (Math.Abs(clip.Zoom - 1) > 1e-6 || Math.Abs(clip.RotationDegrees) > 1e-6 ||
+                        Math.Abs(clip.PositionX) > 1e-6 || Math.Abs(clip.PositionY) > 1e-6))
+                        outputClip.Add(new XElement("adjust-transform",
+                            new XAttribute("position", FormattableString.Invariant($"{100 * clip.PositionX / space.Height:R} {-100 * clip.PositionY / space.Height:R}")),
+                            new XAttribute("scale", FormattableString.Invariant($"{clip.Zoom:R} {clip.Zoom:R}")),
+                            new XAttribute("rotation", (-clip.RotationDegrees).ToString("R", CultureInfo.InvariantCulture))));
                     if (!audio && clip.BlendMode == ClipBlendMode.Normal && Math.Abs(clip.Opacity - 1) > 1e-6)
                         outputClip.Add(new XElement("adjust-blend", new XAttribute("amount", Math.Clamp(clip.Opacity, 0, 1).ToString("R", CultureInfo.InvariantCulture))));
                     if (audio && Math.Abs(clip.VolumeDb) > 1e-6)
@@ -235,7 +242,7 @@ internal static partial class TimelineInterchangeService
                 }
                 if (kind is not ("asset-clip" or "gap"))
                 {
-                    if (kind is not ("note" or "metadata" or "adjust-blend" or "adjust-volume" or "timeMap"))
+                    if (kind is not ("note" or "metadata" or "adjust-blend" or "adjust-volume" or "timeMap" or "adjust-transform"))
                         warnings.Add("{0} unsupported FCPXML element(s), including transitions/effects or compound clips, require manual conform.");
                     continue;
                 }
@@ -280,12 +287,14 @@ internal static partial class TimelineInterchangeService
                     {
                         var (mappedStart, speed, freeze) = ReadFcpTimeMap(node.Element("timeMap"), source,
                             duration.Value, assetStart, warnings);
+                        var transform = ReadFcpTransform(node.Element("adjust-transform"), warnings);
                         var item = new ItemPlan((string?)node.Attribute("name") ?? Path.GetFileName(path),
                             position, duration.Value, mappedStart, path, null, speed, freeze,
                             assetStart, FcpSeconds((string?)resource.Attribute("duration")),
                             Opacity: StaticAdjustment(node.Element("adjust-blend"), 1, 0, 1, warnings),
                             VolumeDb: StaticAdjustment(node.Element("adjust-volume"), 0, -96, 24, warnings),
-                            SuppressEmbeddedAudio: true);
+                            SuppressEmbeddedAudio: true, Zoom: transform.Zoom, Rotation: transform.Rotation,
+                            XHeightFraction: transform.X, YHeightFraction: transform.Y);
                         var enable = (string?)node.Attribute("srcEnable") ?? "all";
                         bool picture = enable != "audio" && (string?)resource.Attribute("hasVideo") != "0";
                         bool sound = enable != "video" && (string?)resource.Attribute("hasAudio") == "1";
@@ -334,6 +343,34 @@ internal static partial class TimelineInterchangeService
         }
         warnings.Add("{0} nonlinear or invalid FCPXML retime(s) imported as unretimed reference edits.");
         return (start, 1, false);
+    }
+
+    private static (double Zoom, double Rotation, double X, double Y) ReadFcpTransform(
+        XElement? element, Warnings warnings)
+    {
+        if (element is null) return (1, 0, 0, 0);
+        static double? Scalar(string? value) =>
+            double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var n) &&
+            double.IsFinite(n) ? n : null;
+        static (double X, double Y)? Pair(string value)
+        {
+            var fields = value.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            return fields.Length == 2 && Scalar(fields[0]) is { } x &&
+                Scalar(fields[1]) is { } y ? (x, y) : null;
+        }
+        var scale = Pair((string?)element.Attribute("scale") ?? "1 1");
+        var position = Pair((string?)element.Attribute("position") ?? "0 0");
+        var anchor = Pair((string?)element.Attribute("anchor") ?? "0 0");
+        var rotation = Scalar((string?)element.Attribute("rotation") ?? "0");
+        if (element.HasElements || scale is not { } s || position is not { } p ||
+            anchor is not { } a || rotation is not { } r || Math.Abs(s.X - s.Y) > 1e-6 ||
+            Math.Abs(a.X) > 1e-6 || Math.Abs(a.Y) > 1e-6 || s.X is < .25 or > 4 ||
+            Math.Abs(p.X) > 400 || Math.Abs(p.Y) > 400 || Math.Abs(r) > 360)
+        {
+            warnings.Add("{0} animated, asymmetric or unsupported FCPXML transform(s) need recreation.");
+            return (1, 0, 0, 0);
+        }
+        return (s.X, -r, p.X / 100, -p.Y / 100);
     }
 
     private static double StaticAdjustment(XElement? element, double fallback, double min,

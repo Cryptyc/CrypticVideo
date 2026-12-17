@@ -6365,7 +6365,7 @@ Check("FCPXML external connected clip coordinates and loss warnings", () =>
         </resources><event><project name="External"><sequence format="f" tcStart="3600s">
           <spine><asset-clip ref="a" offset="3602s" start="104s" duration="8s">
             <asset-clip ref="a" lane="1" offset="106s" start="110s" duration="2s" srcEnable="video">
-              <adjust-transform/>
+              <adjust-transform scale="1 2"/>
             </asset-clip><marker start="107s" value="Review"/>
           </asset-clip></spine>
         </sequence></project></event></fcpxml>
@@ -6389,6 +6389,7 @@ Check("FCPXML static adjustments, linear time map and silent video", () =>
           <asset-clip ref="a" start="104s" duration="4s" srcEnable="video">
             <timeMap><timept time="104s" value="110s" interp="linear"/>
             <timept time="108s" value="118s" interp="linear"/></timeMap>
+            <adjust-transform position="25 -10" scale="1.5 1.5" rotation="-30"/>
             <adjust-blend amount="0.5"/>
           </asset-clip>
         </spine></sequence></project></event></fcpxml>
@@ -6397,6 +6398,8 @@ Check("FCPXML static adjustments, linear time map and silent video", () =>
     var item = plan.Root.Video.Single().Items.Single();
     Expect(item.Speed == 2 && item.SourceStart == 110 && item.Opacity == .5,
         "FCPXML adjustment or linear speed conversion");
+    Expect(item.Zoom == 1.5 && item.Rotation == 30 && item.XHeightFraction == .25 && item.YHeightFraction == .1,
+        "FCPXML transform coordinate conversion");
     Expect(item.SuppressEmbeddedAudio == true && plan.Root.Audio.Count == 0,
         "Video-only FCPXML must not restore embedded audio");
 });
@@ -6438,6 +6441,50 @@ Check("Offline conform refuses ambiguous or insufficient media", () =>
         Expect(!AafInterchangeBridge.IsAaf(path), "Text incorrectly recognized as binary AAF");
     }
     finally { Directory.Delete(root, recursive: true); }
+});
+
+Check("Portable cuts round-trip at every standard frame rate", () =>
+{
+    foreach (var rate in SequenceFrameRate.Standard)
+    {
+        var project = new EditorProject();
+        var sequence = project.ActiveSequence;
+        sequence.Settings = SequenceSettings.Default with { FrameRate = rate, DropFrame = rate.SupportsDropFrame };
+        var asset = new MediaAsset
+        {
+            FilePath = Path.Combine(Path.GetTempPath(), "portable camera #1.mov"),
+            DurationSeconds = 1000, HasVideo = true
+        };
+        project.Media.Add(asset);
+        sequence.Clips.Add(new TimelineClip
+        {
+            Name = "Cut", TrackIndex = sequence.VideoTrackCount - 1, MediaId = asset.Id,
+            Start = SequenceTimecode.SecondsAt(10003, rate),
+            Duration = SequenceTimecode.SecondsAt(101, rate),
+            SourceIn = SequenceTimecode.SecondsAt(7001, rate)
+        });
+        var xml = TimelineInterchangeService.ExportFcp7Xml(project, sequence);
+        var fcp = TimelineInterchangeService.ExportFcpxml(project, sequence);
+        var otio = TimelineInterchangeService.ExportOtio(project, sequence);
+        var edl = TimelineInterchangeService.ExportEdl(project, sequence);
+        var plans = new[] {
+            TimelineInterchangeService.ParseFcp7Xml(xml.Text, Path.GetTempPath(), SequenceSettings.Default),
+            TimelineInterchangeService.ParseFcpxml(fcp.Text, Path.GetTempPath(), SequenceSettings.Default),
+            TimelineInterchangeService.ParseOtio(otio.Text, Path.GetTempPath()),
+            TimelineInterchangeService.ParseEdl(edl.Text, Path.GetTempPath(), SequenceSettings.Default)
+        };
+        for (int i = 0; i < plans.Length; i++)
+        {
+            var plan = plans[i];
+            var clip = plan.Root.Video.SelectMany(t => t.Items).Single();
+            Expect(plan.FrameRate == rate, $"Format {i} lost frame rate {rate}");
+            // EDL deliberately rebases the first record event to zero.
+            Expect(SequenceTimecode.FrameAt(clip.Start, rate) == (i == 3 ? 0 : 10003) &&
+                SequenceTimecode.FrameAt(clip.Duration, rate) == 101 &&
+                SequenceTimecode.FrameAt(clip.SourceStart, rate) == 7001,
+                $"Format {i} drifted at {rate}");
+        }
+    }
 });
 
 Check("FCP7 XML round-trip retains rational fps, tracks and dissolves", () =>
