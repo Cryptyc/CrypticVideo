@@ -266,6 +266,68 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("project montage diversifies sources, obeys frame budget and preserves original sequence", () =>
+{
+    var pathA = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".mp4");
+    var pathB = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".mp4");
+    try
+    {
+        File.WriteAllBytes(pathA, new byte[] { 1, 2, 3 });
+        File.WriteAllBytes(pathB, new byte[] { 4, 5, 6 });
+        var project = new EditorProject();
+        var a = new MediaAsset { FilePath = pathA, DurationSeconds = 20, HasVideo = true, HasAudio = true };
+        var b = new MediaAsset { FilePath = pathB, DurationSeconds = 20, HasVideo = true };
+        project.Media.Add(a); project.Media.Add(b);
+        var original = project.ActiveSequence;
+        var stampA = MediaSourceFileStamp.CapturePersistent(pathA);
+        var stampB = MediaSourceFileStamp.CapturePersistent(pathB);
+        var hits = new[]
+        {
+            new IntelligentMediaSearch.Hit(a, 3, "visual", "first", 2, stampA),
+            new IntelligentMediaSearch.Hit(a, 3.1, "visual", "overlap", 1.95, stampA),
+            new IntelligentMediaSearch.Hit(a, 10, "visual", "repeat", 1.9, stampA),
+            new IntelligentMediaSearch.Hit(b, 5, "visual", "diverse", 1.7, stampB),
+            new IntelligentMediaSearch.Hit(b, 19.9, "visual", "end", .5, stampB)
+        };
+        var fps = project.FrameRate;
+        var shots = AssistedMontageService.Plan(hits, fps, 3, 10, 7);
+        Expect(shots.Length == 3 && shots[0].Asset == a && shots[1].Asset == b, "source diversity");
+        Expect(shots.Sum(s => s.FrameCount) <= 7 * fps + 1e-7, "frame budget");
+        Expect(shots.All(s => s.FirstFrame + s.FrameCount <= 20 * fps + 1e-7), "source bounds");
+        var assembled = AssistedMontageService.Assemble(project, project.SequenceSettings, shots, true, "Montage");
+        Expect(project.ActiveSequence == original && original.Clips.Count == 0, "original timeline mutated");
+        var video = assembled.Clips.Where(c => !c.IsAudio).ToArray();
+        Expect(video.Length == 3 && video.All(c => c.SuppressEmbeddedAudio), "video audio policy");
+        Near(video[1].Start, video[0].Duration, "contiguous shots");
+        var linked = assembled.Clips.Single(c => c.IsAudio && c.LinkGroupId == video[0].LinkGroupId);
+        Near(linked.SourceIn, video[0].SourceIn, "linked source timing");
+        int count = project.Sequences.Count;
+        File.AppendAllText(pathA, "changed");
+        bool rejected = false;
+        try { AssistedMontageService.Assemble(project, project.SequenceSettings, shots, false, "Stale"); }
+        catch (InvalidOperationException) { rejected = true; }
+        Expect(rejected && project.Sequences.Count == count, "stale plan published");
+    }
+    finally { File.Delete(pathA); File.Delete(pathB); }
+});
+
+Check("automatic foreground anchor favours the largest component and avoids holes", () =>
+{
+    var contour = new SubjectIsolationService.SubjectContour(new MaskVertex[]
+    {
+        new(.1,.1), new(.7,.1), new(.7,.7), new(.1,.7),
+        new(.3,.3), new(.3,.5), new(.5,.5), new(.5,.3),
+        new(.8,.8), new(.9,.8), new(.9,.9), new(.8,.9)
+    }, new[] { 4, 4, 4 });
+    var anchor = AutomaticReframePlanning.Anchor(contour);
+    Expect(anchor.X > .1 && anchor.X < .7 && anchor.Y > .1 && anchor.Y < .7, "wrong foreground component");
+    Expect(!(anchor.X > .3 && anchor.X < .5 && anchor.Y > .3 && anchor.Y < .5), "anchor inside hole");
+    bool rejected = false;
+    try { AutomaticReframePlanning.Anchor(new(Array.Empty<MaskVertex>(), Array.Empty<int>())); }
+    catch (InvalidOperationException) { rejected = true; }
+    Expect(rejected, "empty foreground accepted");
+});
+
 Check("assisted editing projects speaker and VAD evidence into trimmed clips", () =>
 {
     var transcript = new SourceTranscript("recording", new[]
