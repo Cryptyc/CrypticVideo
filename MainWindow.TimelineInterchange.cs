@@ -216,6 +216,8 @@ public partial class MainWindow
                 if (_closing || !ReferenceEquals(_project, project)) return;
                 var existing = TimelineInterchangeService.UniquePathMatch(project.Media.Where(a =>
                     SameFile(a.FilePath, need.Path) || SameFile(a.OriginalFilePath, need.Path)));
+                if (TimelineInterchangeService.HasConflictingDeclaredOrigins(need, rate))
+                    throw new InvalidDataException($"Conflicting source timecode origins for {need.Path}. Resolve the source references before importing.");
                 var unresolved = need.Requirements?.Any(r => r.UnresolvedTimecode) == true;
                 if (unresolved && need.Requirements?.Any(r => !r.UnresolvedTimecode) == true)
                     throw new InvalidDataException("Cannot mix unresolved EDL timecode and file-relative edits for the same source.");
@@ -229,13 +231,11 @@ public partial class MainWindow
                 // Don't silently choose a different recording if an online
                 // exact-path match has inadequate source length or streams.
                 if (existing is { IsMissing: false })
-                    throw new InvalidDataException($"Existing media cannot cover the imported edits: {need.Path}. Relink or repair the source first.");
+                    throw new InvalidDataException($"Existing media has incompatible streams, source timecode or range: {need.Path}. Relink or repair the source first.");
                 var oldOffline = existing;
                 if (oldOffline is { InterchangeOffline: true } &&
                     (oldOffline.InterchangeUnresolvedTimecode != unresolved ||
-                     (need.SourceTimecodeSeconds is > 0 &&
-                      (TimelineInterchangeService.SourceTimecodeSeconds(oldOffline, rate) is not { } previousOrigin ||
-                       Math.Abs(previousOrigin - need.SourceTimecodeSeconds.Value) > .5 / rate.Value))))
+                     !TimelineInterchangeService.MatchesDeclaredSourceOrigins(oldOffline, need, rate)))
                     throw new InvalidDataException("The existing placeholder uses a different source time coordinate system; relink it first.");
                 if (oldOffline is not null && File.Exists(oldOffline.FilePath))
                     throw new InvalidDataException($"Source {oldOffline.Name} is available but its offline metadata is provisional. Use Media > Relink to verify it before importing.");
@@ -247,7 +247,7 @@ public partial class MainWindow
                     var asset = await FfmpegMediaService.ProbeAsync(need.Path);
                     if (_closing || !ReferenceEquals(_project, project)) return;
                     if (!TimelineInterchangeService.CoversMediaNeed(asset, need, rate))
-                        throw new InvalidDataException($"Media does not cover the imported edits: {need.Path}");
+                        throw new InvalidDataException($"Media has incompatible streams, source timecode or range: {need.Path}");
                     // If an existing offline asset is now online, use it only
                     // if its original metadata was sufficient. Otherwise the
                     // user must relink it through the existing relink workflow.
@@ -297,8 +297,8 @@ public partial class MainWindow
                     BinId = SelectedImportBinId(), Notes = need.OfflineIdentity ?? "",
                     InterchangeOffline = true, InterchangeUnresolvedTimecode = unresolved,
                     InterchangeIdentity = need.OfflineIdentity ?? "",
-                    SourceTimecode = need.SourceTimecodeSeconds is > 0
-                        ? SequenceTimecode.FormatFrame(SequenceTimecode.FrameAt(need.SourceTimecodeSeconds.Value, rate),
+                    SourceTimecode = DeclaredOrigin(need) is { } declaredOrigin
+                        ? SequenceTimecode.FormatFrame(SequenceTimecode.FrameAt(declaredOrigin, rate),
                             fallback with { FrameRate = rate, DropFrame = false }) : "",
                     NominalFramesPerSecond = rate.Value
                 };
@@ -389,6 +389,10 @@ public partial class MainWindow
             }
             finally { _importGate.Release(); }
         }
+
+        static double? DeclaredOrigin(TimelineInterchangeService.MediaNeed need) =>
+            need.SourceTimecodeSeconds is > 0 ? need.SourceTimecodeSeconds :
+            need.Requirements?.Select(r => r.AvailableStart).FirstOrDefault(t => t is > 0);
 
         static bool SameFile(string a, string b)
         {

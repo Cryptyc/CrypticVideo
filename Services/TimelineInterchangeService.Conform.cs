@@ -57,8 +57,36 @@ internal static partial class TimelineInterchangeService
         return true;
     }
 
+    // Nonzero declared available-range origins are source identity evidence.
+    // Zero is also used by file-relative formats, so it is not a claim
+    // about the recording's physical timecode. Check every individual
+    // requirement, including conflicting origins hidden by aggregation.
+    internal static bool MatchesDeclaredSourceOrigins(MediaAsset asset, MediaNeed need, SequenceFrameRate rate)
+    {
+        bool Matches(double? expected, SequenceFrameRate itemRate)
+        {
+            if (expected is not > 0) return true;
+            var actual = SourceTimecodeSeconds(asset, itemRate);
+            return actual.HasValue && Math.Abs(actual.Value - expected.Value) <= .5 / itemRate.Value + 1e-9;
+        }
+        return Matches(need.SourceTimecodeSeconds, rate) &&
+            (need.Requirements is null || need.Requirements.All(item =>
+                Matches(item.AvailableStart, item.FrameRate ?? rate)));
+    }
+
+    internal static bool HasConflictingDeclaredOrigins(MediaNeed need, SequenceFrameRate rate)
+    {
+        var origins = (need.Requirements ?? Array.Empty<SourceRequirement>())
+            .Where(r => r.AvailableStart is > 0).ToArray();
+        if (origins.Length < 2) return false;
+        var minimum = origins.Min(r => r.AvailableStart!.Value);
+        var maximum = origins.Max(r => r.AvailableStart!.Value);
+        return maximum - minimum > origins.Min(r => .5 / (r.FrameRate ?? rate).Value) + 1e-9;
+    }
+
     internal static bool CoversMediaNeed(MediaAsset asset, MediaNeed need, SequenceFrameRate rate)
     {
+        if (!MatchesDeclaredSourceOrigins(asset, need, rate)) return false;
         if (need.OnVideo && !asset.HasVideo || need.OnAudio && !asset.HasAudio) return false;
         if (asset.IsStillImage) return true;
         if (!double.IsFinite(asset.DurationSeconds) || asset.DurationSeconds <= 0) return false;
@@ -88,13 +116,10 @@ internal static partial class TimelineInterchangeService
         if (need.SourceTimecodeSeconds is not > 0 || !double.IsFinite(need.RequiredSeconds))
             return null;
         var name = Path.GetFileName(need.Path);
-        var expected = SequenceTimecode.FrameAt(need.SourceTimecodeSeconds.Value, rate);
-        var settings = SequenceSettings.Default with { FrameRate = rate };
         var matches = assets.Where(a => !a.IsMissing &&
             CoversMediaNeed(a, need, rate) &&
             (string.Equals(Path.GetFileName(a.FilePath), name, StringComparison.OrdinalIgnoreCase) ||
-             string.Equals(Path.GetFileName(a.OriginalFilePath), name, StringComparison.OrdinalIgnoreCase)) &&
-            SourceTimecodeFrames(a, settings) == expected).Take(2).ToArray();
+             string.Equals(Path.GetFileName(a.OriginalFilePath), name, StringComparison.OrdinalIgnoreCase))).Take(2).ToArray();
         ambiguous = matches.Length > 1;
         return matches.Length == 1 ? matches[0] : null;
     }

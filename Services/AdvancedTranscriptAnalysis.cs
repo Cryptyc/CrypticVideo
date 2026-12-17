@@ -71,7 +71,7 @@ internal static class AdvancedTranscriptAnalysis
     internal static async Task<SourceTranscript> AnalyzeAsync(MediaAsset media, string python,
         string model, bool diarize, IProgress<string>? progress, CancellationToken token)
     {
-        if (!media.HasAudio || !File.Exists(media.FilePath) || !double.IsFinite(media.DurationSeconds) ||
+        if (!media.HasAudio || media.IsMissing || !double.IsFinite(media.DurationSeconds) ||
             media.DurationSeconds <= 0 || media.DurationSeconds > 3600)
             throw new InvalidOperationException("Aligned transcription supports online audio sources up to one hour.");
         if (!File.Exists(python) || model is not ("tiny" or "base" or "small" or "medium" or "large-v3"))

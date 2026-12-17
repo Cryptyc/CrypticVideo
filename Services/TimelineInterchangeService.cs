@@ -1388,7 +1388,8 @@ internal static partial class TimelineInterchangeService
                 AudioFadeIn = audioTrack ? Math.Clamp(item.AudioFadeIn, 0, duration) : 0,
                 // Explicit audio tracks carry the sound in OTIO; a video
                 // clip's own soundtrack would otherwise play twice.
-                SuppressEmbeddedAudio = !audioTrack && (item.SuppressEmbeddedAudio ?? hasAudioClips),
+                SuppressEmbeddedAudio = !audioTrack && ((item.SuppressEmbeddedAudio ?? hasAudioClips) ||
+                    (asset.InterchangeOffline && !asset.HasAudio)),
                 Opacity = audioTrack ? 1 : item.Opacity,
                 Zoom = audioTrack ? 1 : item.Zoom,
                 RotationDegrees = audioTrack ? 0 : item.Rotation,

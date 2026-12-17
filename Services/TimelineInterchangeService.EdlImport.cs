@@ -263,7 +263,8 @@ internal static partial class TimelineInterchangeService
                 {
                     VideoTransition = fade > 0 ?
                         VideoTransitionKind.Dissolve : VideoTransitionKind.None,
-                    VideoFadeIn = fade
+                    VideoFadeIn = fade,
+                    SuppressEmbeddedAudio = true
                 });
             if (audioEvent)
                 AddWithOutgoing(audioTrack, baseItem with
@@ -290,7 +291,7 @@ internal static partial class TimelineInterchangeService
                     else if (EntryPath(from) is { } fromPath)
                         track.Items.Add(new ItemPlan(from.Name, start, fade,
                             from.SourceIn / rate.Value, fromPath, null, 1, false,
-                            null, null, UnresolvedTimecode: true));
+                            null, null, SuppressEmbeddedAudio: ReferenceEquals(track, video) ? true : null, UnresolvedTimecode: true));
                 }
                 track.Items.Add(incoming);
             }

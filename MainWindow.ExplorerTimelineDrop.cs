@@ -39,6 +39,8 @@ public partial class MainWindow
                         if (!SameTarget()) return;
                         asset.BinId = SelectedImportBinId();
                     }
+                    if (asset.IsMissing)
+                        throw new InvalidOperationException("Media is offline; relink and verify it before placing it.");
                     if (video ? !asset.HasVideo : !asset.HasAudio)
                         throw new InvalidOperationException("No compatible stream.");
                     prepared.Add(asset);
@@ -78,7 +80,7 @@ public partial class MainWindow
                     targetProject.AddImportedMedia(asset);
                     imported++;
                 }
-                if (video ? asset.HasVideo : asset.HasAudio) assets.Add(asset);
+                if (!asset.IsMissing && (video ? asset.HasVideo : asset.HasAudio)) assets.Add(asset);
                 else failures.Add($"{asset.Name}: source changed during probing.");
             }
             PausePlayback();

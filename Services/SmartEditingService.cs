@@ -77,7 +77,7 @@ internal static class SmartEditingService
         if (clip.Title is not null || clip.SourceSequenceId is not null ||
             clip.TimeRemap.Enabled || !double.IsFinite(clip.Duration) ||
             clip.Duration <= 0 || clip.Duration > 4*3600 ||
-            media.IsStillImage || !File.Exists(media.FilePath) ||
+            media.IsStillImage || media.IsMissing ||
             (audio ? !media.HasAudio : !media.HasVideo))
             throw new InvalidOperationException(
                 "Select an accessible, ordinary source clip (up to four hours). " +
