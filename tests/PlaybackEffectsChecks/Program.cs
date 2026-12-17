@@ -394,6 +394,83 @@ Check("reframe position curves remain inside animated zoom envelopes between sam
     Expect(underfillRejected && budgetRejected, "uncertifiable plan was admitted");
 });
 
+Check("reframe certificates use integer fit geometry and output pixel margins", () =>
+{
+    var proposed = new[] { new MaskTrackPoint(0, 1, -1), new MaskTrackPoint(2, 1, -1) };
+    foreach (var dimensions in new[] { (1080, 1920), (1002, 1334), (1920, 1080), (1080, 1080) })
+    {
+        var settings = new SequenceSettings { Width = dimensions.Item1, Height = dimensions.Item2 };
+        var space = settings.FitWithin(FfmpegMediaService.PreviewWidth, FfmpegMediaService.PreviewHeight);
+        var fit = MaskGeometry.FittedRasterSize(CanvasFit.Fill, 1918, 1082, space.Width, space.Height);
+        var envelopes = AutomaticReframePlanning.RenderEnvelopes(settings, 1918, 1082);
+        Expect(envelopes.Length >= 2, "preview and delivery geometries not checked");
+        foreach (var output in ExportProfiles.Resolutions.Append(new ExportResolution(settings.Width, settings.Height, "sequence")))
+        {
+            var canvas = settings.FitWithin(output.Width, output.Height);
+            var gpu = GpuDeliveryGeometry.Create(settings, output.Width, output.Height, 1918, 1082, CanvasFit.Fill);
+            var raster = envelopes.Single(e => e.Width == canvas.Width && e.Height == canvas.Height);
+            Expect(gpu.RasterWidth == raster.FillWidth && gpu.RasterHeight == raster.FillHeight,
+                "native and reframe fit diverged");
+        }
+        var zoom = new[] { new ClipKeyframe(ClipKeyframeProperty.Zoom, 0, 1.17, KeyframeEasing.EaseIn),
+            new ClipKeyframe(ClipKeyframeProperty.Zoom, .91, 1.003, KeyframeEasing.Hold),
+            new ClipKeyframe(ClipKeyframeProperty.Zoom, 1.04, 1.17) };
+        var plan = AutomaticReframePlanning.SafePanKeys(proposed, 2, 1.17, zoom,
+            fit.Width, fit.Height, space.Width, space.Height, 24, 100, renderEnvelopes: envelopes);
+        var x = plan.Select(p => new ClipKeyframe(ClipKeyframeProperty.PositionX, p.Time, p.X)).ToArray();
+        var y = plan.Select(p => new ClipKeyframe(ClipKeyframeProperty.PositionY, p.Time, p.Y)).ToArray();
+        foreach (var raster in envelopes)
+        for (int i = 0; i <= 240; i++)
+        {
+            double time = i / 120d;
+            double z = ClipKeyframeMath.EvaluateSorted(1.17, zoom, time);
+            double px = ClipKeyframeMath.EvaluateSorted(0, x, time) * raster.ScaleX;
+            double py = ClipKeyframeMath.EvaluateSorted(0, y, time) * raster.ScaleY;
+            int w = (int)Math.Floor(raster.FillWidth * z), h = (int)Math.Floor(raster.FillHeight * z);
+            // Simulate FFmpeg's truncated integer overlay and 4:2:0 alignment.
+            int ox = ((int)((raster.Width - w) / 2d + px)) & ~1;
+            int oy = ((int)((raster.Height - h) / 2d + py)) & ~1;
+            Expect(ox <= 0 && oy <= 0 && ox + w >= raster.Width && oy + h >= raster.Height,
+                "integer compositor exposes canvas");
+        }
+    }
+});
+
+Check("reframe rejects non-neutral rotation and corner pin and active motion transitions", () =>
+{
+    var clip = new TimelineClip { Duration = 4 };
+    Expect(AutomaticReframePlanning.IncompatibleTransform(clip) is null, "ordinary clip rejected");
+    clip.RotationDegrees = 10;
+    Expect(AutomaticReframePlanning.IncompatibleTransform(clip) is not null, "static rotation admitted");
+    clip.RotationDegrees = 0;
+    clip.Keyframes.Add(new ClipKeyframe(ClipKeyframeProperty.Rotation, 1, 10));
+    Expect(AutomaticReframePlanning.IncompatibleTransform(clip) is not null, "animated rotation admitted");
+    clip.Keyframes.Clear();
+    clip.Masks.Add(new ClipMask("pin", Application: MaskApplication.CornerPin));
+    Expect(AutomaticReframePlanning.IncompatibleTransform(clip) is not null, "corner pin admitted");
+    clip.Masks.Clear();
+    clip.VideoTransition = VideoTransitionKind.SlideLeft; clip.VideoFadeIn = .5;
+    Expect(AutomaticReframePlanning.IncompatibleTransform(clip) is not null, "motion transition admitted");
+});
+
+Check("rough-cut hidden selections require explicit approval and retain visible counts", () =>
+{
+    var a = new SmartEditRange(0, 1, "visible");
+    var b = new SmartEditRange(2, 3, "hidden");
+    var c = new SmartEditRange(4, 5, "unchecked");
+    var choices = new[] { (a, true, true), (b, true, false), (c, false, false) };
+    var counts = AssistedEditPlanning.SelectionCounts(choices);
+    Expect(counts.Visible == 1 && counts.Hidden == 1, "selection counts");
+    bool rejected = false;
+    try { AssistedEditPlanning.ReviewedSelection(choices, false); }
+    catch (InvalidOperationException) { rejected = true; }
+    Expect(rejected, "hidden selections silently admitted");
+    Expect(AssistedEditPlanning.ReviewedSelection(choices, true).SequenceEqual(new[] { a, b }),
+        "acknowledged selection differs");
+    Expect(AssistedEditPlanning.ReviewedSelection(new[] { (a, true, true), (b, false, false) }, false)
+        .SequenceEqual(new[] { a }), "visible-only creation blocked");
+});
+
 Check("tracking coverage excludes gaps, double-counting and out-of-bounds spans", () =>
 {
     Near(AutomaticReframePlanning.Coverage(new[] { (-1d, 2d), (1d, 3d), (6d, 8d), (9d, 12d) }, 10),
