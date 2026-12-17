@@ -17,6 +17,7 @@ internal static partial class TimelineInterchangeService
     public static InterchangeExport ExportFcp7Xml(
         EditorProject project, EditorSequence sequence)
     {
+        ValidateExportSourceOrigins(project, sequence);
         var warnings = new Warnings();
         var rate = sequence.Settings.FrameRate;
         var media = project.Media.GroupBy(m => m.Id, StringComparer.Ordinal)

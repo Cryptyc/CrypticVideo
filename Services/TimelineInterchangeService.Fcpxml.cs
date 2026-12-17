@@ -12,6 +12,7 @@ internal static partial class TimelineInterchangeService
     // at the adapter boundary; the existing plan owns native sequence creation.
     public static InterchangeExport ExportFcpxml(EditorProject project, EditorSequence sequence)
     {
+        ValidateExportSourceOrigins(project, sequence);
         var warnings = new Warnings();
         var settings = sequence.Settings;
         var rate = settings.FrameRate;

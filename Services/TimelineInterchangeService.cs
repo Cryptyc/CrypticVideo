@@ -217,6 +217,7 @@ internal static partial class TimelineInterchangeService
 
     public static InterchangeExport ExportOtio(EditorProject project, EditorSequence sequence)
     {
+        ValidateExportSourceOrigins(project, sequence);
         var context = new OtioWriter(project, sequence.Settings);
         var stack = context.Stack(sequence, "tracks", null, 0,
             new HashSet<string>(StringComparer.Ordinal));
@@ -530,6 +531,7 @@ internal static partial class TimelineInterchangeService
     /// </summary>
     public static InterchangeExport ExportEdl(EditorProject project, EditorSequence sequence)
     {
+        ValidateExportSourceOrigins(project, sequence);
         var warnings = new Warnings();
         var settings = sequence.Settings;
         var rate = settings.FrameRate;
@@ -1129,10 +1131,14 @@ internal static partial class TimelineInterchangeService
     /// and minimum length a placeholder needs if the file is offline.</summary>
     public static IReadOnlyList<MediaNeed> MediaNeeds(ImportPlan plan)
     {
+        ValidateStackGraph(plan.Root);
+        var visited = new HashSet<StackPlan>(ReferenceEqualityComparer.Instance);
+        var keys = new HashSet<string>(StringComparer.Ordinal);
         var needs = new Dictionary<string, MediaNeed>(StringComparer.OrdinalIgnoreCase);
         var ranges = new Dictionary<string, List<SourceRequirement>>(StringComparer.OrdinalIgnoreCase);
         void Visit(StackPlan stack)
         {
+            if (!visited.Add(stack) || (stack.Key.Length > 0 && !keys.Add(stack.Key))) return;
             foreach (var (track, video) in stack.Video.Select(t => (t, true))
                 .Concat(stack.Audio.Select(t => (t, false))))
                 foreach (var item in track.Items)
@@ -1176,7 +1182,7 @@ internal static partial class TimelineInterchangeService
         IReadOnlyDictionary<string, MediaAsset> media, SequenceSettings fallback,
         List<string> warnings)
     {
-        var stacks = CountStacks(plan.Root, new HashSet<string>(StringComparer.Ordinal));
+        var stacks = ValidateStackGraph(plan.Root);
         if (project.Sequences.Count + stacks > 128)
             throw new InvalidOperationException(
                 $"Importing needs {stacks} new sequence(s); a project supports at most 128.");
@@ -1196,14 +1202,91 @@ internal static partial class TimelineInterchangeService
         return root;
     }
 
-    private static int CountStacks(StackPlan stack, HashSet<string> keys)
+    // Validate all occurrences, not just the first use of a sequence_id.
+    // A stack's own display name/source_range describe its instance, not
+    // its definition. The parent ItemPlan carries that instance geometry.
+    internal static int ValidateStackGraph(StackPlan root)
     {
-        var total = 1;
-        foreach (var item in stack.Video.Concat(stack.Audio).SelectMany(t => t.Items))
-            if (item.Nested is { } nested &&
-                (nested.Key.Length == 0 || keys.Add(nested.Key)))
-                total += CountStacks(nested, keys);
-        return total;
+        var active = new HashSet<StackPlan>(ReferenceEqualityComparer.Instance);
+        var activeKeys = new HashSet<string>(StringComparer.Ordinal);
+        var fingerprints = new Dictionary<StackPlan, string>(ReferenceEqualityComparer.Instance);
+        var definitions = new Dictionary<string, string>(StringComparer.Ordinal);
+        int count = 0, events = 0;
+        string Visit(StackPlan stack, int depth)
+        {
+            if (depth > MaxNestingDepth || active.Contains(stack) ||
+                (stack.Key.Length > 0 && activeKeys.Contains(stack.Key)))
+                throw new InvalidDataException("Imported nested sequences contain a cycle or exceed the nesting limit.");
+            if (fingerprints.TryGetValue(stack, out var cached)) return cached;
+            active.Add(stack);
+            if (stack.Key.Length > 0) activeKeys.Add(stack.Key);
+            object TrackDefinition(TrackPlan track)
+            {
+                var items = new List<object>(track.Items.Count);
+                foreach (var item in track.Items)
+                {
+                    if (++events > 100000)
+                        throw new InvalidDataException("Import contains more than 100,000 timeline edits.");
+                    items.Add(new { Edit = item with { Nested = null },
+                        ChildKey = item.Nested?.Key,
+                        Child = item.Nested is null ? null : Visit(item.Nested, depth + 1) });
+                }
+                return new { track.Name, track.Enabled, track.Duration, Items = items };
+            }
+            // Hash local normalized definitions and child hashes, not the
+            // full recursive subtrees at every level.
+            var definition = new {
+                Video = stack.Video.Select(TrackDefinition).ToArray(),
+                Audio = stack.Audio.Select(TrackDefinition).ToArray(),
+                Markers = stack.Markers.Select(m => new { m.Time, m.Name }).ToArray()
+            };
+            var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                JsonSerializer.SerializeToUtf8Bytes(definition)));
+            active.Remove(stack);
+            if (stack.Key.Length > 0)
+            {
+                activeKeys.Remove(stack.Key);
+                if (definitions.TryGetValue(stack.Key, out var existing))
+                {
+                    if (existing != hash)
+                        throw new InvalidDataException("Conflicting definitions of imported nested sequence: " + stack.Key);
+                }
+                else { definitions.Add(stack.Key, hash); count++; }
+            }
+            else count++;
+            if (count > 128) throw new InvalidDataException("Import exceeds the 128-sequence limit.");
+            fingerprints.Add(stack, hash);
+            return hash;
+        }
+        Visit(root, 0);
+        return count;
+    }
+
+    // Absolute source coordinates from unresolved EDL placeholders cannot
+    // be passed as file-relative positions (or synthetic media durations).
+    // Conservatively require relink before any interchange export, including
+    // AAF via OTIO and sources reached through nested sequences.
+    internal static void ValidateExportSourceOrigins(EditorProject project, EditorSequence sequence)
+    {
+        var unresolved = project.Media.Where(m => m.InterchangeUnresolvedTimecode)
+            .ToDictionary(m => m.Id, m => m.Name, StringComparer.Ordinal);
+        if (unresolved.Count == 0) return;
+        var sequences = project.Sequences.ToDictionary(s => s.Id, StringComparer.Ordinal);
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        var pending = new Stack<EditorSequence>();
+        pending.Push(sequence);
+        while (pending.TryPop(out var current))
+        {
+            if (!visited.Add(current.Id)) continue;
+            foreach (var clip in current.Clips)
+            {
+                if (unresolved.TryGetValue(clip.MediaId, out var name))
+                    throw new InvalidDataException("Relink media with unresolved source timecode before exporting: " + name);
+                if (!string.IsNullOrEmpty(clip.SourceSequenceId) &&
+                    sequences.TryGetValue(clip.SourceSequenceId, out var child))
+                    pending.Push(child);
+            }
+        }
     }
 
     private static string SequenceName(string name, string fallback)
@@ -1219,6 +1302,7 @@ internal static partial class TimelineInterchangeService
         private readonly IReadOnlyDictionary<string, MediaAsset> _media;
         private readonly SequenceSettings _settings;
         private readonly Dictionary<string, EditorSequence> _byKey = new(StringComparer.Ordinal);
+        private readonly Dictionary<StackPlan, EditorSequence> _byStack = new(ReferenceEqualityComparer.Instance);
         public Warnings Warnings { get; } = new();
 
         public SequenceBuilder(EditorProject project, IReadOnlyDictionary<string, MediaAsset> media,
@@ -1234,9 +1318,11 @@ internal static partial class TimelineInterchangeService
 
         public EditorSequence Build(StackPlan stack, string name)
         {
+            if (_byStack.TryGetValue(stack, out var same)) return same;
             if (stack.Key.Length > 0 && _byKey.TryGetValue(stack.Key, out var existing))
                 return existing;
             var sequence = _project.CreateSequence(name, _settings);
+            _byStack.Add(stack, sequence);
             if (stack.Key.Length > 0) _byKey[stack.Key] = sequence;
 
             var video = stack.Video.ToList();
@@ -1406,21 +1492,42 @@ internal static partial class TimelineInterchangeService
         private void LinkPairs(EditorSequence sequence)
         {
             var tolerance = .5 / Rate.Value;
-            var audio = sequence.Clips.Where(c => c.IsAudio).ToList();
-            foreach (var picture in sequence.Clips.Where(c => !c.IsAudio).ToArray())
+            // Start/duration were snapped by AddClip. Partition on their
+            // exact frame numbers, media/nesting identity and retime mode,
+            // then use an ordered set for subframe source positions.
+            (string Media, string? Nested, long Start, long Duration, bool Reverse, double Speed) Key(TimelineClip c) =>
+                (c.MediaId, c.SourceSequenceId, SequenceTimecode.FrameAt(c.Start, Rate),
+                    SequenceTimecode.FrameAt(c.Duration, Rate),
+                    c.TimeRemap.Enabled && c.TimeRemap.Reverse, c.TimeRemap.SpeedAt(0));
+            var audio = new Dictionary<(string, string?, long, long, bool, double),
+                SortedSet<(double Source, int Index)>>();
+            var clips = sequence.Clips;
+            for (int i = 0; i < clips.Count; i++)
             {
-                var partner = audio.FirstOrDefault(a =>
-                    string.IsNullOrEmpty(a.LinkGroupId) &&
-                    a.MediaId == picture.MediaId &&
-                    a.SourceSequenceId == picture.SourceSequenceId &&
-                    Math.Abs(a.Start - picture.Start) < tolerance &&
-                    Math.Abs(a.Duration - picture.Duration) < tolerance &&
-                    Math.Abs(a.SourceIn - picture.SourceIn) < tolerance);
-                if (partner is null) continue;
+                var clip = clips[i];
+                if (!clip.IsAudio || !string.IsNullOrEmpty(clip.LinkGroupId)) continue;
+                var key = Key(clip);
+                if (!audio.TryGetValue(key, out var candidates))
+                    audio.Add(key, candidates = new SortedSet<(double, int)>());
+                candidates.Add((clip.SourceIn, i));
+            }
+            foreach (var picture in clips)
+            {
+                if (picture.IsAudio || !string.IsNullOrEmpty(picture.LinkGroupId) ||
+                    !audio.TryGetValue(Key(picture), out var candidates)) continue;
+                var lower = picture.SourceIn - tolerance;
+                var upper = picture.SourceIn + tolerance;
+                var view = candidates.GetViewBetween((lower, int.MinValue), (upper, int.MaxValue));
+                (double Source, int Index)? match = null;
+                // Do not use view.Count: counting a range can scan its members.
+                foreach (var candidate in view)
+                    if (Math.Abs(candidate.Source - picture.SourceIn) < tolerance)
+                    { match = candidate; break; }
+                if (match is not { } found) continue;
+                candidates.Remove(found);
                 var group = Guid.NewGuid().ToString("N");
                 picture.LinkGroupId = group;
-                partner.LinkGroupId = group;
-                audio.Remove(partner);
+                clips[found.Index].LinkGroupId = group;
             }
         }
     }
