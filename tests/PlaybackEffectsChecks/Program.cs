@@ -311,6 +311,24 @@ Check("project montage diversifies sources, obeys frame budget and preserves ori
     finally { File.Delete(pathA); File.Delete(pathB); }
 });
 
+Check("montage ranking is bounded, deterministic and combines semantic evidence", () =>
+{
+    Expect(IntelligentMediaSearch.MontageScore(0, .45) >= .99, "strong semantic hit undervalued");
+    Expect(IntelligentMediaSearch.MontageScore(2, .45) >
+        IntelligentMediaSearch.MontageScore(2, -1), "corroborating evidence ignored");
+    Expect(IntelligentMediaSearch.MontageScore(0, .1) == 0, "weak similarity admitted");
+    var assets = Enumerable.Range(0, 40).Select(i =>
+        new MediaAsset { Id = "source-" + i, FilePath = $"source-{i}.mp4", DurationSeconds = 180, HasVideo = true }).ToArray();
+    var hits = assets.SelectMany(a => Enumerable.Range(0, 12).Select(j =>
+        new IntelligentMediaSearch.Hit(a, j * 10 + 1, "visual", "sample", 1 - j * .01,
+            new MediaSourceFileStamp(a.FilePath, 1, 1)))).ToArray();
+    var first = AssistedMontageService.Plan(hits, 30, 3, 100, 120);
+    var second = AssistedMontageService.Plan(hits.Reverse(), 30, 3, 100, 120);
+    Expect(first.Length == 40 && first.Select(s => s.Asset.Id).Distinct().Count() == 40, "diversity under load");
+    Expect(first.SequenceEqual(second), "ranking depends on enumeration order");
+    Expect(first.Sum(s => s.FrameCount) == 3600, "exact target budget");
+});
+
 Check("automatic foreground anchor favours the largest component and avoids holes", () =>
 {
     var contour = new SubjectIsolationService.SubjectContour(new MaskVertex[]
