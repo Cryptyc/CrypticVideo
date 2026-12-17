@@ -154,7 +154,7 @@ internal static class InspectorNumericEntry
         internal void Apply(double requested)
         {
             if (_updating) return;
-            if (!_slider.IsEffectivelyEnabled || !_slider.IsEffectivelyVisible ||
+            if (TopLevel.GetTopLevel(Entry) is null || !_slider.IsEffectivelyEnabled || !_slider.IsEffectivelyVisible ||
                 !Current(_bound) || !(_canWrite?.Invoke() ?? true) ||
                 !double.IsFinite(requested))
             { Refresh(); Reset(); return; }

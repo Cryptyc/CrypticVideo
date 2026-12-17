@@ -470,7 +470,7 @@ internal sealed class TitleMotionPanel : UserControl
     }
 
     private Control ShapeValue(string name, int index, double min, double max,
-        double current, Func<MotionShape, double, MotionShape> update)
+        double current, Func<MotionShape, double, MotionShape> update, Func<MotionShape, double> read)
     {
         var row = new Grid { ColumnDefinitions = new ColumnDefinitions("90,*,Auto"),
             ColumnSpacing = 5 };
@@ -479,11 +479,13 @@ internal sealed class TitleMotionPanel : UserControl
             VerticalAlignment = VerticalAlignment.Center });
         var slider = new Slider { Minimum = min, Maximum = max, Value = current,
             SmallChange = 1, LargeChange = 10 };
-        slider.ValueChanged += (_, _) =>
-            EditShape(index, shape => update(shape, Math.Round(slider.Value, 1)));
         Grid.SetColumn(slider, 1);
         row.Children.Add(slider);
-        var entry = InspectorNumericEntry.ForSlider(slider, name, "", 68);
+        var entry = InspectorNumericEntry.ForSlider(slider, name, "", 68,
+            target: () => InspectorNumericEntry.ClipTarget(_host, index),
+            read: () => _host.SelectedClip?.Title?.Shapes is { } shapes && index < shapes.Count ? read(shapes[index]) : null,
+            write: requested => EditShape(index, shape => update(shape, Math.Round(requested, 1))),
+            canWrite: () => !_host.IsSyncing, fixedTarget: true);
         Grid.SetColumn(entry, 2);
         row.Children.Add(entry);
         return row;
@@ -561,19 +563,19 @@ internal sealed class TitleMotionPanel : UserControl
             });
             block.Children.Add(row);
             block.Children.Add(ShapeValue("X", i, -1920, 3840, shape.X,
-                (s, v) => s with { X = v }));
+                (s, v) => s with { X = v }, s => s.X));
             block.Children.Add(ShapeValue("Y", i, -1080, 2160, shape.Y,
-                (s, v) => s with { Y = v }));
+                (s, v) => s with { Y = v }, s => s.Y));
             block.Children.Add(ShapeValue("Width", i, 1, 3840, shape.Width,
-                (s, v) => s with { Width = v }));
+                (s, v) => s with { Width = v }, s => s.Width));
             block.Children.Add(ShapeValue("Height", i, 1, 2160, shape.Height,
-                (s, v) => s with { Height = v }));
+                (s, v) => s with { Height = v }, s => s.Height));
             block.Children.Add(ShapeValue("Rotation", i, -360, 360, shape.Rotation,
-                (s, v) => s with { Rotation = v }));
+                (s, v) => s with { Rotation = v }, s => s.Rotation));
             block.Children.Add(ShapeValue("Roundness", i, 0, 300, shape.CornerRadius,
-                (s, v) => s with { CornerRadius = v }));
+                (s, v) => s with { CornerRadius = v }, s => s.CornerRadius));
             block.Children.Add(ShapeValue("Outline px", i, 0, 60, shape.StrokeWidth,
-                (s, v) => s with { StrokeWidth = v }));
+                (s, v) => s with { StrokeWidth = v }, s => s.StrokeWidth));
             block.Children.Add(ShapeColor("Fill", i, shape.Fill,
                 (s, v) => s with { Fill = v }));
             block.Children.Add(ShapeColor("Outline", i, shape.Stroke,

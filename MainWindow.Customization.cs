@@ -179,6 +179,24 @@ public partial class MainWindow
         WorkspaceGrid.ColumnDefinitions[4].Width = new GridLength(fitted.Right);
     }
 
+    private void ConstrainDockDimensionsToClient()
+    {
+        if (_closing || WorkspaceGrid is null || EditorRootGrid is null) return;
+        var left = WorkspaceGrid.ColumnDefinitions[0].Width.Value;
+        var right = WorkspaceGrid.ColumnDefinitions[4].Width.Value;
+        var fitted = FitDockDimensions(left, right, _timelineDockHeight.Value);
+        if (Math.Abs(left - fitted.Left) > .5) WorkspaceGrid.ColumnDefinitions[0].Width = new GridLength(fitted.Left);
+        if (Math.Abs(right - fitted.Right) > .5) WorkspaceGrid.ColumnDefinitions[4].Width = new GridLength(fitted.Right);
+        if (_timelineWindow is null)
+        {
+            var actual = EditorRootGrid.RowDefinitions[4].Height.Value;
+            var timeline = FitDockDimensions(left, right, actual).Timeline;
+            if (Math.Abs(actual - timeline) > .5) EditorRootGrid.RowDefinitions[4].Height = new GridLength(timeline);
+            _timelineDockHeight = new GridLength(timeline);
+        }
+        else _timelineDockHeight = new GridLength(fitted.Timeline);
+    }
+
     private void ApplyWorkspaceLayout(WorkspaceLayoutPreset preset)
     {
         if (!WorkspaceLayouts.Valid(preset)) return;

@@ -181,6 +181,7 @@ public partial class MainWindow : Window
         };
         TimelineScroll.ScrollChanged += (_, _) => UpdateTimelineViewport();
         TimelineScroll.SizeChanged += (_, _) => UpdateTimelineViewport();
+        SizeChanged += (_, _) => ConstrainDockDimensionsToClient();
         Timeline.SelectionChanged += OnTimelineSelectionChanged;
         Timeline.KeyframeActivated += (property, time) =>
         {

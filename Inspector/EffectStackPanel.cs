@@ -483,33 +483,36 @@ internal sealed class EffectStackPanel : UserControl
             HorizontalAlignment = HorizontalAlignment.Stretch,
             IsEnabled = editable && effect.GroupEnabledBeforeBypass is null
         };
-        var value = InspectorNumericEntry.ForSlider(slider, "Effect amount", range.Unit);
+        TextBox value;
         var sliderRow = new Grid
         {
             ColumnDefinitions = new ColumnDefinitions("*,Auto"),
             ColumnSpacing = 9
         };
         sliderRow.Children.Add(slider);
-        Grid.SetColumn(value, 1);
-        sliderRow.Children.Add(value);
-
-        slider.ValueChanged += (_, _) =>
+        void ApplyAmount(double requested)
         {
             ChangeBySlider(id, item =>
             {
                 if (StackEffectRules.IsAudio(item.Kind) ||
                     item.AmountKeys is not { Count: > 0 })
-                    return item with { Amount = slider.Value };
+                    return item with { Amount = requested };
                 if (_host.SelectedClip is null) return item;
                 return item with
                 {
                     AmountEndpoints = null,
                     AmountKeys = StackEffectAutomation.Set(
-                        item, PlayheadInSelection(), slider.Value,
+                        item, PlayheadInSelection(), requested,
                         _host.Project.FrameRate)
                 };
             });
-        };
+        }
+        value = InspectorNumericEntry.ForSlider(slider, "Effect amount", range.Unit,
+            target: () => InspectorNumericEntry.ClipTarget(_host, id),
+            read: () => ReadEffect(id) is { } current ? StackEffectAutomation.Evaluate(current, PlayheadInSelection()) : null,
+            write: ApplyAmount, canWrite: () => !_host.IsSyncing, fixedTarget: true);
+        Grid.SetColumn(value, 1);
+        sliderRow.Children.Add(value);
 
         var controls = new StackPanel { Spacing = 8 };
         controls.Children.Add(InspectorUi.SectionTitle("AMOUNT"));
@@ -613,17 +616,17 @@ internal sealed class EffectStackPanel : UserControl
     {
         var details = new StackPanel { Spacing = 6 };
         void Add(string label, double min, double max, double initial,
-            Func<ColorGrade, double, ColorGrade> change) =>
-            AddLookSlider(details, id, editable, label, min, max, initial, change);
-        Add("Exposure", -2, 2, colour.Exposure, (g, amount) => g with { Exposure = amount });
-        Add("Contrast", .5, 1.5, colour.Contrast, (g, amount) => g with { Contrast = amount });
-        Add("Saturation", 0, 2, colour.Saturation, (g, amount) => g with { Saturation = amount });
-        Add("Gamma", .5, 2, colour.Gamma, (g, amount) => g with { Gamma = amount });
-        Add("Temperature", -1, 1, colour.Temperature, (g, amount) => g with { Temperature = amount });
-        Add("Tint", -1, 1, colour.Tint, (g, amount) => g with { Tint = amount });
-        Add("Shadows", -1, 1, colour.Shadows, (g, amount) => g with { Shadows = amount });
-        Add("Highlights", -1, 1, colour.Highlights, (g, amount) => g with { Highlights = amount });
-        Add("Vibrance", -1, 1, colour.Vibrance, (g, amount) => g with { Vibrance = amount });
+            Func<ColorGrade, double, ColorGrade> change, Func<ColorGrade, double> read) =>
+            AddLookSlider(details, id, editable, label, min, max, initial, change, read);
+        Add("Exposure", -2, 2, colour.Exposure, (g, amount) => g with { Exposure = amount }, g => g.Exposure);
+        Add("Contrast", .5, 1.5, colour.Contrast, (g, amount) => g with { Contrast = amount }, g => g.Contrast);
+        Add("Saturation", 0, 2, colour.Saturation, (g, amount) => g with { Saturation = amount }, g => g.Saturation);
+        Add("Gamma", .5, 2, colour.Gamma, (g, amount) => g with { Gamma = amount }, g => g.Gamma);
+        Add("Temperature", -1, 1, colour.Temperature, (g, amount) => g with { Temperature = amount }, g => g.Temperature);
+        Add("Tint", -1, 1, colour.Tint, (g, amount) => g with { Tint = amount }, g => g.Tint);
+        Add("Shadows", -1, 1, colour.Shadows, (g, amount) => g with { Shadows = amount }, g => g.Shadows);
+        Add("Highlights", -1, 1, colour.Highlights, (g, amount) => g with { Highlights = amount }, g => g.Highlights);
+        Add("Vibrance", -1, 1, colour.Vibrance, (g, amount) => g with { Vibrance = amount }, g => g.Vibrance);
         return new Expander
         {
             Header = "Adjust colour parameters", Content = details,
@@ -645,7 +648,13 @@ internal sealed class EffectStackPanel : UserControl
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 IsEnabled = editable
             };
-            var value = InspectorNumericEntry.ForSlider(slider, range.Label, range.Unit);
+            var value = InspectorNumericEntry.ForSlider(slider, range.Label, range.Unit,
+                target: () => InspectorNumericEntry.ClipTarget(_host, (effect.Id, slot)),
+                read: () => ReadEffect(effect.Id) is { } current ? StackEffectAutomation.Evaluate(current, PlayheadInSelection(), slot) : null,
+                write: requested => ChangeBySlider(effect.Id, item => StackEffectAutomation.Keys(item,slot) is { Count: > 0 }
+                    ? StackEffectAutomation.WithKeys(item,slot,StackEffectAutomation.Set(item,PlayheadInSelection(),requested,_host.Project.FrameRate,slot))
+                    : StackEffectAutomation.WithValue(item,slot,requested)),
+                canWrite: () => !_host.IsSyncing, fixedTarget: true);
             var row = new Grid
             {
                 ColumnDefinitions = new ColumnDefinitions("*,Auto"),
@@ -656,12 +665,6 @@ internal sealed class EffectStackPanel : UserControl
             row.Children.Add(value);
             controls.Children.Add(InspectorUi.SectionTitle(range.Label.ToUpperInvariant()));
             controls.Children.Add(row);
-            slider.ValueChanged += (_, _) =>
-            {
-                ChangeBySlider(effect.Id, item => StackEffectAutomation.Keys(item,slot) is { Count: > 0 }
-                    ? StackEffectAutomation.WithKeys(item,slot,StackEffectAutomation.Set(item,PlayheadInSelection(),slider.Value,_host.Project.FrameRate,slot))
-                    : StackEffectAutomation.WithValue(item,slot,slider.Value));
-            };
             var keys=StackEffectAutomation.Keys(effect,slot) ?? Array.Empty<StackAmountKeyframe>();
             var keyRow=new StackPanel { Orientation=Orientation.Horizontal,Spacing=5 };
             var add=new Button { Content="◆ Set key", IsEnabled=editable };
@@ -716,6 +719,7 @@ internal sealed class EffectStackPanel : UserControl
             mode.SelectedIndex=(int)k.Easing;
             first.Value=k.CurveOut;second.Value=k.CurveIn;
             syncing=false;
+            InspectorNumericEntry.Refresh(first); InspectorNumericEntry.Refresh(second);
             SyncGraph();
         }
         segment.SelectionChanged+=(_,_)=>ShowSegment();
@@ -737,9 +741,11 @@ internal sealed class EffectStackPanel : UserControl
         var panel=new StackPanel {Spacing=4};
         panel.Children.Add(segment);panel.Children.Add(mode);panel.Children.Add(graph);
         panel.Children.Add(new TextBlock {Text="Outgoing control",FontSize=10});panel.Children.Add(first);
-        panel.Children.Add(InspectorNumericEntry.ForSlider(first, "Outgoing curve control", ""));
+        panel.Children.Add(InspectorNumericEntry.ForSlider(first, "Outgoing curve control", "",
+            target: () => InspectorNumericEntry.ClipTarget(_host, (effect.Id, slot, segment.SelectedIndex))));
         panel.Children.Add(new TextBlock {Text="Incoming control",FontSize=10});panel.Children.Add(second);
-        panel.Children.Add(InspectorNumericEntry.ForSlider(second, "Incoming curve control", ""));
+        panel.Children.Add(InspectorNumericEntry.ForSlider(second, "Incoming curve control", "",
+            target: () => InspectorNumericEntry.ClipTarget(_host, (effect.Id, slot, segment.SelectedIndex))));
         panel.Children.Add(summary);panel.Children.Add(seek);panel.Children.Add(apply);
         controls.Children.Add(new Expander {Header="Edit parameter curve",Content=panel,IsExpanded=false});
         ShowSegment();
@@ -751,7 +757,7 @@ internal sealed class EffectStackPanel : UserControl
 
     private void AddLookSlider(StackPanel controls, string id, bool editable, string label,
         double min, double max, double initial,
-        Func<ColorGrade, double, ColorGrade> change)
+        Func<ColorGrade, double, ColorGrade> change, Func<ColorGrade, double> read)
     {
         var title = new TextBlock
         {
@@ -764,17 +770,13 @@ internal sealed class EffectStackPanel : UserControl
             HorizontalAlignment = HorizontalAlignment.Stretch,
             IsEnabled = editable
         };
-        var value = InspectorNumericEntry.ForSlider(slider, label, "", 68);
-        slider.ValueChanged += (_, _) =>
-        {
-            ChangeBySlider(id, effect => effect with
+        var value = InspectorNumericEntry.ForSlider(slider, label, "", 68,
+            target: () => InspectorNumericEntry.ClipTarget(_host, (id, label)),
+            read: () => ReadEffect(id)?.Grade is { } grade ? read(grade) : null,
+            write: requested => ChangeBySlider(id, effect => effect.Grade is { } grade ? effect with
             {
-                Grade = change(effect.Grade!, slider.Value) with
-                {
-                    Look = ColorLook.Custom
-                }
-            });
-        };
+                Grade = change(grade, requested) with { Look = ColorLook.Custom }
+            } : effect), canWrite: () => !_host.IsSyncing, fixedTarget: true);
         var line = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
         line.Children.Add(slider);
         Grid.SetColumn(value, 1);
@@ -816,6 +818,8 @@ internal sealed class EffectStackPanel : UserControl
         });
 
     /// <summary>A slider drag: coalesced into one undo step, rows not rebuilt mid-drag.</summary>
+    private StackEffect? ReadEffect(string id) => _host.SelectedClip?.EffectStack.FirstOrDefault(item => item.Id == id);
+
     private void ChangeBySlider(string id, Func<StackEffect, StackEffect> change)
     {
         if (_host.IsSyncing) return;
