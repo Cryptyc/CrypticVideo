@@ -442,14 +442,14 @@ public partial class MainWindow
                     Read(handles,0,1,"Edit handles");
                 var merged=SmartEditingService.PlanFrames(selectedRanges,
                     selected.Duration,_project.FrameRate,editHandles);
-                if(merged.Count>500)
+                if(merged.Length>500)
                     throw new InvalidOperationException("Reduce selection to at most 500 cuts.");
                 var created=SmartEditingService.AssembleFrames(_project,
                     originSequence,sourceId,merged,
                     "AI Rough Cut "+(_project.Sequences.Count+1).ToString("00"));
                 MarkDirty();
                 SwitchToSequence(created.Id);
-                status.Text=$"Created {created.Name}: {merged.Count} ranges. " +
+                status.Text=$"Created {created.Name}: {merged.Length} ranges. " +
                     "Review cuts before export.";
                 SetStatus(status.Text);
                 window.Close();
