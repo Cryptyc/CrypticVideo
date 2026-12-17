@@ -47,13 +47,11 @@ internal sealed class StabilizationPanel : UserControl
 
         // Sliders apply on release, not on every step: each change makes
         // the prepared footage obsolete.
-        _smoothing = AddSlider(panel, "Camera smoothing", 0, 120, 30, "frames");
-        OnRelease(_smoothing, () => Change(s => s with
-            { SmoothingFrames = (int)Math.Round(_smoothing.Value) }));
+        _smoothing = AddSlider(panel, "Camera smoothing", 0, 120, 30, "frames", value => Change(s => s with
+            { SmoothingFrames = (int)Math.Round(value) }), s => s.SmoothingFrames);
 
-        _shakiness = AddSlider(panel, "Motion sensitivity", 1, 10, 5, "");
-        OnRelease(_shakiness, () => Change(s => s with
-            { Shakiness = (int)Math.Round(_shakiness.Value) }));
+        _shakiness = AddSlider(panel, "Motion sensitivity", 1, 10, 5, "", value => Change(s => s with
+            { Shakiness = (int)Math.Round(value) }), s => s.Shakiness);
 
         panel.Children.Add(new TextBlock
         {
@@ -77,9 +75,8 @@ internal sealed class StabilizationPanel : UserControl
         };
         panel.Children.Add(_crop);
 
-        _zoom = AddSlider(panel, "Extra edge zoom", 0, 20, 2, "%");
-        OnRelease(_zoom, () => Change(s => s with
-            { ExtraZoomPercent = Math.Round(_zoom.Value, 1) }));
+        _zoom = AddSlider(panel, "Extra edge zoom", 0, 20, 2, "%", value => Change(s => s with
+            { ExtraZoomPercent = Math.Round(value, 1) }), s => s.ExtraZoomPercent);
 
         _state = new TextBlock
         {
@@ -124,8 +121,8 @@ internal sealed class StabilizationPanel : UserControl
         Content = panel;
     }
 
-    private static Slider AddSlider(StackPanel parent, string label,
-        double min, double max, double initial, string unit)
+    private Slider AddSlider(StackPanel parent, string label,
+        double min, double max, double initial, string unit, Action<double> apply, Func<VideoStabilizationSettings, double> read)
     {
         var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
         var name = new TextBlock
@@ -133,24 +130,21 @@ internal sealed class StabilizationPanel : UserControl
             Text = label, Foreground = Brush.Parse("#B8CBE1"),
             FontSize = 11, VerticalAlignment = VerticalAlignment.Center
         };
-        var value = new TextBlock
-        {
-            Text = initial.ToString("0.#") + unit,
-            Foreground = Brush.Parse("#DCE8F8"), FontSize = 11,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        Grid.SetColumn(value, 1);
-        row.Children.Add(name);
-        row.Children.Add(value);
-        parent.Children.Add(row);
         var slider = new Slider
         {
             Minimum = min, Maximum = max, Value = initial,
             HorizontalAlignment = HorizontalAlignment.Stretch
         };
-        slider.ValueChanged += (_, _) =>
-            value.Text = slider.Value.ToString("0.#") + unit;
+        var value = InspectorNumericEntry.ForSlider(slider, label, unit,
+            target: () => InspectorNumericEntry.ClipTarget(_host),
+            read: () => _host.SelectedClip is { } clip ? read(clip.Stabilization) : null,
+            write: apply, canWrite: () => !_host.IsSyncing && _host.StabilizingClipId is null, applyOnChange: false);
+        Grid.SetColumn(value, 1);
+        row.Children.Add(name);
+        row.Children.Add(value);
+        parent.Children.Add(row);
         parent.Children.Add(slider);
+        OnRelease(slider, () => InspectorNumericEntry.Apply(slider));
         return slider;
     }
 
@@ -158,6 +152,7 @@ internal sealed class StabilizationPanel : UserControl
     {
         slider.PointerReleased += (_, _) => apply();
         slider.LostFocus += (_, _) => apply();
+        slider.KeyUp += (_, _) => apply();
     }
 
     /// <summary>Show how far the running preparation has got.</summary>
@@ -173,7 +168,11 @@ internal sealed class StabilizationPanel : UserControl
             clip.SourceSequenceId is null &&
             asset is { HasVideo: true, IsStillImage: false };
         IsVisible = usable;
-        if (!usable) return;
+        if (!usable)
+        {
+            foreach (var slider in new[] { _smoothing, _shakiness, _zoom }) InspectorNumericEntry.Refresh(slider);
+            return;
+        }
         var settings = clip!.Stabilization;
         _enabled.IsChecked = settings.Enabled;
         _smoothing.Value = settings.SmoothingFrames;
@@ -194,6 +193,7 @@ internal sealed class StabilizationPanel : UserControl
         foreach (var control in new Control[] { _enabled, _smoothing, _shakiness, _zoom, _crop })
             control.IsEnabled = editable;
 
+        foreach (var slider in new[] { _smoothing, _shakiness, _zoom }) InspectorNumericEntry.Refresh(slider);
         _state.Text = !settings.Enabled
             ? "Off — original media is used."
             : active ? "Analysing / preparing stabilised source…"

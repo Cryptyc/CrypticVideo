@@ -75,7 +75,7 @@ internal sealed class MixerControls
         Func<AudioTrackSettings, double, AudioTrackSettings> write) =>
         Slider(label, min, max, unit,
             () => Track(track) is { } settings ? read(settings) : null,
-            value => _host.ChangeTrackMix(track, s => write(s, value)));
+            value => _host.ChangeTrackMix(track, s => write(s, value)), track);
 
     public Control MasterSlider(string label,
         double min, double max, string unit,
@@ -86,7 +86,7 @@ internal sealed class MixerControls
             value => _host.ChangeMasterMix(s => write(s, value)));
 
     private Control Slider(string label, double min, double max,
-        string unit, Func<double?> read, Action<double> write)
+        string unit, Func<double?> read, Action<double> write, int? track = null)
     {
         var grid = new Grid
         {
@@ -104,23 +104,16 @@ internal sealed class MixerControls
             SmallChange = max - min <= 2 ? .05 : .5, LargeChange = max - min <= 2 ? .2 : 2,
             VerticalAlignment = VerticalAlignment.Center
         };
-        var valueText = new TextBlock
-        {
-            FontSize = 10, VerticalAlignment = VerticalAlignment.Center,
-            Foreground = Brush.Parse("#B6C0D0")
-        };
-        string Format() => slider.Value.ToString("0.##", CultureInfo.CurrentCulture) +
-            (unit.Length == 0 ? "" : " " + unit);
-        slider.ValueChanged += (_, _) =>
-        {
-            valueText.Text = Format();
-            if (!_localSync && !_host.IsSyncing) write(slider.Value);
-        };
+        var valueText = InspectorNumericEntry.ForSlider(slider, label, unit, 68,
+            target: () => InspectorNumericEntry.ProjectTarget(_host,
+                track is { } i && i >= 0 && i < _host.Project.Tracks.Count ? _host.Project.Tracks[i].Id : null),
+            read: read, write: write,
+            canWrite: () => !_localSync && !_host.IsSyncing, fixedTarget: true);
         _sync.Add(() =>
         {
             if (read() is not { } value) return;
             slider.Value = value;
-            valueText.Text = Format();
+            InspectorNumericEntry.Refresh(slider);
         });
         Grid.SetColumn(slider, 1);
         Grid.SetColumn(valueText, 2);
@@ -139,6 +132,7 @@ internal sealed class MixerControls
         Func<T> read, Action<T> write)
     {
         var box = new ComboBox { FontSize = 11, HorizontalAlignment = HorizontalAlignment.Stretch };
+        Avalonia.Automation.AutomationProperties.SetName(box, label);
         T[] current = Array.Empty<T>();
         string[] captions = Array.Empty<string>();
         bool syncing = false;
@@ -218,7 +212,7 @@ internal sealed class MixerControls
             panPanel.Children.Add(Slider(label, min, max, "",
                 () => read(Route(track).SurroundPan ?? new()),
                 v => SetRoute(track, r => r with { MasterSpeaker = MixerSpeakerPosition.Pan51,
-                    SurroundPan = edit(r.SurroundPan ?? new(), v) })));
+                    SurroundPan = edit(r.SurroundPan ?? new(), v) }), track));
         }
         Pan("Left / right", -1, 1, p => p.X, (p, v) => p with { X = v });
         Pan("Front / rear", -1, 1, p => p.Y, (p, v) => p with { Y = v });

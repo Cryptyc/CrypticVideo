@@ -260,9 +260,11 @@ internal sealed class MaskPanel : UserControl
             var index=Selection.Vertex;
             var point=chosen.UntrackedVerticesAt(pinTime)[index];
             AddSlider(chosen.Id,"Corner X",0,1,point.X,(m,v)=>
-                CornerPinFilter.EditCorner(m,pinTime,index,v,m.UntrackedVerticesAt(pinTime)[index].Y,clip.Duration),canEdit);
+                CornerPinFilter.EditCorner(m,pinTime,index,v,m.UntrackedVerticesAt(pinTime)[index].Y,clip.Duration),canEdit,
+                m => m.UntrackedVerticesAt(pinTime)[index].X);
             AddSlider(chosen.Id,"Corner Y",0,1,point.Y,(m,v)=>
-                CornerPinFilter.EditCorner(m,pinTime,index,m.UntrackedVerticesAt(pinTime)[index].X,v,clip.Duration),canEdit);
+                CornerPinFilter.EditCorner(m,pinTime,index,m.UntrackedVerticesAt(pinTime)[index].X,v,clip.Duration),canEdit,
+                m => m.UntrackedVerticesAt(pinTime)[index].Y);
             var buttons=new WrapPanel {Orientation=Orientation.Horizontal};
             var set=new Button {Content="+ Key",IsEnabled=canEdit};
             set.Click+=(_,_)=>Mutate(m=>CornerPinFilter.SetKey(m,pinTime,clip.Duration));
@@ -356,18 +358,18 @@ internal sealed class MaskPanel : UserControl
         else
         {
             AddSlider(id, "Centre X", 0, 1, centre.X,
-                (m, v) => m.PlaceAt(time, v, m.CenterAt(time).Y), editable);
+                (m, v) => m.PlaceAt(time, v, m.CenterAt(time).Y), editable, m => m.CenterAt(time).X);
             AddSlider(id, "Centre Y", 0, 1, centre.Y,
-                (m, v) => m.PlaceAt(time, m.CenterAt(time).X, v), editable);
+                (m, v) => m.PlaceAt(time, m.CenterAt(time).X, v), editable, m => m.CenterAt(time).Y);
             AddSlider(id, "Width", .02, 1.5, chosen.Width,
-                (m, v) => m with { Width = v }, editable);
+                (m, v) => m with { Width = v }, editable, m => m.Width);
             AddSlider(id, "Height", .02, 1.5, chosen.Height,
-                (m, v) => m with { Height = v }, editable);
+                (m, v) => m with { Height = v }, editable, m => m.Height);
         }
         AddSlider(id, "Feather", 0, .25, chosen.Feather,
-            (m, v) => m with { Feather = v }, editable);
+            (m, v) => m with { Feather = v }, editable, m => m.Feather);
         AddSlider(id, "Motion blur shutter (seconds)",0,.1,chosen.MotionBlurSeconds,
-            (m,v)=>m with { MotionBlurSeconds=v },editable);
+            (m,v)=>m with { MotionBlurSeconds=v },editable, m => m.MotionBlurSeconds);
         var shutterSamples=new ComboBox { ItemsSource=new[]{"3 shutter samples","5 shutter samples","7 shutter samples"},
             SelectedIndex=(chosen.MotionBlurSamples-3)/2,IsEnabled=editable,
             HorizontalAlignment=HorizontalAlignment.Stretch };
@@ -535,19 +537,21 @@ internal sealed class MaskPanel : UserControl
         {
             var index = Selection.Vertex;
             var v = chosen.UntrackedVerticesAt(time)[index];
-            void Handle(string label, double value, Func<MaskVertex,double,MaskVertex> change) =>
+            void Handle(string label, double value, Func<MaskVertex,double,MaskVertex> change, Func<MaskVertex,double> read) =>
                 AddSlider(chosen.Id,label,-.5,.5,Math.Clamp(value,-.5,.5),
-                    (m,n) => m.EditVertexAt(time,index,p => change(p,n)),editable);
-            Handle("Incoming tangent X",v.InX,(p,n)=>p with { InX=n });
-            Handle("Incoming tangent Y",v.InY,(p,n)=>p with { InY=n });
-            Handle("Outgoing tangent X",v.OutX,(p,n)=>p with { OutX=n });
-            Handle("Outgoing tangent Y",v.OutY,(p,n)=>p with { OutY=n });
+                    (m,n) => m.EditVertexAt(time,index,p => change(p,n)),editable,
+                    m => read(m.UntrackedVerticesAt(time)[index]));
+            Handle("Incoming tangent X",v.InX,(p,n)=>p with { InX=n }, p => p.InX);
+            Handle("Incoming tangent Y",v.InY,(p,n)=>p with { InY=n }, p => p.InY);
+            Handle("Outgoing tangent X",v.OutX,(p,n)=>p with { OutX=n }, p => p.OutX);
+            Handle("Outgoing tangent Y",v.OutY,(p,n)=>p with { OutY=n }, p => p.OutY);
             var reset = new Button { Content = "Reset tangents", IsEnabled = editable };
             reset.Click += (_,_) => Mutate(m => m.EditVertexAt(time,index,p =>
                 p with { InX=0, InY=0, OutX=0, OutY=0 }));
             _settings.Children.Add(reset);
             AddSlider(chosen.Id,"Outgoing edge feather",0,.25,v.EdgeFeather ?? chosen.Feather,
-                (m,n) => m.EditVertexAt(time,index,p => p with { EdgeFeather=n }),editable);
+                (m,n) => m.EditVertexAt(time,index,p => p with { EdgeFeather=n }),editable,
+                m => m.UntrackedVerticesAt(time)[index].EdgeFeather ?? m.Feather);
             var inherit = new Button { Content = "Use mask feather", IsEnabled=editable };
             inherit.Click += (_,_) => Mutate(m => m.EditVertexAt(time,index,p => p with { EdgeFeather=null }));
             _settings.Children.Add(inherit);
@@ -651,11 +655,11 @@ internal sealed class MaskPanel : UserControl
     }
 
     private void AddSlider(string id, string name, double minimum, double maximum,
-        double value, Func<ClipMask, double, ClipMask> update, bool editable)
+        double value, Func<ClipMask, double, ClipMask> update, bool editable, Func<ClipMask, double> read)
     {
         var header = new TextBlock
         {
-            Text = $"{name}  {value:0.000}",
+            Text = name,
             FontSize = 11, Foreground = Brush.Parse("#E3EEFF")
         };
         var slider = new Slider
@@ -663,12 +667,18 @@ internal sealed class MaskPanel : UserControl
             Minimum = minimum, Maximum = maximum, Value = value,
             IsEnabled = editable, HorizontalAlignment = HorizontalAlignment.Stretch
         };
-        slider.ValueChanged += (_, _) =>
-        {
-            header.Text = $"{name}  {slider.Value:0.000}";
-            ChangeLive(id, mask => update(mask, slider.Value));
-        };
-        _settings.Children.Add(header);
+        var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+        row.Children.Add(header);
+        var entry = InspectorNumericEntry.ForSlider(slider, name, "",
+            target: () => InspectorNumericEntry.ClipTarget(_host, (Selection.MaskId, Selection.Vertex,
+                _host.SelectedClip is { } selected ? ClipTime(selected) : 0)),
+            read: () => _host.SelectedClip?.Masks.FirstOrDefault(m => m.Id == id) is { } current ? read(current) : null,
+            write: requested => ChangeLive(id, m => update(m, requested)),
+            canWrite: () => !_syncing && !_host.IsSyncing && !_host.IsTrackingMask &&
+                _host.SelectedClip?.Masks.Any(m => m.Id == id) == true, fixedTarget: true);
+        Grid.SetColumn(entry, 1);
+        row.Children.Add(entry);
+        _settings.Children.Add(row);
         _settings.Children.Add(slider);
     }
 

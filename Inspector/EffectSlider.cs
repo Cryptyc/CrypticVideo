@@ -107,7 +107,11 @@ internal sealed class EffectSlider : UserControl
         {
             Content = "Reset", Classes = { "ghost" }, Padding = new Thickness(7, 4)
         };
-        ToolTip.SetTip(reset, $"Reset {title}");
+        ToolTip.SetTip(reset, $"Reset {title} to {Format(defaultValue)} {unit}");
+        ToolTip.SetTip(_entry, $"{title}: {Format(minimum)} to {Format(maximum)} {unit}. Enter commits; Escape cancels.");
+        Avalonia.Automation.AutomationProperties.SetName(_entry, title + " value");
+        Avalonia.Automation.AutomationProperties.SetName(_slider, title);
+        Avalonia.Automation.AutomationProperties.SetName(reset, "Reset " + title);
         reset.Click += (_, _) => CommitUserValue(defaultValue);
 
         var right = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 3 };
@@ -171,6 +175,12 @@ internal sealed class EffectSlider : UserControl
         _entry.LostFocus += (_, _) => CommitEntry(explicitEnter: false);
         _entry.KeyDown += (_, e) =>
         {
+            if (e.Key == Key.Escape)
+            {
+                SetReadout(_slider.Value);
+                e.Handled = true;
+                return;
+            }
             if (e.Key != Key.Enter) return;
             CommitEntry(explicitEnter: true);
             e.Handled = true;

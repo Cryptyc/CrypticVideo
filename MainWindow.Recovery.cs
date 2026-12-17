@@ -61,7 +61,9 @@ public partial class MainWindow
             // Avoid offering recovery while the user is working in this
             // instance, and never restore a journal owned by a live process.
             if (_projectPath is not null || _dirty) return;
+            var stamp = CaptureReplacement();
             var recovery = await RecoveryJournal.FirstValidAsync(session.ProjectPath);
+            if (!ReplacementCurrent(stamp)) return;
             if (recovery is null)
             {
                 DiagnosticsLog.Write("Crash journal has no valid recovery data: " +
@@ -78,7 +80,7 @@ public partial class MainWindow
                 "\n\nRestore a separate editable copy? The original file " +
                 "and autosave are preserved until you explicitly save or discard.",
                 "Restore", "Later", "Dismiss");
-            if (response == "Later") return;
+            if (!ReplacementCurrent(stamp) || response == "Later") return;
             if (response == "Dismiss")
             {
                 RecoveryJournal.Dismiss(session);
@@ -88,9 +90,12 @@ public partial class MainWindow
             {
                 var document = recovery.Value.Document;
                 var loaded = ProjectFileService.ToModel(document, recovery.Value.Path);
-                ApplyProject(loaded, session.ProjectPath, document.MediaInspectorSwapped,
-                    document.LeftDockWidth, document.RightDockWidth, true);
-                RefreshRecoveryJournal();
+                if (!await ReplaceProjectUnderGatesAsync(stamp, () =>
+                {
+                    ApplyProject(loaded, session.ProjectPath, document.MediaInspectorSwapped,
+                        document.LeftDockWidth, document.RightDockWidth, true);
+                    RefreshRecoveryJournal();
+                })) return;
                 var repaired = await ReportLoadRepairsAsync(document, recovery.Value.Path);
                 var warnings = ProjectIntegrityService.Check(loaded);
                 SetStatus("Restored session: " + label + " • " +
@@ -118,6 +123,7 @@ public partial class MainWindow
         try
         {
             var current = _projectPath;
+            var source = CaptureReplacement();
             var files = RecoveryJournal.CandidatePaths(current)
                 .Where(File.Exists)
                 .Select(path => (Path: path, Date: File.GetLastWriteTime(path)))
@@ -201,26 +207,23 @@ public partial class MainWindow
             panel.Children.Add(actions);
             dialog.Content = panel;
             var path = await dialog.ShowDialog<string>(this);
-            if (string.IsNullOrEmpty(path) || !await ConfirmReplaceProjectAsync()) return;
-            var doc = await ProjectFileService.ReadAsync(path);
-            var model = ProjectFileService.ToModel(doc, path);
-            await _importGate.WaitAsync();
-            try
+            if (string.IsNullOrEmpty(path) || !ReplacementCurrent(source)) return;
+            await RunProjectReplacementAsync(async stamp =>
             {
-                await _saveGate.WaitAsync();
-                try
+                if (!ReferenceEquals(source.Project, stamp.Project) || source.Path != stamp.Path) return;
+                var doc = await ProjectFileService.ReadAsync(path);
+                var model = ProjectFileService.ToModel(doc, path);
+                if (!await ReplaceProjectUnderGatesAsync(stamp, () =>
                 {
                     ApplyProject(model, current, doc.MediaInspectorSwapped,
                         doc.LeftDockWidth, doc.RightDockWidth, true);
                     RefreshRecoveryJournal();
-                }
-                finally { _saveGate.Release(); }
-            }
-            finally { _importGate.Release(); }
-            var repaired = await ReportLoadRepairsAsync(doc, path);
-            SetStatus("Recovered selected snapshot: " + path +
-                (repaired ? " (" + RepairSummary(doc) + ")" : "") +
-                ". Save to keep these changes.");
+                })) return;
+                var repaired = await ReportLoadRepairsAsync(doc, path);
+                SetStatus("Recovered selected snapshot: " + path +
+                    (repaired ? " (" + RepairSummary(doc) + ")" : "") +
+                    ". Save to keep these changes.");
+            });
         }
         catch (Exception ex)
         {

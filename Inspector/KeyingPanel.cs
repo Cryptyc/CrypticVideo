@@ -87,24 +87,24 @@ internal sealed class KeyingPanel : UserControl
         colorRow.Children.Add(_pick);
         _chromaControls.Children.Add(colorRow);
         _similarity = AddSlider(_chromaControls, "Similarity", .01, 1, .18,
-            value => Change(s => s with { Similarity = value }));
+            value => Change(s => s with { Similarity = value }), s => s.Similarity);
         _blend = AddSlider(_chromaControls, "Edge blend", 0, 1, .06,
-            value => Change(s => s with { Blend = value }));
+            value => Change(s => s with { Blend = value }), s => s.Blend);
         _despill = AddSlider(_chromaControls, "Green / blue despill", 0, 1, .4,
-            value => Change(s => s with { Despill = value }));
+            value => Change(s => s with { Despill = value }), s => s.Despill);
         panel.Children.Add(_chromaControls);
 
         _lumaControls = new StackPanel { Spacing = 7 };
         _lumaThreshold = AddSlider(_lumaControls, "Luma threshold", 0, 1, .5,
-            value => Change(s => s with { LumaThreshold = value }));
+            value => Change(s => s with { LumaThreshold = value }), s => s.LumaThreshold);
         _lumaTolerance = AddSlider(_lumaControls, "Luma tolerance", 0, 1, .1,
-            value => Change(s => s with { LumaTolerance = value }));
+            value => Change(s => s with { LumaTolerance = value }), s => s.LumaTolerance);
         _lumaSoftness = AddSlider(_lumaControls, "Luma softness", 0, 1, .06,
-            value => Change(s => s with { LumaSoftness = value }));
+            value => Change(s => s with { LumaSoftness = value }), s => s.LumaSoftness);
         panel.Children.Add(_lumaControls);
 
         _edgeFeather = AddSlider(panel, "Matte edge feather (pixels)", 0, 12, 0,
-            value => Change(s => s with { EdgeFeather = (int)Math.Round(value) }));
+            value => Change(s => s with { EdgeFeather = (int)Math.Round(value) }), s => s.EdgeFeather);
         panel.Children.Add(new TextBlock
         {
             Text = "Larger similarity removes a wider range of screen colours. " +
@@ -117,8 +117,8 @@ internal sealed class KeyingPanel : UserControl
         Content = panel;
     }
 
-    private static Slider AddSlider(StackPanel parent, string name,
-        double min, double max, double initial, Action<double> onChanged)
+    private Slider AddSlider(StackPanel parent, string name,
+        double min, double max, double initial, Action<double> onChanged, Func<VideoKeySettings, double> read)
     {
         var header = new Grid
         {
@@ -130,25 +130,20 @@ internal sealed class KeyingPanel : UserControl
             Foreground = Brush.Parse("#C4D5E9"),
             VerticalAlignment = VerticalAlignment.Center
         });
-        var display = new TextBlock
-        {
-            Text = initial.ToString("0.###", CultureInfo.InvariantCulture),
-            FontSize = 11, Foreground = Brush.Parse("#E4ECFC")
-        };
-        Grid.SetColumn(display, 1);
-        header.Children.Add(display);
-        parent.Children.Add(header);
         var slider = new Slider
         {
             Minimum = min, Maximum = max, Value = initial,
             HorizontalAlignment = HorizontalAlignment.Stretch
         };
-        slider.ValueChanged += (_, _) =>
-        {
-            display.Text = slider.Value.ToString("0.###", CultureInfo.InvariantCulture);
-            onChanged(slider.Value);
-        };
-        parent.Children.Add(slider);
+        var display = InspectorNumericEntry.ForSlider(slider, name, "",
+            target: () => InspectorNumericEntry.ClipTarget(_host),
+            read: () => _host.SelectedClip is { } clip ? read(clip.VideoKey) : null,
+            write: onChanged, canWrite: () => !_host.IsSyncing);
+        Grid.SetColumn(display, 1);
+        header.Children.Add(display);
+        var row = new StackPanel { Spacing = 3 };
+        row.Children.Add(header); row.Children.Add(slider); parent.Children.Add(row);
+        slider.PropertyChanged += (_, e) => { if (e.Property == Control.IsVisibleProperty) row.IsVisible = slider.IsVisible; };
         return slider;
     }
 
@@ -164,6 +159,8 @@ internal sealed class KeyingPanel : UserControl
         IsVisible = applicable;
         if (!applicable)
         {
+            foreach (var slider in new[] { _similarity, _blend, _despill, _lumaThreshold, _lumaTolerance, _lumaSoftness, _edgeFeather })
+                InspectorNumericEntry.Refresh(slider);
             _host.CancelKeyColorPicker();
             return;
         }
@@ -186,6 +183,8 @@ internal sealed class KeyingPanel : UserControl
             _lumaTolerance, _lumaSoftness, _edgeFeather, _pick
         })
             control.IsEnabled = editable;
+        foreach (var slider in new[] { _similarity, _blend, _despill, _lumaThreshold, _lumaTolerance, _lumaSoftness, _edgeFeather })
+            InspectorNumericEntry.Refresh(slider);
         ShowPicking(_host.IsPickingKeyColor);
         UpdateModeVisibility();
     }

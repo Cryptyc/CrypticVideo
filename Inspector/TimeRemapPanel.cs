@@ -19,7 +19,8 @@ internal sealed class TimeRemapPanel : UserControl
     private readonly IClipEditHost _host;
     private readonly CheckBox _enabled, _reverse;
     private readonly Slider _speed;
-    private readonly TextBlock _speedValue, _details;
+    private readonly TextBox _speedValue;
+    private readonly TextBlock _details;
     private readonly ComboBox _easing, _audio, _frames;
     private readonly SpeedRampCurveEditor _graph;
     // The selected clip's speed map when a curve drag started, so an
@@ -91,14 +92,8 @@ internal sealed class TimeRemapPanel : UserControl
             Maximum = ClipTimeRemap.MaximumSpeed, Value = 1,
             HorizontalAlignment = HorizontalAlignment.Stretch
         };
-        _speedValue = new TextBlock
-        {
-            Text = "1×", FontSize = 11,
-            Foreground = Brush.Parse("#DDE8F8"), Width = 36,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        _speed.ValueChanged += (_, _) =>
-            _speedValue.Text = _speed.Value.ToString("0.##") + "×";
+        _speedValue = InspectorNumericEntry.ForSlider(_speed, "Constant speed", "×", target: () => InspectorNumericEntry.ClipTarget(_host), canWrite: () => !_host.IsSyncing);
+        ToolTip.SetTip(_speedValue, "Enter sets the speed field; use Apply constant speed to edit the clip.");
         speedBar.Children.Add(_speed);
         Grid.SetColumn(_speedValue, 1);
         speedBar.Children.Add(_speedValue);
@@ -273,13 +268,14 @@ internal sealed class TimeRemapPanel : UserControl
     {
         var eligible = Eligible(clip);
         IsVisible = eligible;
-        if (!eligible) return;
+        if (!eligible) { InspectorNumericEntry.Refresh(_speed); return; }
         var project = _host.Project;
         var config = clip!.TimeRemap;
         var unlocked = !project.LockedTracks[clip.TrackIndex];
         _enabled.IsChecked = config.Enabled;
         _reverse.IsChecked = config.Enabled && config.Reverse;
         _speed.Value = config.SpeedAt(0) <= 0 ? 1 : config.SpeedAt(0);
+        InspectorNumericEntry.Refresh(_speed);
         _easing.SelectedIndex = (int)config.Interpolation;
         _audio.SelectedIndex = (int)config.AudioMode;
         _frames.SelectedIndex = (int)config.FrameInterpolation;

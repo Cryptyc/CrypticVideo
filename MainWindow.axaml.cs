@@ -13,6 +13,7 @@ using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using Avalonia.Platform.Storage;
 using CrypticVideo.Models;
 using CrypticVideo.Controls;
@@ -180,6 +181,7 @@ public partial class MainWindow : Window
         };
         TimelineScroll.ScrollChanged += (_, _) => UpdateTimelineViewport();
         TimelineScroll.SizeChanged += (_, _) => UpdateTimelineViewport();
+        SizeChanged += (_, _) => ConstrainDockDimensionsToClient();
         Timeline.SelectionChanged += OnTimelineSelectionChanged;
         Timeline.KeyframeActivated += (property, time) =>
         {
@@ -288,6 +290,7 @@ public partial class MainWindow : Window
         UpdateTimecode();
         UpdateInspector();
         UpdateProjectTitle();
+        UpdateProfessionalShortcutHints();
         // Preview/tunnel frame-step bindings before timeline children can
         // consume arrow keys. Other editor shortcuts keep normal bubbling.
         AddHandler(InputElement.KeyDownEvent, MainWindow_FrameStepKeyDown,
@@ -301,9 +304,13 @@ public partial class MainWindow : Window
         }
         Opened += async (_, _) =>
         {
-            await TryRestoreCrashedSessionAsync();
-            if (_projectPath is null && !_dirty && !_handledCrashRecoveryPrompt)
-                await TryRecoverUntitledAsync();
+            RestoreStartupWorkspace();
+            await RunProjectReplacementAsync(async _ =>
+            {
+                await TryRestoreCrashedSessionAsync();
+                if (!_closing && _projectPath is null && !_dirty && !_handledCrashRecoveryPrompt)
+                    await TryRecoverUntitledAsync();
+            }, confirm: false, requireClean: true);
         };
         _autosaveTimer.Tick += async (_, _) => await AutosaveAsync();
         _autosaveTimer.Start();
@@ -351,6 +358,7 @@ public partial class MainWindow : Window
             _beatWindow?.Close();
             _colourMatchCancellation?.Cancel();
             _colourMatchWindow?.Close();
+            _activityWindow?.Close();
             _rendererDiagnosticsWindow?.Close();
             _resourceMonitorWindow?.Close();
             if (_d3dInteropPreview is not null)
@@ -619,13 +627,14 @@ public partial class MainWindow : Window
             RefreshRecoveryJournal();
             DiagnosticsLog.Write("Project saved: " + path);
             UpdateProjectTitle();
+            RememberRecentProject(path!);
             SetStatus($"Project saved: {path}");
             return true;
         }
         catch (Exception ex)
         {
             await ShowMessageAsync("Save failed", ex.Message);
-            SetStatus($"Could not save project: {ex.Message}");
+            SetStatus($"Could not save project: {ex.Message}", isError: true);
             DiagnosticsLog.Write("Save project failed", ex);
             return false;
         }
@@ -640,28 +649,22 @@ public partial class MainWindow : Window
             FileTypeFilter = new[] { ProjectPickerType() }
         });
         var path = files.FirstOrDefault()?.TryGetLocalPath();
-        if (path is null || !await ConfirmReplaceProjectAsync()) return;
-        await OpenProjectPathAsync(path);
+        if (path is not null) await OpenProjectWithConfirmationAsync(path);
     }
 
     private async void NewProject_Click(object? sender, RoutedEventArgs e)
     {
-        if (!await ConfirmReplaceProjectAsync()) return;
-        // Wait for in-flight import and autosave I/O before swapping models.
-        await _importGate.WaitAsync();
-        try
+        await RunProjectReplacementAsync(async stamp =>
         {
-            await _saveGate.WaitAsync();
-            try
+            await ReplaceProjectUnderGatesAsync(stamp, () =>
             {
-                if (_dirty) RemoveAutosave(_projectPath); // Explicit discard only.
+                var discard = _dirty;
                 ApplyProject(new EditorProject(), null, false, 310, 290, isRecovery: false);
+                if (discard) RemoveAutosave(stamp.Path);
                 RefreshRecoveryJournal();
                 SetStatus("New project created.");
-            }
-            finally { _saveGate.Release(); }
-        }
-        finally { _importGate.Release(); }
+            });
+        });
     }
 
     // Existing operation tokens are captured when each project job begins,
@@ -683,30 +686,33 @@ public partial class MainWindow : Window
         _reviewPackageCancellation?.Cancel();
     }
 
-    private async Task<bool> ConfirmReplaceProjectAsync()
+    private async Task<ProjectReplacementStamp?> ConfirmReplacementAsync()
     {
-        // Dirty publication is deferred until the gesture commits. Never
-        // interpret an open edit as a clean document when replacing/closing.
+        if (_closing) return null;
+        // Dirty publication is deferred until the gesture commits.
         if (_effectHistoryTimer.IsEnabled) CommitEdit();
         if (_pendingEdit is not null)
         {
             SetStatus("Finish the active timeline edit before closing or replacing the project.");
-            return false;
+            return null;
         }
-        if (!_dirty) return true;
-        var confirmedProject = _project;
-        var confirmedRevision = _documentRevision;
+        var confirmed = CaptureReplacement();
+        if (!_dirty) return confirmed;
         var answer = await AskAsync("Unsaved changes",
             "Save your changes before replacing this project?", "Save", "Discard", "Cancel");
-        if (!ReferenceEquals(confirmedProject, _project) || _pendingEdit is not null ||
-            confirmedRevision != _documentRevision) return false;
+        if (!ReplacementCurrent(confirmed)) return null;
         if (answer == "Save")
-            return await SaveProjectAsync(choosePath: false) &&
-                ReferenceEquals(confirmedProject, _project) && !_dirty && _pendingEdit is null;
-        return answer == "Discard";
+        {
+            if (!await SaveProjectAsync(choosePath: false) || _closing ||
+                !ReferenceEquals(confirmed.Project, _project) || _dirty || _pendingEdit is not null ||
+                confirmed.Revision != _documentRevision) return null;
+            // Save As may legitimately have assigned a path to an untitled project.
+            return CaptureReplacement();
+        }
+        return answer == "Discard" ? confirmed : null;
     }
 
-    private async Task OpenProjectPathAsync(string path)
+    private async Task OpenProjectPathAsync(string path, ProjectReplacementStamp stamp)
     {
         try
         {
@@ -742,21 +748,19 @@ public partial class MainWindow : Window
 
             // Do not discard the currently open project until the new one has
             // been parsed and validated (including every clip/media reference).
-            await _importGate.WaitAsync();
-            try
+            if (!await ReplaceProjectUnderGatesAsync(stamp, () =>
             {
-                await _saveGate.WaitAsync();
-                try
-                {
-                    if (_dirty) RemoveAutosave(_projectPath); // Explicit discard only.
-                    ApplyProject(loaded, path, data.MediaInspectorSwapped,
-                        data.LeftDockWidth, data.RightDockWidth, recovered);
-                    RefreshRecoveryJournal();
-                }
-                finally { _saveGate.Release(); }
-            }
-            finally { _importGate.Release(); }
+                var discard = _dirty;
+                ApplyProject(loaded, path, data.MediaInspectorSwapped,
+                    data.LeftDockWidth, data.RightDockWidth, recovered);
+                // Do not delete the autosave just selected as the recovery
+                // source, nor discard the old sidecar before a successful swap.
+                if (discard && !(recovered && string.Equals(stamp.Path, path, StringComparison.OrdinalIgnoreCase)))
+                    RemoveAutosave(stamp.Path);
+                RefreshRecoveryJournal();
+            })) return;
 
+            RememberRecentProject(path);
             var repaired = await ReportLoadRepairsAsync(data, readPath);
             var missing = loaded.Media.Where(m => m.IsMissing).ToArray();
             if (missing.Length > 0)
@@ -776,7 +780,7 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             await ShowMessageAsync("Unable to open project", ex.Message);
-            SetStatus($"Open failed: {ex.Message}");
+            SetStatus($"Open failed: {ex.Message}", isError: true);
             DiagnosticsLog.Write("Open project failed", ex);
         }
     }
@@ -831,8 +835,7 @@ public partial class MainWindow : Window
             _mediaSearch = "";
             if (_mediaSearchBox is not null) _mediaSearchBox.Text = "";
             _swapped = swapped;
-            WorkspaceGrid.ColumnDefinitions[0].Width = new GridLength(Math.Clamp(leftWidth, 150, 1200));
-            WorkspaceGrid.ColumnDefinitions[4].Width = new GridLength(Math.Clamp(rightWidth, 150, 1200));
+            ApplyFittedDockDimensions(leftWidth, rightWidth);
             RebuildTrackDependentPanels();
             RefreshSequencePicker();
             RefreshMediaBin();
@@ -860,9 +863,11 @@ public partial class MainWindow : Window
     {
         var path = ProjectFileService.UntitledAutosavePath;
         if (!File.Exists(path) || _projectPath is not null || _dirty) return;
+        var stamp = CaptureReplacement();
         var answer = await AskAsync("Recover unsaved project",
             "A previous unsaved project was recovered from the autosave folder. Restore it?",
             "Recover", "Discard");
+        if (!ReplacementCurrent(stamp)) return;
         if (answer != "Recover")
         {
             if (answer == "Discard") RemoveAutosave(null);
@@ -872,9 +877,12 @@ public partial class MainWindow : Window
         {
             var data = await ProjectFileService.ReadAsync(path);
             var loaded = ProjectFileService.ToModel(data, path);
-            ApplyProject(loaded, null, data.MediaInspectorSwapped,
-                data.LeftDockWidth, data.RightDockWidth, isRecovery: true);
-            RefreshRecoveryJournal();
+            if (!await ReplaceProjectUnderGatesAsync(stamp, () =>
+            {
+                ApplyProject(loaded, null, data.MediaInspectorSwapped,
+                    data.LeftDockWidth, data.RightDockWidth, isRecovery: true);
+                RefreshRecoveryJournal();
+            })) return;
             var repaired = await ReportLoadRepairsAsync(data, path);
             var missing = loaded.Media.Where(m => m.IsMissing).ToArray();
             if (missing.Length > 0) await ShowMissingMediaWarningAsync(missing);
@@ -906,7 +914,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            SetStatus($"Autosave failed: {ex.Message}");
+            SetStatus($"Autosave failed: {ex.Message}", isError: true);
             DiagnosticsLog.Write("Autosave failed", ex);
         }
         finally { _saveGate.Release(); }
@@ -1042,6 +1050,7 @@ public partial class MainWindow : Window
             // Mark the editor as shutting down before Avalonia closes
             // owned floating windows, so the detached timeline's Closed
             // handler cannot reattach controls during owner teardown.
+            SaveWorkspaceOnExit();
             _closing = true;
             _embeddedHdrPreparation?.Cancel();
             if (_nativeHdrMonitor is not null || _embeddedHdr is not null || !_embeddedHdrRetirement.IsCompleted ||
@@ -1076,10 +1085,13 @@ public partial class MainWindow : Window
         _closeDialogActive = true;
         try
         {
-            if (!await ConfirmReplaceProjectAsync()) return;
-            if (_dirty) RemoveAutosave(_projectPath);
-            _allowClose = true;
-            Close();
+            if (await ConfirmReplacementAsync() is not { } stamp) return;
+            await ReplaceProjectUnderGatesAsync(stamp, () =>
+            {
+                if (_dirty) RemoveAutosave(_projectPath);
+                _allowClose = true;
+                Close();
+            });
         }
         finally { _closeDialogActive = false; }
     }
@@ -1511,6 +1523,8 @@ public partial class MainWindow : Window
             MinHeight = 280, Background = EditorTheme.Canvas,
             Content = _panels[key]
         };
+        floating.AddHandler(InputElement.KeyDownEvent, MainWindow_FrameStepKeyDown, RoutingStrategies.Tunnel);
+        floating.KeyDown += MainWindow_KeyDown;
         _floating[key] = floating;
         floating.Closed += (_, _) =>
         {
@@ -1952,7 +1966,14 @@ public partial class MainWindow : Window
         if (_viewerTimecode is not null) _viewerTimecode.Text = tc;
     }
 
-    private void SetStatus(string message) => StatusText.Text = message;
+    private void SetStatus(string message) => SetStatus(message, false);
+
+    private void SetStatus(string message, bool isError)
+    {
+        StatusText.Text = message;
+        ToolTip.SetTip(StatusText, message);
+        _editorActivity.Add(message, DateTimeOffset.Now, isError);
+    }
 
     /// <summary>
     /// A UI action failed but the editor kept running (see UiErrorGuard).
@@ -1972,7 +1993,7 @@ public partial class MainWindow : Window
                     includeStack: true);
             }
         }
-        SetStatus(UiErrorGuard.Describe(action, error));
+        SetStatus(UiErrorGuard.Describe(action, error), isError: true);
     }
 
 
@@ -2138,10 +2159,11 @@ public partial class MainWindow : Window
         DockTimeline();
         foreach (var window in _floating.Values.ToArray()) window.Close();
         _swapped = false;
-        _timelineDockHeight = new GridLength(390);
+        var fitted = FitDockDimensions(310, 360, 390);
+        _timelineDockHeight = new GridLength(fitted.Timeline);
         EditorRootGrid.RowDefinitions[4].Height = _timelineDockHeight;
-        WorkspaceGrid.ColumnDefinitions[0].Width = new GridLength(310);
-        WorkspaceGrid.ColumnDefinitions[4].Width = new GridLength(360);
+        WorkspaceGrid.ColumnDefinitions[0].Width = new GridLength(fitted.Left);
+        WorkspaceGrid.ColumnDefinitions[4].Width = new GridLength(fitted.Right);
         DockAll(); MarkDirty(); SetStatus("Workspace layout reset.");
     }
     private void Demo_Click(object? sender, RoutedEventArgs e)
@@ -2773,7 +2795,7 @@ public partial class MainWindow : Window
         PausePlayback();
         SetViewerPreviewFeedback("Playback failed · see status bar");
         DiagnosticsLog.Write("Preview playback failure: " + error);
-        SetStatus($"Preview error: {error}");
+        SetStatus($"Preview error: {error}", isError: true);
     }
 
     private void DisplayFrame(PreviewFrame frame)
@@ -3205,7 +3227,7 @@ public partial class MainWindow : Window
         // The multi-lane dope sheet owns arrow-key keyframe nudging while
         // focused. Do not intercept it in the editor's tunnelling frame-step
         // handler before the focused control receives its key event.
-        if (e.Source is KeyframeDopeSheet) return;
+        if (IsLocalKeyboardTarget(e.Source, includeKeyframes: true)) return;
         // Respect user-remapped shortcuts, including disabled/default-changed
         // arrow gestures. Never steal cursor movement from editable controls.
         var command = EditingShortcuts.Match(_editingShortcuts, e.Key, e.KeyModifiers);
@@ -3216,8 +3238,7 @@ public partial class MainWindow : Window
             "NudgeLeft" or "NudgeRight" or
             "MoveTrackUp" or "MoveTrackDown" or
             "PreviousKeyframe" or "NextKeyframe")) return;
-        if (e.Source is TextBox or ComboBox or Slider or NumericUpDown)
-            return;
+
         if (command is "StepBack" or "StepForward")
             StepFrame(command == "StepForward" ? 1 : -1);
         else DispatchKeyboardWorkflow(command);
@@ -3228,10 +3249,11 @@ public partial class MainWindow : Window
     {
         // Text editors keep their character/navigation keys. Application-level
         // save/open/delivery shortcuts remain accessible while editing text.
-        var editingText = e.Source is TextBox or ComboBox or Slider or NumericUpDown;
+        if (e.Handled || _closing) return;
+        var editingText = IsLocalKeyboardTarget(e.Source, includeKeyframes: true);
         var command = EditingShortcuts.Match(_editingShortcuts, e.Key, e.KeyModifiers);
         if (command is null || command.StartsWith("TrimMonitor", StringComparison.Ordinal)) return;
-        if (editingText && command is not ("Save" or "SaveAs" or "Open" or "New" or "Export"))
+        if (editingText && !ProfessionalUsability.IsGlobalCommand(command))
             return;
         DispatchShortcut(command, new RoutedEventArgs());
         e.Handled = true;

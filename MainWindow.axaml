@@ -8,7 +8,8 @@
   <Grid x:Name="EditorRootGrid" RowDefinitions="48,48,*,5,390,27">
     <!-- Application toolbar -->
     <Border Grid.Row="0" Background="#192331" BorderBrush="#465C78" BorderThickness="0,0,0,1">
-      <Grid ColumnDefinitions="Auto,*,Auto" Margin="17,0">
+      <Grid ColumnDefinitions="*,Auto" Margin="17,0">
+        <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
         <StackPanel Orientation="Horizontal" Spacing="14" VerticalAlignment="Center">
           <Border Background="#4C6EF5" Width="27" Height="24" CornerRadius="6"><TextBlock Text="CV" FontWeight="Bold" FontSize="12" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="White"/></Border>
           <TextBlock Text="CRYPTICVIDEO" FontWeight="Bold" FontSize="14" LetterSpacing="1.5" VerticalAlignment="Center"/>
@@ -17,6 +18,7 @@
             <MenuItem Header="File">
               <MenuItem Header="New Project" Click="NewProject_Click"/>
               <MenuItem Header="Open Project…" Click="OpenProject_Click"/>
+              <MenuItem Header="Recent projects…" Click="RecentProjects_Click"/>
               <MenuItem Header="New From Template…" Click="NewFromTemplate_Click"/>
               <Separator/>
               <MenuItem Header="Save Project" Click="SaveProject_Click"/>
@@ -125,6 +127,9 @@
               <MenuItem Header="Preferences…" Click="Options_Click"/>
               <MenuItem Header="Keyboard shortcuts…" Click="Shortcuts_Click"/>
               <MenuItem Header="Workspace layouts…" Click="WorkspaceLayouts_Click"/>
+              <MenuItem Header="Command palette…" Click="CommandPalette_Click"/>
+              <MenuItem Header="Find sequence…" Click="FindSequence_Click"/>
+              <MenuItem Header="Activity &amp; preview status…" Click="ActivityStatus_Click"/>
               <Separator/>
               <MenuItem Header="Global Resource Jobs…" Click="ResourceMonitor_Click"/>
                <MenuItem Header="GPU Rendering Diagnostics &amp; Benchmarks…" Click="RendererDiagnostics_Click"/>
@@ -138,11 +143,13 @@
             </MenuItem>
           </Menu>
           <Button Classes="ghost" Content="View" Click="ViewMenu_Click"/>
+          <Button x:Name="CommandPaletteButton" Classes="ghost" Content="Commands…" Click="CommandPalette_Click"/>
           <Button Classes="ghost" Content="Help" Click="Help_Click"/>
+          <TextBlock x:Name="ProjectTitleLabel" Text="Untitled Project" Foreground="#C0CEE2" FontSize="13" VerticalAlignment="Center" MaxWidth="240" TextTrimming="CharacterEllipsis"/>
         </StackPanel>
-        <TextBlock x:Name="ProjectTitleLabel" Grid.Column="1" Text="Untitled Project" Foreground="#C0CEE2" FontSize="13" VerticalAlignment="Center" HorizontalAlignment="Center"/>
-        <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-          <Border Background="#253A33" CornerRadius="5" Padding="9,4"><TextBlock Text="●  FFMPEG PREVIEW" Foreground="#73CCA6" FontSize="10" FontWeight="Bold"/></Border>
+        </ScrollViewer>
+        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+          <Border Background="#253A33" CornerRadius="5" Padding="9,4"><TextBlock Text="PREVIEW" Foreground="#73CCA6" FontSize="10" FontWeight="Bold"/></Border>
           <Button Content="Save" Click="SaveProject_Click"/>
           <Button Content="Import Media" Classes="accent" Click="Import_Click"/>
           <Button Content="Deliver  ↗" Click="Export_Click"/>
@@ -152,7 +159,8 @@
 
     <!-- Workspace toolbar -->
     <Border Grid.Row="1" Background="#111722" BorderBrush="#465C78" BorderThickness="0,0,0,1">
-      <Grid ColumnDefinitions="*,Auto" Margin="16,0">
+      <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled" Margin="16,0">
+      <StackPanel Orientation="Horizontal" Spacing="12">
         <StackPanel Orientation="Horizontal" Spacing="9" VerticalAlignment="Center">
           <TextBlock Text="WORKSPACE" VerticalAlignment="Center" Foreground="#C0CEE2" FontSize="11" FontWeight="Bold" Margin="0,0,12,0"/>
           <Button x:Name="EditingWorkspaceButton" Content="Editing"
@@ -170,9 +178,9 @@
           <Button Content="Captions" Classes="ghost" FontWeight="SemiBold"
                   FontSize="12" Click="Captions_Click"
                   ToolTip.Tip="Edit subtitles, import/export SRT, and transcribe audio"/>
-          <Button Content="Deliver ↗" Classes="ghost" FontWeight="SemiBold"
+          <Button x:Name="WorkspaceDeliverButton" Content="Deliver ↗" Classes="ghost" FontWeight="SemiBold"
                   FontSize="12" Click="Export_Click"
-                  ToolTip.Tip="Open the background export queue (Ctrl+E)"/>
+                  ToolTip.Tip="Open the background export queue"/>
           <Border Background="#40506B" Width="1" Height="24" Margin="6,0"/>
           <TextBlock Text="SEQUENCE" FontSize="11" FontWeight="Bold"
                      Foreground="#ABC0E0" VerticalAlignment="Center"/>
@@ -186,7 +194,7 @@
           <Button Content="Nest…" Classes="ghost" Click="NestSequence_Click"
                   ToolTip.Tip="Insert another sequence as a clip at the playhead"/>
         </StackPanel>
-        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
           <TextBlock Text="LAYOUT" Foreground="#C0CEE2" VerticalAlignment="Center" FontSize="11" Margin="0,0,7,0"/>
           <Button Content="Layouts…" Click="WorkspaceLayouts_Click"
                   ToolTip.Tip="Save and restore your preferred panel and timeline arrangement"/>
@@ -195,7 +203,8 @@
                   ToolTip.Tip="Move the full timeline into its own resizable window, or dock it back here"/>
           <Button Content="Reset" Click="ResetLayout_Click"/>
         </StackPanel>
-      </Grid>
+      </StackPanel>
+      </ScrollViewer>
     </Border>
 
     <!-- Dockable editor panels: each header can float; splitters resize docks -->
@@ -294,9 +303,10 @@
 
     <!-- Status -->
     <Border Grid.Row="5" Background="#192331" BorderBrush="#465C78" BorderThickness="0,1,0,0">
-      <Grid ColumnDefinitions="*,Auto" Margin="12,0">
-        <TextBlock x:Name="StatusText" Text="Ready  •  File → Open/Save Project, or drag media from Explorer into the Media Bin." Foreground="#C0CEE2" FontSize="11" VerticalAlignment="Center"/>
-        <TextBlock Grid.Column="1" Text="CRYPTICVIDEO  0.25.0  •  WINDOWS" FontSize="10" Foreground="#C0CEE2" VerticalAlignment="Center"/>
+      <Grid ColumnDefinitions="*,Auto,Auto" Margin="12,0">
+        <TextBlock x:Name="StatusText" TextTrimming="CharacterEllipsis" Text="Ready  •  File → Open/Save Project, or drag media from Explorer into the Media Bin." Foreground="#C0CEE2" FontSize="11" VerticalAlignment="Center"/>
+        <Button Grid.Column="1" Content="Activity…" Classes="ghost" Padding="8,2" Click="ActivityStatus_Click" ToolTip.Tip="Recent messages and current preview/cache status"/>
+        <TextBlock Grid.Column="2" Text="CRYPTICVIDEO  0.25.0  •  WINDOWS" FontSize="10" Foreground="#C0CEE2" VerticalAlignment="Center"/>
       </Grid>
     </Border>
   </Grid>

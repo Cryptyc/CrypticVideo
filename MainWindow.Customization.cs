@@ -19,6 +19,7 @@ public partial class MainWindow
         if (window.UpdatedBindings is { } saved)
         {
             _editingShortcuts = saved;
+            UpdateProfessionalShortcutHints();
             SetStatus("Keyboard shortcuts saved. New bindings are active.");
         }
     }
@@ -168,6 +169,34 @@ public partial class MainWindow
         };
     }
 
+    private (double Left, double Right, double Timeline) FitDockDimensions(double left, double right, double timeline) =>
+        WorkspaceLayouts.Fit(left, right, timeline, ClientSize.Width, ClientSize.Height);
+
+    private void ApplyFittedDockDimensions(double left, double right)
+    {
+        var fitted = FitDockDimensions(left, right, _timelineDockHeight.Value);
+        WorkspaceGrid.ColumnDefinitions[0].Width = new GridLength(fitted.Left);
+        WorkspaceGrid.ColumnDefinitions[4].Width = new GridLength(fitted.Right);
+    }
+
+    private void ConstrainDockDimensionsToClient()
+    {
+        if (_closing || WorkspaceGrid is null || EditorRootGrid is null) return;
+        var left = WorkspaceGrid.ColumnDefinitions[0].Width.Value;
+        var right = WorkspaceGrid.ColumnDefinitions[4].Width.Value;
+        var fitted = FitDockDimensions(left, right, _timelineDockHeight.Value);
+        if (Math.Abs(left - fitted.Left) > .5) WorkspaceGrid.ColumnDefinitions[0].Width = new GridLength(fitted.Left);
+        if (Math.Abs(right - fitted.Right) > .5) WorkspaceGrid.ColumnDefinitions[4].Width = new GridLength(fitted.Right);
+        if (_timelineWindow is null)
+        {
+            var actual = EditorRootGrid.RowDefinitions[4].Height.Value;
+            var timeline = FitDockDimensions(left, right, actual).Timeline;
+            if (Math.Abs(actual - timeline) > .5) EditorRootGrid.RowDefinitions[4].Height = new GridLength(timeline);
+            _timelineDockHeight = new GridLength(timeline);
+        }
+        else _timelineDockHeight = new GridLength(fitted.Timeline);
+    }
+
     private void ApplyWorkspaceLayout(WorkspaceLayoutPreset preset)
     {
         if (!WorkspaceLayouts.Valid(preset)) return;
@@ -175,14 +204,17 @@ public partial class MainWindow
         // windows must be closed first to avoid one control having two hosts.
         DockTimeline();
         foreach (var floating in _floating.Values.ToArray()) floating.Close();
-        WorkspaceGrid.ColumnDefinitions[0].Width =
-            new GridLength(preset.LeftWidth);
-        WorkspaceGrid.ColumnDefinitions[4].Width =
-            new GridLength(preset.RightWidth);
-        _timelineDockHeight = new GridLength(preset.TimelineHeight);
+        var fitted = FitDockDimensions(preset.LeftWidth, preset.RightWidth, preset.TimelineHeight);
+        WorkspaceGrid.ColumnDefinitions[0].Width = new GridLength(fitted.Left);
+        WorkspaceGrid.ColumnDefinitions[4].Width = new GridLength(fitted.Right);
+        _timelineDockHeight = new GridLength(fitted.Timeline);
         EditorRootGrid.RowDefinitions[4].Height = _timelineDockHeight;
-        _timelineFloatWidth = preset.TimelineWindowWidth;
-        _timelineFloatHeight = preset.TimelineWindowHeight;
+        var screen = Screens.ScreenFromWindow(this) ?? Screens.Primary;
+        var scale = screen?.Scaling ?? 1;
+        var maxWidth = screen is null ? ClientSize.Width : screen.WorkingArea.Width / scale;
+        var maxHeight = screen is null ? ClientSize.Height : screen.WorkingArea.Height / scale;
+        _timelineFloatWidth = Math.Min(preset.TimelineWindowWidth, Math.Max(720, maxWidth));
+        _timelineFloatHeight = Math.Min(preset.TimelineWindowHeight, Math.Max(300, maxHeight));
         _swapped = preset.Swapped;
         if (TrackHeightPicker is not null)
         {
@@ -242,6 +274,14 @@ public partial class MainWindow
             Foreground = Brush.Parse("#D9AD86"), TextWrapping = TextWrapping.Wrap
         };
         root.Children.Add(feedback);
+        var restore = new CheckBox { Content = "Restore last workspace on startup", IsChecked = _usability.RestoreWorkspace };
+        restore.IsCheckedChanged += (_, _) =>
+        {
+            if (SaveUsability(_usability with { RestoreWorkspace = restore.IsChecked == true }))
+                feedback.Text = "Startup workspace preference saved.";
+            else feedback.Text = "Could not save startup workspace preference.";
+        };
+        root.Children.Add(restore);
         var buttons = new StackPanel { Spacing = 8,
             Orientation = Orientation.Horizontal };
         var save = new Button { Content = "Save current" };
@@ -258,9 +298,11 @@ public partial class MainWindow
                 var preset = CaptureWorkspaceLayout(label);
                 var existing = presets.FindIndex(p =>
                     string.Equals(p.Name, label, StringComparison.OrdinalIgnoreCase));
-                if (existing >= 0) presets[existing] = preset;
-                else presets.Add(preset);
-                WorkspaceLayouts.Save(presets);
+                var updated = presets.ToList();
+                if (existing >= 0) updated[existing] = preset;
+                else updated.Add(preset);
+                WorkspaceLayouts.Save(updated);
+                presets = updated;
                 Refresh();
                 items.SelectedIndex = existing >= 0 ? existing : presets.Count - 1;
                 feedback.Text = $"Saved layout: {label}.";
@@ -279,8 +321,9 @@ public partial class MainWindow
         {
             var index = items.SelectedIndex;
             if (index < 0 || index >= presets.Count) return;
-            presets.RemoveAt(index);
-            try { WorkspaceLayouts.Save(presets); Refresh(); }
+            var updated = presets.ToList();
+            updated.RemoveAt(index);
+            try { WorkspaceLayouts.Save(updated); presets = updated; Refresh(); }
             catch (Exception ex) { feedback.Text = ex.Message; }
         };
         var reset = new Button { Content = "Standard layout" };
@@ -302,6 +345,7 @@ public partial class MainWindow
         if (DispatchKeyboardWorkflow(command)) return;
         switch (command)
         {
+            case "CommandPalette": CommandPalette_Click(null, e); break;
             case "Save": SaveProject_Click(null, e); break;
             case "SaveAs": SaveAsProject_Click(null, e); break;
             case "Open": OpenProject_Click(null, e); break;

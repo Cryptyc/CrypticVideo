@@ -48,6 +48,33 @@ internal static class WorkspaceLayouts
         double.IsFinite(value.TimelineWindowHeight) &&
         value.TimelineWindowHeight is >= 300 and <= 8192;
 
+    // Reserve real space for the viewer, timeline, splitters and fixed chrome.
+    // Work in client DIPs rather than screen pixels.
+    internal static (double Left, double Right, double Timeline) Fit(
+        double left, double right, double timeline, double width, double height)
+    {
+        static double Safe(double value, double fallback) => double.IsFinite(value) && value > 0 ? value : fallback;
+        width = Safe(width, 1030);
+        height = Safe(height, 640);
+        left = Math.Clamp(Safe(left, 310), 150, 1200);
+        right = Math.Clamp(Safe(right, 360), 150, 1200);
+        var sides = Math.Max(0, width - 24 - 320);
+        // At normal supported window widths both sides retain 150 DIPs.
+        // At smaller OS-constrained sizes, shrink both proportionally.
+        if (left + right > sides)
+        {
+            if (sides >= 300)
+            {
+                var scale = (sides - 300) / Math.Max(1, left + right - 300);
+                left = 150 + (left - 150) * scale;
+                right = 150 + (right - 150) * scale;
+            }
+            else { left = sides / 2; right = sides / 2; }
+        }
+        timeline = Math.Min(Math.Clamp(Safe(timeline, 390), 200, 850), Math.Max(0, height - 128 - 200));
+        return (left, right, timeline);
+    }
+
     internal static void Save(List<WorkspaceLayoutPreset> presets)
     {
         if (presets.Count > 20 || presets.Any(p => !Valid(p)))

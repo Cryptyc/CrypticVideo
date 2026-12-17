@@ -329,6 +329,15 @@ internal sealed class Vst3PluginPanel : UserControl
         IReadOnlyList<Vst3PluginParameter> parameters)
     {
         var controls = new StackPanel { Spacing = 6 };
+        NumericEditTarget Target() => Scope switch
+        {
+            0 => InspectorNumericEntry.ClipTarget(_host, (Scope, effect.Id)),
+            1 => InspectorNumericEntry.ProjectTarget(_host, (Scope, Track < _host.Project.Tracks.Count ? _host.Project.Tracks[Track].Id : "", effect.Id)),
+            _ => InspectorNumericEntry.ProjectTarget(_host, (Scope, BusScope, effect.Id))
+        };
+        var bound = Target();
+        bool Current() => !_syncing && !_host.IsSyncing && Editable && bound.Matches(Target()) &&
+            TopLevel.GetTopLevel(controls) is not null && Chain.Any(item => item.Id == effect.Id);
         var editable = parameters.Where(p => !p.IsHidden && !p.IsReadOnly)
             .Take(48).ToArray();
         foreach (var parameter in editable)
@@ -350,16 +359,25 @@ internal sealed class Vst3PluginPanel : UserControl
                 Text = normalized.ToString("0.000", CultureInfo.InvariantCulture),
                 Width = 64, FontSize = 11
             };
+            Avalonia.Automation.AutomationProperties.SetName(entry, parameter.Title + " normalized value");
+            ToolTip.SetTip(entry, "Normalized value 0–1. Enter commits; Escape cancels. Use a decimal point.");
+            void Reset()
+            {
+                var actual = bound.Matches(Target()) ? Chain.FirstOrDefault(item => item.Id == effect.Id)?.Parameters
+                    ?.FirstOrDefault(item => item.ParameterId == parameter.Id)?.Value : null;
+                entry.Text = (actual ?? normalized).ToString("0.000", CultureInfo.InvariantCulture);
+            }
             void Commit()
             {
-                if (!double.TryParse(entry.Text, NumberStyles.Float,
-                    CultureInfo.InvariantCulture, out var number) ||
-                    !double.IsFinite(number) || number < 0 || number > 1)
-                    return;
-                SetParameter(effect.Id, parameter.Id, number, key: false);
+                if (!Current()) { Reset(); return; }
+                if (!InspectorNumericEntry.TryRead(entry.Text, 0, 1, CultureInfo.InvariantCulture, out var number))
+                { Reset(); _host.SetStatus("Enter a finite normalized VST3 value between 0 and 1."); return; }
+                try { SetParameter(effect.Id, parameter.Id, number, key: false); }
+                finally { Reset(); }
             }
             entry.KeyDown += (_, e) =>
             {
+                if (e.Key == Key.Escape) { Reset(); e.Handled = true; return; }
                 if (e.Key != Key.Enter) return;
                 Commit();
                 e.Handled = true;
@@ -369,16 +387,21 @@ internal sealed class Vst3PluginPanel : UserControl
             {
                 var addKey = new Button { Content = "◆ Key", Classes = { "ghost" } };
                 addKey.Click += (_, _) =>
-                    SetParameter(effect.Id, parameter.Id,
-                        double.TryParse(entry.Text, NumberStyles.Float,
-                            CultureInfo.InvariantCulture, out var v)
-                            ? Math.Clamp(v, 0, 1) : normalized,
-                        key: true);
+                {
+                    if (!Current()) { Reset(); return; }
+                    if (!InspectorNumericEntry.TryRead(entry.Text, 0, 1, CultureInfo.InvariantCulture, out var v))
+                    { _host.SetStatus("Enter a finite normalized VST3 value between 0 and 1."); return; }
+                    try { SetParameter(effect.Id, parameter.Id, v, key: true); }
+                    finally { Reset(); }
+                };
                 row.Children.Add(addKey);
                 if (current?.Keys is { Count: > 0 })
                 {
                     var clear = new Button { Content = "Clear keys", Classes = { "ghost" } };
-                    clear.Click += (_, _) => Mutate(chain =>
+                    clear.Click += (_, _) =>
+                    {
+                        if (!Current()) return;
+                        Mutate(chain =>
                     {
                         var i = chain.FindIndex(c => c.Id == effect.Id);
                         if (i < 0) return;
@@ -389,6 +412,7 @@ internal sealed class Vst3PluginPanel : UserControl
                         values[n] = values[n] with { Keys = null };
                         chain[i] = chain[i] with { Parameters = values };
                     });
+                    };
                     row.Children.Add(clear);
                 }
             }
@@ -406,6 +430,7 @@ internal sealed class Vst3PluginPanel : UserControl
     private void SetParameter(string instanceId, uint parameterId,
         double value, bool key)
     {
+        if (!double.IsFinite(value) || value < 0 || value > 1) return;
         Mutate(chain =>
         {
             var i = chain.FindIndex(c => c.Id == instanceId);
