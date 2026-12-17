@@ -42,8 +42,8 @@ internal static partial class Vst3RealtimePreview
             AudioGraphAdmission.Estimate(sequence, null, streamPlugins: true, reference: true) <= 96;
     }
 
-    internal static bool CanStreamWithinBudget(RenderSequence sequence) => CanStream(sequence) &&
-        AudioGraphAdmission.Shared.CanFitPrimary(AudioGraphAdmission.Estimate(sequence, null, true, true));
+    internal static bool CanStreamWithinBudget(RenderSequence sequence, bool surround = false) => CanStream(sequence) &&
+        AudioGraphAdmission.Shared.CanFitPrimary(AudioGraphAdmission.Estimate(sequence, null, true, true, surround));
 
     internal static bool CanStageReferenceWithinBudget(RenderSequence sequence) => CanStageReference(sequence) &&
         AudioGraphAdmission.Shared.CanFitPrimary(AudioGraphAdmission.Estimate(sequence, null, false, true));
@@ -83,8 +83,8 @@ internal static partial class Vst3RealtimePreview
 
     // Include plugin state, routing and automation, unlike FFmpeg-only
     // identity. Video-only edits may retain the existing worker generation.
-    public static string Identity(RenderSequence sequence) =>
-        PlaybackAudioIdentity.Of(sequence) + "\nVST3:" + JsonSerializer.Serialize(PluginIdentity(sequence));
+    public static string Identity(RenderSequence sequence, bool surround = false) =>
+        PlaybackAudioIdentity.Of(sequence, surround) + "\nVST3:" + JsonSerializer.Serialize(PluginIdentity(sequence));
 
     private static object PluginIdentity(RenderSequence sequence) => new
     {

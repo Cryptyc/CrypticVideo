@@ -1838,7 +1838,7 @@ public partial class MainWindow : Window
     {
         // GPU-first audio continuity is managed by TryApplyGpuLiveEdit.
         // VST3 stems remain snapshot-scoped and cannot use this fast path.
-        if (_surroundMonitoring || _exportReferenceMonitoring || _activeGpuFirstPlayback || _professionalTrimPlaybackEnd.HasValue ||
+        if (_exportReferenceMonitoring || _activeGpuFirstPlayback || _professionalTrimPlaybackEnd.HasValue ||
             !_compositePlayer.IsPlaying || _activePlaybackSequence is not { } playing)
             return false;
         try
@@ -1846,6 +1846,7 @@ public partial class MainWindow : Window
             var current = CapturePreviewSequence();
             if (Vst3AudioPreparation.HasStatefulRestoration(current) || Vst3AudioPreparation.HasStatefulRestoration(playing)) return false;
             var hasPlugins = Vst3AudioPreparation.HasEffects(current);
+            if (_surroundMonitoring && !hasPlugins) return false;
             if (hasPlugins && !CanStreamVst3Preview(current)) return false;
             _activePlaybackAudioIdentity ??= PlaybackSoundIdentity(playing);
             var identity = PlaybackSoundIdentity(current);
@@ -1875,9 +1876,9 @@ public partial class MainWindow : Window
     private static bool CanRetainPictureForAudioEdit(RenderSequence previous, RenderSequence next) =>
         PlaybackVideoIdentity.Of(previous) == PlaybackVideoIdentity.Of(next);
 
-    private static string PlaybackSoundIdentity(RenderSequence sequence) =>
-        Vst3AudioPreparation.HasEffects(sequence) ? Vst3RealtimePreview.Identity(sequence) :
-            PlaybackAudioIdentity.Of(sequence);
+    private string PlaybackSoundIdentity(RenderSequence sequence) =>
+        Vst3AudioPreparation.HasEffects(sequence) ? Vst3RealtimePreview.Identity(sequence, _surroundMonitoring) :
+            PlaybackAudioIdentity.Of(sequence, _surroundMonitoring);
 
     /// <summary>Replace only the video compositor of the active generation
     /// with the current project. False when playback must restart.</summary>
@@ -2505,9 +2506,9 @@ public partial class MainWindow : Window
             // CanKeepPlaybackAudio still sees that plug-ins are involved.
             var captured = sequence;
             if (_surroundMonitoring) NativeSurroundRouting.Validate(sequence);
-            // Surround inserts use the negotiated offline worker; never stream through the stereo wire protocol.
+            // Both layouts use persistent native workers when graph admission permits.
             var exportReference = _exportReferenceMonitoring && !_professionalTrimPlaybackEnd.HasValue;
-            var streamVst3 = !exportReference && !_surroundMonitoring && CanStreamVst3Preview(sequence);
+            var streamVst3 = !exportReference && CanStreamVst3Preview(sequence);
             if (!ResolveVst3PreviewAudio(ref sequence, streamVst3)) return;
             var playbackStart = _professionalTrimPlaybackStart ?? _project.PlayheadSeconds;
             if (playbackStart >= sequence.DurationSeconds - .001)

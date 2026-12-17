@@ -120,7 +120,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         var audioWorker = !hasAudibleAudio ? Task.CompletedTask :
             streamVst3 ? Task.Run(() => RunAudio(() => Vst3RealtimePreview.ProduceAsync(sequence,
                 origin, playbackEnd, buffers[0], audioPrimed[0], audioCancel.Token,
-                wholeLoop: loop, live: vstControls, meters: meters), audioPrimed[0])) :
+                wholeLoop: loop, live: vstControls, meters: meters, surround: surround), audioPrimed[0])) :
             realtimeMix is not null
                 ? Task.WhenAll(audioSequences.Select((stem, index) => Task.Run(() =>
                     RunAudio(() => Vst3RealtimePreview.ProduceFloatStemAsync(stem, managedStart, playbackEnd,

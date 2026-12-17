@@ -57,7 +57,7 @@ public partial class MainWindow
 
     private bool TryApplyGpuLiveEdit()
     {
-        if (_playingRequested && (_surroundMonitoring || _exportReferenceMonitoring)) return false;
+        if (_playingRequested && _exportReferenceMonitoring) return false;
         var planStart = Stopwatch.GetTimestamp();
         var surface = _gpuCompositeSurface;
         var previous = _gpuCompositePlan;
@@ -79,6 +79,7 @@ public partial class MainWindow
                 var playing = _activePlaybackSequence!;
                 if (Vst3AudioPreparation.HasStatefulRestoration(fresh) || Vst3AudioPreparation.HasStatefulRestoration(playing)) return false;
             var hasPlugins = Vst3AudioPreparation.HasEffects(fresh);
+                if (_surroundMonitoring && !hasPlugins) return false;
                 if (hasPlugins && !CanStreamVst3Preview(fresh)) return false;
                 _activePlaybackAudioIdentity ??= PlaybackSoundIdentity(playing);
                 soundIdentity = PlaybackSoundIdentity(fresh);

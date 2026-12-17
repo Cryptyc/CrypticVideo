@@ -76,7 +76,7 @@ public partial class MainWindow
     /// </summary>
     private bool CanStreamVst3Preview(RenderSequence sequence) =>
         _vstPreparedRecoveryRevision != _revision && !Vst3AudioPreparation.HasStatefulRestoration(sequence) &&
-        Vst3RealtimePreview.CanStreamWithinBudget(sequence);
+        Vst3RealtimePreview.CanStreamWithinBudget(sequence, _surroundMonitoring);
 
     private bool ResolveVst3PreviewAudio(ref RenderSequence sequence, bool streaming)
     {
