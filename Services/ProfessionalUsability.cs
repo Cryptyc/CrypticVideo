@@ -54,19 +54,73 @@ internal static class ProfessionalUsability
 
 internal sealed class EditorActivityHistory
 {
-    internal sealed record Entry(DateTimeOffset Time, string Message);
+    internal sealed record Entry(DateTimeOffset Time, string Message, bool IsError = false);
     private const int Capacity = 100;
     private readonly List<Entry> _entries = new();
-    internal void Add(string message, DateTimeOffset time)
+    internal long Revision { get; private set; }
+    internal void Add(string message, DateTimeOffset time, bool isError = false)
     {
         if (string.IsNullOrWhiteSpace(message)) return;
-        if (_entries.Count > 0 && _entries[^1].Message == message)
-            _entries[^1] = new(time, message);
+        Revision++;
+        if (_entries.Count > 0 && _entries[^1].Message == message && _entries[^1].IsError == isError)
+            _entries[^1] = new(time, message, isError);
         else
         {
-            _entries.Add(new(time, message));
+            _entries.Add(new(time, message, isError));
             if (_entries.Count > Capacity) _entries.RemoveAt(0);
         }
     }
     internal Entry[] Snapshot() => _entries.AsEnumerable().Reverse().ToArray();
+}
+
+internal sealed record UsabilityPreferences
+{
+    public bool RestoreWorkspace { get; init; } = true;
+    public WorkspaceLayoutPreset? LastWorkspace { get; init; }
+    public string[] Favorites { get; init; } = Array.Empty<string>();
+    public string[] RecentCommands { get; init; } = Array.Empty<string>();
+
+    internal static string[] NormalizeCommands(IEnumerable<string?>? ids, int limit) =>
+        (ids ?? Array.Empty<string>()).Where(id => !string.IsNullOrWhiteSpace(id) && id.Length <= 80)
+            .Select(id => id!).Distinct(StringComparer.Ordinal).Take(limit).ToArray();
+
+    internal UsabilityPreferences Normalized() => this with
+    {
+        LastWorkspace = WorkspaceLayouts.Valid(LastWorkspace) ? LastWorkspace : null,
+        Favorites = NormalizeCommands(Favorites, 30),
+        RecentCommands = NormalizeCommands(RecentCommands, 12)
+    };
+
+    internal UsabilityPreferences RecordCommand(string id) => this with
+    {
+        RecentCommands = NormalizeCommands(new[] { id }.Concat(RecentCommands), 12)
+    };
+
+    internal UsabilityPreferences ToggleFavorite(string id) => this with
+    {
+        Favorites = Favorites.Contains(id, StringComparer.Ordinal)
+            ? Favorites.Where(value => value != id).ToArray()
+            : NormalizeCommands(new[] { id }.Concat(Favorites), 30)
+    };
+
+    private static string PathName => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "CrypticVideo", "professional-usability.json");
+
+    internal static UsabilityPreferences Load()
+    {
+        try
+        {
+            return File.Exists(PathName)
+                ? (JsonSerializer.Deserialize<UsabilityPreferences>(File.ReadAllText(PathName)) ?? new()).Normalized()
+                : new();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            DiagnosticsLog.Write("Could not load usability preferences", ex);
+            return new();
+        }
+    }
+
+    internal void Save() => AtomicFile.WriteAllText(PathName, JsonSerializer.Serialize(Normalized()));
 }

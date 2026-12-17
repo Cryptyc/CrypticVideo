@@ -10,3 +10,11 @@
 
 ## Windows qualification (not yet executed)
 Build with `dotnet build -p:BundleFFmpeg=false` and run `dotnet run --project tests/PlaybackEffectsChecks`. On Windows with real media, verify dirty-project confirmation for recent/open, cancel/recovery, missing paths, layout persistence failures, local editing keys in docked and floated controls, remapped command palette shortcut, timeline actions/undo, sequence switching, effect field Escape/Enter/reset, and cache off/ready/failed status. Verify keyboard-only and screen-reader operation at narrow widths and on multiple monitors.
+
+## Completion pass
+- The palette supports persistent favourites and recently invoked palette commands. Search results retain selection where possible; keyboard navigation works from the search field and list.
+- Workspace restoration defaults on, can be disabled in Workspace Layouts, and saves the last layout only on accepted application shutdown. Project-specific saved dock geometry takes precedence when a project is opened. Window positions are not persisted.
+- Activity is a singleton modeless live window with one-second updates, severity filtering for explicitly tagged errors, and direct links to existing pre-render management, GPU diagnostics, resource jobs, validation, recovery and local diagnostic export. History updates pause while the report has keyboard focus so copying is not disrupted.
+- Common effect stack, grading and mixer sliders have explicit numeric entry, range hints and accessible names. VST3 normalized values reject NaN, infinity and out-of-range values for both static writes and automation keys. Existing edit transactions and locks remain authoritative.
+- Toolbar shortcut hints refresh when bindings are changed; workspace/sequence and command controls have accessible names.
+- Tests extend pure contract coverage for preference normalization, favourite/recency order, activity severity and finite bounded numeric input. Windows UI and assistive-technology checks are still required.

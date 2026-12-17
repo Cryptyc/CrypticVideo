@@ -289,6 +289,7 @@ public partial class MainWindow : Window
         UpdateTimecode();
         UpdateInspector();
         UpdateProjectTitle();
+        UpdateProfessionalShortcutHints();
         // Preview/tunnel frame-step bindings before timeline children can
         // consume arrow keys. Other editor shortcuts keep normal bubbling.
         AddHandler(InputElement.KeyDownEvent, MainWindow_FrameStepKeyDown,
@@ -302,6 +303,7 @@ public partial class MainWindow : Window
         }
         Opened += async (_, _) =>
         {
+            RestoreStartupWorkspace();
             await TryRestoreCrashedSessionAsync();
             if (_projectPath is null && !_dirty && !_handledCrashRecoveryPrompt)
                 await TryRecoverUntitledAsync();
@@ -352,6 +354,7 @@ public partial class MainWindow : Window
             _beatWindow?.Close();
             _colourMatchCancellation?.Cancel();
             _colourMatchWindow?.Close();
+            _activityWindow?.Close();
             _rendererDiagnosticsWindow?.Close();
             _resourceMonitorWindow?.Close();
             if (_d3dInteropPreview is not null)
@@ -627,7 +630,7 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             await ShowMessageAsync("Save failed", ex.Message);
-            SetStatus($"Could not save project: {ex.Message}");
+            SetStatus($"Could not save project: {ex.Message}", isError: true);
             DiagnosticsLog.Write("Save project failed", ex);
             return false;
         }
@@ -785,7 +788,7 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             await ShowMessageAsync("Unable to open project", ex.Message);
-            SetStatus($"Open failed: {ex.Message}");
+            SetStatus($"Open failed: {ex.Message}", isError: true);
             DiagnosticsLog.Write("Open project failed", ex);
         }
     }
@@ -915,7 +918,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            SetStatus($"Autosave failed: {ex.Message}");
+            SetStatus($"Autosave failed: {ex.Message}", isError: true);
             DiagnosticsLog.Write("Autosave failed", ex);
         }
         finally { _saveGate.Release(); }
@@ -1051,6 +1054,7 @@ public partial class MainWindow : Window
             // Mark the editor as shutting down before Avalonia closes
             // owned floating windows, so the detached timeline's Closed
             // handler cannot reattach controls during owner teardown.
+            SaveWorkspaceOnExit();
             _closing = true;
             _embeddedHdrPreparation?.Cancel();
             if (_nativeHdrMonitor is not null || _embeddedHdr is not null || !_embeddedHdrRetirement.IsCompleted ||
@@ -1963,11 +1967,13 @@ public partial class MainWindow : Window
         if (_viewerTimecode is not null) _viewerTimecode.Text = tc;
     }
 
-    private void SetStatus(string message)
+    private void SetStatus(string message) => SetStatus(message, false);
+
+    private void SetStatus(string message, bool isError)
     {
         StatusText.Text = message;
         ToolTip.SetTip(StatusText, message);
-        _editorActivity.Add(message, DateTimeOffset.Now);
+        _editorActivity.Add(message, DateTimeOffset.Now, isError);
     }
 
     /// <summary>
@@ -1988,7 +1994,7 @@ public partial class MainWindow : Window
                     includeStack: true);
             }
         }
-        SetStatus(UiErrorGuard.Describe(action, error));
+        SetStatus(UiErrorGuard.Describe(action, error), isError: true);
     }
 
 
@@ -2789,7 +2795,7 @@ public partial class MainWindow : Window
         PausePlayback();
         SetViewerPreviewFeedback("Playback failed · see status bar");
         DiagnosticsLog.Write("Preview playback failure: " + error);
-        SetStatus($"Preview error: {error}");
+        SetStatus($"Preview error: {error}", isError: true);
     }
 
     private void DisplayFrame(PreviewFrame frame)

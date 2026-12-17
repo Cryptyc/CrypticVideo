@@ -21,6 +21,18 @@ internal static class ProfessionalUsabilityChecks
         activity.Add("109", DateTimeOffset.Now);
         var entries = activity.Snapshot();
         Check(entries.Length == 100 && entries[0].Message == "109" && entries[^1].Message == "10", "bounded deduplicated activity");
+        var settings = new UsabilityPreferences { Favorites = new[] { "Save", "Save", "" },
+            RecentCommands = new[] { "Open", "Save" } }.Normalized();
+        Check(settings.Favorites.SequenceEqual(new[] { "Save" }), "deduplicated favourites");
+        settings = settings.ToggleFavorite("Open").RecordCommand("Save");
+        Check(settings.Favorites.Contains("Open") && settings.RecentCommands.SequenceEqual(new[] { "Save", "Open" }), "command usage order");
+        Check(!settings.ToggleFavorite("Open").Favorites.Contains("Open"), "unfavourite");
+        activity.Add("failed", DateTimeOffset.Now, isError: true);
+        Check(activity.Snapshot()[0].IsError && activity.Revision == 112, "activity severity and revision");
+        var culture = System.Globalization.CultureInfo.InvariantCulture;
+        Check(CrypticVideo.Inspector.InspectorNumericEntry.TryRead("0.25", 0, 1, culture, out var parsed) && parsed == .25, "numeric commit");
+        Check(!CrypticVideo.Inspector.InspectorNumericEntry.TryRead("NaN", 0, 1, culture, out _), "reject nonfinite value");
+        Check(!CrypticVideo.Inspector.InspectorNumericEntry.TryRead("1.5", 0, 1, culture, out _), "reject outside range");
         Console.WriteLine("PASS professional usability contracts");
     }
 }

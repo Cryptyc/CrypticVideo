@@ -19,6 +19,7 @@ public partial class MainWindow
         if (window.UpdatedBindings is { } saved)
         {
             _editingShortcuts = saved;
+            UpdateProfessionalShortcutHints();
             SetStatus("Keyboard shortcuts saved. New bindings are active.");
         }
     }
@@ -242,6 +243,14 @@ public partial class MainWindow
             Foreground = Brush.Parse("#D9AD86"), TextWrapping = TextWrapping.Wrap
         };
         root.Children.Add(feedback);
+        var restore = new CheckBox { Content = "Restore last workspace on startup", IsChecked = _usability.RestoreWorkspace };
+        restore.IsCheckedChanged += (_, _) =>
+        {
+            if (SaveUsability(_usability with { RestoreWorkspace = restore.IsChecked == true }))
+                feedback.Text = "Startup workspace preference saved.";
+            else feedback.Text = "Could not save startup workspace preference.";
+        };
+        root.Children.Add(restore);
         var buttons = new StackPanel { Spacing = 8,
             Orientation = Orientation.Horizontal };
         var save = new Button { Content = "Save current" };

@@ -5,6 +5,8 @@ using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.VisualTree;
+using Avalonia.Threading;
+using Avalonia.Automation;
 using CrypticVideo.Controls;
 using CrypticVideo.Services;
 
@@ -14,6 +16,62 @@ public partial class MainWindow
 {
     private readonly EditorActivityHistory _editorActivity = new();
     private bool _openingProjectFromPicker;
+    private UsabilityPreferences _usability = UsabilityPreferences.Load();
+    private Window? _activityWindow;
+    private bool _workspaceSavedOnExit;
+
+    private bool SaveUsability(UsabilityPreferences updated)
+    {
+        try { updated.Save(); _usability = updated; return true; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            DiagnosticsLog.Write("Could not save usability preferences", ex);
+            SetStatus("Could not save usability preferences: " + ex.Message, isError: true);
+            return false;
+        }
+    }
+
+    private void RestoreStartupWorkspace()
+    {
+        if (!_closing && _usability.RestoreWorkspace && _usability.LastWorkspace is { } preset)
+            ApplyWorkspaceLayout(preset);
+    }
+
+    private void SaveWorkspaceOnExit()
+    {
+        if (_workspaceSavedOnExit || !_usability.RestoreWorkspace) return;
+        _workspaceSavedOnExit = true;
+        try
+        {
+            var layout = CaptureWorkspaceLayout("Last session");
+            if (WorkspaceLayouts.Valid(layout)) SaveUsability(_usability with { LastWorkspace = layout });
+        }
+        catch (Exception ex) when (!UiErrorGuard.IsFatal(ex))
+        { DiagnosticsLog.Write("Could not capture last workspace", ex); }
+    }
+
+    private string ShortcutHint(string command, string label) =>
+        _editingShortcuts.TryGetValue(command, out var gesture) && !string.IsNullOrWhiteSpace(gesture)
+            ? label + " (" + gesture + ")" : label + " (no shortcut assigned)";
+
+    private void UpdateProfessionalShortcutHints()
+    {
+        ToolTip.SetTip(EditingWorkspaceButton, ShortcutHint("WorkspaceEditing", "Editing workspace"));
+        ToolTip.SetTip(ColorWorkspaceButton, ShortcutHint("WorkspaceColour", "Colour workspace"));
+        ToolTip.SetTip(AudioWorkspaceButton, ShortcutHint("WorkspaceAudio", "Audio workspace"));
+        ToolTip.SetTip(EffectsWorkspaceButton, ShortcutHint("WorkspaceEffects", "Effects workspace"));
+        ToolTip.SetTip(TimelineWindowToggle, ShortcutHint("ToggleTimelineWindow", "Detach or dock timeline"));
+        ToolTip.SetTip(TimelineHeaderDockButton, ShortcutHint("ToggleTimelineWindow", "Detach or dock timeline"));
+        ToolTip.SetTip(TimelinePlayButton, ShortcutHint("Play", "Play or pause"));
+        ToolTip.SetTip(SnapToggleButton, ShortcutHint("Snap", "Toggle snapping"));
+        ToolTip.SetTip(CommandPaletteButton, ShortcutHint("CommandPalette", "Search editor commands"));
+        ToolTip.SetTip(WorkspaceDeliverButton, ShortcutHint("Export", "Open delivery workspace"));
+        AutomationProperties.SetName(TimelinePlayButton, "Play or pause");
+        AutomationProperties.SetName(TimelineHeaderDockButton, "Detach or dock timeline");
+        AutomationProperties.SetName(CommandPaletteButton, "Open command palette");
+        AutomationProperties.SetName(SequencePicker, "Active sequence");
+    }
+
 
     private static bool IsLocalKeyboardTarget(object? source, bool includeKeyframes)
     {
@@ -49,7 +107,7 @@ public partial class MainWindow
     }
 
     private async Task<UsabilityChoice?> ChooseUsabilityItemAsync(string title, string prompt,
-        IReadOnlyList<UsabilityChoice> choices, string action = "Open")
+        IReadOnlyList<UsabilityChoice> choices, string action = "Open", bool palette = false)
     {
         var dialog = new Window
         {
@@ -62,40 +120,68 @@ public partial class MainWindow
         var count = new TextBlock { Foreground = EditorTheme.Secondary };
         var run = new Button { Content = action, IsEnabled = false };
         var cancel = new Button { Content = "Cancel" };
+        var favorite = new Button { Content = "Toggle favourite", IsVisible = palette, IsEnabled = false };
+        var filter = new ComboBox { ItemsSource = new[] { "All commands", "Favourites", "Recently used" }, SelectedIndex = 0, IsVisible = palette };
+        AutomationProperties.SetName(search, "Search " + title);
+        AutomationProperties.SetName(list, title + " results");
+        AutomationProperties.SetName(filter, "Command category");
         void Refresh()
         {
-            var filtered = choices.Where(c => ProfessionalUsability.Matches(search.Text, c.Label, c.Detail, c.Id)).ToArray();
+            var selectedId = (list.SelectedItem as UsabilityChoice)?.Id;
+            IEnumerable<UsabilityChoice> source = choices;
+            if (palette && filter.SelectedIndex == 1)
+                source = source.Where(c => _usability.Favorites.Contains(c.Id));
+            else if (palette && filter.SelectedIndex == 2)
+                source = _usability.RecentCommands.SelectMany(id => choices.Where(c => c.Id == id));
+            var filtered = source.Where(c => ProfessionalUsability.Matches(search.Text, c.Label, c.Detail, c.Id))
+                .Select(c => palette && _usability.Favorites.Contains(c.Id) ? c with { Label = "★ " + c.Label } : c).ToArray();
             list.ItemsSource = filtered;
-            list.SelectedIndex = filtered.Length > 0 ? 0 : -1;
+            var retained = Array.FindIndex(filtered, c => c.Id == selectedId);
+            list.SelectedIndex = retained >= 0 ? retained : filtered.Length > 0 ? 0 : -1;
             count.Text = filtered.Length == 0 ? "No matches." : $"{filtered.Length} result(s)";
-            run.IsEnabled = list.SelectedItem is UsabilityChoice;
+            UpdateSelection();
         }
         void Accept()
         {
             if (list.SelectedItem is UsabilityChoice selected) dialog.Close(selected);
         }
-        list.SelectionChanged += (_, _) => run.IsEnabled = list.SelectedItem is UsabilityChoice;
+        void UpdateSelection()
+        {
+            run.IsEnabled = list.SelectedItem is UsabilityChoice;
+            favorite.IsEnabled = run.IsEnabled;
+            favorite.Content = list.SelectedItem is UsabilityChoice c && _usability.Favorites.Contains(c.Id) ? "Remove favourite" : "Add favourite";
+        }
+        list.SelectionChanged += (_, _) => UpdateSelection();
+        filter.SelectionChanged += (_, _) => Refresh();
+        favorite.Click += (_, _) =>
+        {
+            if (list.SelectedItem is UsabilityChoice c && SaveUsability(_usability.ToggleFavorite(c.Id))) Refresh();
+        };
         search.TextChanged += (_, _) => Refresh();
         run.Click += (_, _) => Accept();
         cancel.Click += (_, _) => dialog.Close();
-        list.DoubleTapped += (_, _) => Accept();
-        dialog.KeyDown += (_, args) =>
+        list.DoubleTapped += (_, args) =>
+        {
+            if (args.Source is Visual v && (v is ListBoxItem || v.GetVisualAncestors().Any(a => a is ListBoxItem))) Accept();
+        };
+        dialog.AddHandler(InputElement.KeyDownEvent, (_, args) =>
         {
             if (args.Key == Key.Escape) { dialog.Close(); args.Handled = true; }
-            else if (args.Key == Key.Enter && (search.IsFocused || list.IsFocused))
+            else if (args.Key == Key.Enter && (search.IsKeyboardFocusWithin || list.IsKeyboardFocusWithin))
             { Accept(); args.Handled = true; }
-            else if (search.IsFocused && args.Key == Key.Down && list.ItemCount > 0)
+            else if (search.IsKeyboardFocusWithin && args.Key == Key.Down && list.ItemCount > 0)
             { list.Focus(); args.Handled = true; }
-        };
+        }, RoutingStrategies.Tunnel);
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        buttons.Children.Add(run); buttons.Children.Add(cancel);
-        var grid = new Grid { RowDefinitions = new RowDefinitions("Auto,Auto,Auto,*,Auto"),
+        buttons.Children.Add(run); buttons.Children.Add(favorite); buttons.Children.Add(cancel);
+        var grid = new Grid { RowDefinitions = new RowDefinitions("Auto,Auto,Auto,Auto,*,Auto"),
             RowSpacing = 10, Margin = new Thickness(18) };
         grid.Children.Add(new TextBlock { Text = prompt, TextWrapping = TextWrapping.Wrap });
         Grid.SetRow(search, 1); grid.Children.Add(search);
-        Grid.SetRow(count, 2); grid.Children.Add(count);
-        Grid.SetRow(list, 3); grid.Children.Add(list);
-        Grid.SetRow(buttons, 4); grid.Children.Add(buttons);
+        Grid.SetRow(filter, 2); grid.Children.Add(filter);
+        Grid.SetRow(count, 3); grid.Children.Add(count);
+        Grid.SetRow(list, 4); grid.Children.Add(list);
+        Grid.SetRow(buttons, 5); grid.Children.Add(buttons);
         dialog.Content = grid;
         Refresh();
         dialog.Opened += (_, _) => search.Focus();
@@ -153,8 +239,9 @@ public partial class MainWindow
                 new UsabilityChoice("Activity and preview status", "Diagnostics", "ActivityStatus"),
                 new UsabilityChoice("Workspace layouts", "Options", "WorkspaceLayouts")
             }).ToArray();
-        var selected = await ChooseUsabilityItemAsync("Command palette", "Search editor actions by name or shortcut.", choices, "Run");
+        var selected = await ChooseUsabilityItemAsync("Command palette", "Search editor actions by name or shortcut.", choices, "Run", palette: true);
         if (selected is null || _closing) return;
+        SaveUsability(_usability.RecordCommand(selected.Id));
         switch (selected.Id)
         {
             case "RecentProjects": RecentProjects_Click(null, new RoutedEventArgs()); break;
@@ -175,21 +262,68 @@ public partial class MainWindow
             (manual.Total > 0 ? $"\nManual pre-render: {manual.Ready}/{manual.Total} ready; {manual.Failed} failed." : "");
     }
 
-    private async void ActivityStatus_Click(object? sender, RoutedEventArgs e)
+    private void ActivityStatus_Click(object? sender, RoutedEventArgs e)
     {
-        var summary = "Preview: " + _previewBackendLabel + "\n" + CurrentCacheSummary() +
-            "\nFor failed renders, open Manage Pre-render Regions or GPU Rendering Diagnostics.";
-        var dialog = new Window { Title = "Activity and preview status — CrypticVideo",
-            Width = 760, Height = 540, MinWidth = 420, MinHeight = 320,
+        if (_closing) return;
+        if (_activityWindow is { } existing) { existing.Activate(); return; }
+        var dialog = new Window { Title = "Live activity and preview status — CrypticVideo",
+            Width = 760, Height = 600, MinWidth = 440, MinHeight = 370,
             WindowStartupLocation = WindowStartupLocation.CenterOwner, Background = EditorTheme.Canvas };
-        var report = new TextBox { IsReadOnly = true, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap,
-            Text = summary + "\n\nRecent editor messages (newest first)\n" +
-                string.Join("\n", _editorActivity.Snapshot().Select(item => $"{item.Time:HH:mm:ss}  {item.Message}")) };
+        var summary = new TextBlock { TextWrapping = TextWrapping.Wrap, Foreground = EditorTheme.Text };
+        var errors = new CheckBox { Content = "Errors only" };
+        var report = new TextBox { IsReadOnly = true, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap };
+        AutomationProperties.SetName(report, "Editor activity history");
+        long shownRevision = -1;
+        bool? shownErrors = null;
+        void Refresh(bool force = false)
+        {
+            if (_closing) return;
+            var missing = _project.Media.Count(m => m.IsMissing);
+            var status = "Preview: " + _previewBackendLabel + "\nTransport: " +
+                (_playingRequested ? "Playing" : "Stopped / paused") + "\n" + CurrentCacheSummary() +
+                $"\nProject: {(_dirty ? "Unsaved changes" : "Saved / unchanged")} · {missing} missing source(s)";
+            if (summary.Text != status) summary.Text = status;
+            if (!force && report.IsKeyboardFocusWithin) return;
+            if (shownRevision == _editorActivity.Revision && shownErrors == errors.IsChecked) return;
+            shownRevision = _editorActivity.Revision;
+            shownErrors = errors.IsChecked;
+            report.Text = string.Join("\n", _editorActivity.Snapshot()
+                .Where(item => errors.IsChecked != true || item.IsError)
+                .Select(item => $"{item.Time:HH:mm:ss}  {(item.IsError ? "[Error] " : "")}{item.Message}"));
+        }
+        var actions = new WrapPanel { Orientation = Orientation.Horizontal };
+        void AddAction(string label, Action invoke)
+        {
+            var button = new Button { Content = label, Margin = new Thickness(0, 0, 6, 6) };
+            button.Click += (_, _) => { dialog.Close(); if (!_closing) invoke(); };
+            actions.Children.Add(button);
+        }
+        AddAction("Manage pre-renders", () => PreRenderStatus_Click(null, new RoutedEventArgs()));
+        AddAction("GPU diagnostics", () => RendererDiagnostics_Click(null, new RoutedEventArgs()));
+        AddAction("Resource jobs", () => ResourceMonitor_Click(null, new RoutedEventArgs()));
+        AddAction("Validate project", () => ValidateProject_Click(null, new RoutedEventArgs()));
+        AddAction("Recovery center", () => RecoveryCenter_Click(null, new RoutedEventArgs()));
+        AddAction("Export diagnostics", () => ExportDiagnostics_Click(null, new RoutedEventArgs()));
         var close = new Button { Content = "Close" };
         close.Click += (_, _) => dialog.Close();
-        var grid = new Grid { RowDefinitions = new RowDefinitions("*,Auto"), RowSpacing = 10, Margin = new Thickness(16) };
-        grid.Children.Add(report); Grid.SetRow(close, 1); grid.Children.Add(close);
+        var grid = new Grid { RowDefinitions = new RowDefinitions("Auto,Auto,Auto,*,Auto"), RowSpacing = 10, Margin = new Thickness(16) };
+        grid.Children.Add(summary);
+        Grid.SetRow(actions, 1); grid.Children.Add(actions);
+        Grid.SetRow(errors, 2); grid.Children.Add(errors);
+        Grid.SetRow(report, 3); grid.Children.Add(report);
+        Grid.SetRow(close, 4); grid.Children.Add(close);
         dialog.Content = grid;
-        await dialog.ShowDialog(this);
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        timer.Tick += (_, _) => Refresh();
+        errors.IsCheckedChanged += (_, _) => Refresh(force: true);
+        dialog.Closed += (_, _) =>
+        {
+            timer.Stop();
+            if (ReferenceEquals(_activityWindow, dialog)) _activityWindow = null;
+        };
+        _activityWindow = dialog;
+        Refresh(force: true);
+        dialog.Show(this);
+        timer.Start();
     }
 }

@@ -142,6 +142,7 @@
             </MenuItem>
           </Menu>
           <Button Classes="ghost" Content="View" Click="ViewMenu_Click"/>
+          <Button x:Name="CommandPaletteButton" Classes="ghost" Content="Commands…" Click="CommandPalette_Click"/>
           <Button Classes="ghost" Content="Help" Click="Help_Click"/>
         </StackPanel>
         <TextBlock x:Name="ProjectTitleLabel" Grid.Column="1" Text="Untitled Project" Foreground="#C0CEE2" FontSize="13" VerticalAlignment="Center" HorizontalAlignment="Center"/>
@@ -174,9 +175,9 @@
           <Button Content="Captions" Classes="ghost" FontWeight="SemiBold"
                   FontSize="12" Click="Captions_Click"
                   ToolTip.Tip="Edit subtitles, import/export SRT, and transcribe audio"/>
-          <Button Content="Deliver ↗" Classes="ghost" FontWeight="SemiBold"
+          <Button x:Name="WorkspaceDeliverButton" Content="Deliver ↗" Classes="ghost" FontWeight="SemiBold"
                   FontSize="12" Click="Export_Click"
-                  ToolTip.Tip="Open the background export queue (Ctrl+E)"/>
+                  ToolTip.Tip="Open the background export queue"/>
           <Border Background="#40506B" Width="1" Height="24" Margin="6,0"/>
           <TextBlock Text="SEQUENCE" FontSize="11" FontWeight="Bold"
                      Foreground="#ABC0E0" VerticalAlignment="Center"/>

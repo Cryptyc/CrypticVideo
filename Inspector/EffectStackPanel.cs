@@ -483,14 +483,7 @@ internal sealed class EffectStackPanel : UserControl
             HorizontalAlignment = HorizontalAlignment.Stretch,
             IsEnabled = editable && effect.GroupEnabledBeforeBypass is null
         };
-        var value = new TextBlock
-        {
-            Text = DisplayValue(slider.Value, range.Unit),
-            Width = 78, TextAlignment = TextAlignment.Right,
-            Foreground = EditorTheme.Text,
-            FontSize = 12, FontWeight = FontWeight.SemiBold,
-            VerticalAlignment = VerticalAlignment.Center
-        };
+        var value = InspectorNumericEntry.ForSlider(slider, "Effect amount", range.Unit);
         var sliderRow = new Grid
         {
             ColumnDefinitions = new ColumnDefinitions("*,Auto"),
@@ -502,7 +495,6 @@ internal sealed class EffectStackPanel : UserControl
 
         slider.ValueChanged += (_, _) =>
         {
-            value.Text = DisplayValue(slider.Value, range.Unit);
             ChangeBySlider(id, item =>
             {
                 if (StackEffectRules.IsAudio(item.Kind) ||
@@ -653,12 +645,7 @@ internal sealed class EffectStackPanel : UserControl
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 IsEnabled = editable
             };
-            var value = new TextBlock
-            {
-                Text = DisplayValue(slider.Value, range.Unit), Width = 78,
-                TextAlignment = TextAlignment.Right,
-                Foreground = EditorTheme.Text, VerticalAlignment = VerticalAlignment.Center
-            };
+            var value = InspectorNumericEntry.ForSlider(slider, range.Label, range.Unit);
             var row = new Grid
             {
                 ColumnDefinitions = new ColumnDefinitions("*,Auto"),
@@ -671,7 +658,6 @@ internal sealed class EffectStackPanel : UserControl
             controls.Children.Add(row);
             slider.ValueChanged += (_, _) =>
             {
-                value.Text = DisplayValue(slider.Value, range.Unit);
                 ChangeBySlider(effect.Id, item => StackEffectAutomation.Keys(item,slot) is { Count: > 0 }
                     ? StackEffectAutomation.WithKeys(item,slot,StackEffectAutomation.Set(item,PlayheadInSelection(),slider.Value,_host.Project.FrameRate,slot))
                     : StackEffectAutomation.WithValue(item,slot,slider.Value));
@@ -776,15 +762,9 @@ internal sealed class EffectStackPanel : UserControl
             HorizontalAlignment = HorizontalAlignment.Stretch,
             IsEnabled = editable
         };
-        var value = new TextBlock
-        {
-            Text = initial.ToString("0.##"), Width = 48,
-            TextAlignment = TextAlignment.Right, FontSize = 10,
-            Foreground = Brush.Parse("#D5E5FA")
-        };
+        var value = InspectorNumericEntry.ForSlider(slider, label, "", 68);
         slider.ValueChanged += (_, _) =>
         {
-            value.Text = slider.Value.ToString("0.##");
             ChangeBySlider(id, effect => effect with
             {
                 Grade = change(effect.Grade!, slider.Value) with

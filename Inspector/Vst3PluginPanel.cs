@@ -350,16 +350,18 @@ internal sealed class Vst3PluginPanel : UserControl
                 Text = normalized.ToString("0.000", CultureInfo.InvariantCulture),
                 Width = 64, FontSize = 11
             };
+            Avalonia.Automation.AutomationProperties.SetName(entry, parameter.Title + " normalized value");
+            ToolTip.SetTip(entry, "Normalized value 0–1. Enter commits; Escape cancels. Use a decimal point.");
+            void Reset() => entry.Text = normalized.ToString("0.000", CultureInfo.InvariantCulture);
             void Commit()
             {
-                if (!double.TryParse(entry.Text, NumberStyles.Float,
-                    CultureInfo.InvariantCulture, out var number) ||
-                    !double.IsFinite(number) || number < 0 || number > 1)
-                    return;
+                if (!InspectorNumericEntry.TryRead(entry.Text, 0, 1, CultureInfo.InvariantCulture, out var number))
+                { Reset(); _host.SetStatus("Enter a finite normalized VST3 value between 0 and 1."); return; }
                 SetParameter(effect.Id, parameter.Id, number, key: false);
             }
             entry.KeyDown += (_, e) =>
             {
+                if (e.Key == Key.Escape) { Reset(); e.Handled = true; return; }
                 if (e.Key != Key.Enter) return;
                 Commit();
                 e.Handled = true;
@@ -369,11 +371,11 @@ internal sealed class Vst3PluginPanel : UserControl
             {
                 var addKey = new Button { Content = "◆ Key", Classes = { "ghost" } };
                 addKey.Click += (_, _) =>
-                    SetParameter(effect.Id, parameter.Id,
-                        double.TryParse(entry.Text, NumberStyles.Float,
-                            CultureInfo.InvariantCulture, out var v)
-                            ? Math.Clamp(v, 0, 1) : normalized,
-                        key: true);
+                {
+                    if (!InspectorNumericEntry.TryRead(entry.Text, 0, 1, CultureInfo.InvariantCulture, out var v))
+                    { _host.SetStatus("Enter a finite normalized VST3 value between 0 and 1."); return; }
+                    SetParameter(effect.Id, parameter.Id, v, key: true);
+                };
                 row.Children.Add(addKey);
                 if (current?.Keys is { Count: > 0 })
                 {
@@ -406,6 +408,7 @@ internal sealed class Vst3PluginPanel : UserControl
     private void SetParameter(string instanceId, uint parameterId,
         double value, bool key)
     {
+        if (!double.IsFinite(value) || value < 0 || value > 1) return;
         Mutate(chain =>
         {
             var i = chain.FindIndex(c => c.Id == instanceId);

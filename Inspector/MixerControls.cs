@@ -104,23 +104,15 @@ internal sealed class MixerControls
             SmallChange = max - min <= 2 ? .05 : .5, LargeChange = max - min <= 2 ? .2 : 2,
             VerticalAlignment = VerticalAlignment.Center
         };
-        var valueText = new TextBlock
-        {
-            FontSize = 10, VerticalAlignment = VerticalAlignment.Center,
-            Foreground = Brush.Parse("#B6C0D0")
-        };
-        string Format() => slider.Value.ToString("0.##", CultureInfo.CurrentCulture) +
-            (unit.Length == 0 ? "" : " " + unit);
+        var valueText = InspectorNumericEntry.ForSlider(slider, label, unit, 68);
         slider.ValueChanged += (_, _) =>
         {
-            valueText.Text = Format();
             if (!_localSync && !_host.IsSyncing) write(slider.Value);
         };
         _sync.Add(() =>
         {
             if (read() is not { } value) return;
             slider.Value = value;
-            valueText.Text = Format();
         });
         Grid.SetColumn(slider, 1);
         Grid.SetColumn(valueText, 2);
@@ -139,6 +131,7 @@ internal sealed class MixerControls
         Func<T> read, Action<T> write)
     {
         var box = new ComboBox { FontSize = 11, HorizontalAlignment = HorizontalAlignment.Stretch };
+        Avalonia.Automation.AutomationProperties.SetName(box, label);
         T[] current = Array.Empty<T>();
         string[] captions = Array.Empty<string>();
         bool syncing = false;
