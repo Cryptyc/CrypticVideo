@@ -6315,6 +6315,109 @@ Check("OTIO round-trip retains tracks, media, markers and overlapping dissolve",
         "OTIO built clips without the dissolve");
 });
 
+Check("OTIO active reference selection never substitutes another source", () =>
+{
+    var template = """
+        {"OTIO_SCHEMA":"Timeline.1","tracks":{"OTIO_SCHEMA":"Stack.1","children":[
+          {"OTIO_SCHEMA":"Track.1","kind":"Video","children":[
+            {"OTIO_SCHEMA":"Clip.2","name":"Selected take","source_range":{"start_time":{"value":0,"rate":25},"duration":{"value":50,"rate":25}},
+             "media_references":{"DEFAULT_MEDIA":{"OTIO_SCHEMA":"ExternalReference.1","target_url":"original.mov"},
+                                  "PROXY":{"OTIO_SCHEMA":"ExternalReference.1","target_url":"proxy.mov"}}
+             ACTIVE}
+          ]}
+        ]}}
+        """;
+    bool Rejected(string active)
+    {
+        try { TimelineInterchangeService.ParseOtio(template.Replace("ACTIVE", active), Path.GetTempPath()); return false; }
+        catch (InvalidDataException) { return true; }
+    }
+    Expect(Rejected(",\"active_media_reference_key\":\"UNKNOWN\"") &&
+        Rejected(",\"active_media_reference_key\":\"\"") &&
+        Rejected(",\"active_media_reference_key\":null"),
+        "Invalid active media key selected a different reference");
+    var proxy = TimelineInterchangeService.ParseOtio(template.Replace("ACTIVE",
+        ",\"active_media_reference_key\":\"PROXY\""), Path.GetTempPath());
+    Expect(Path.GetFileName(TimelineInterchangeService.MediaNeeds(proxy).Single().Path) == "proxy.mov",
+        "Valid explicit proxy reference was not selected");
+    var fallback = TimelineInterchangeService.ParseOtio(template.Replace("ACTIVE", ""), Path.GetTempPath());
+    Expect(Path.GetFileName(TimelineInterchangeService.MediaNeeds(fallback).Single().Path) == "original.mov",
+        "Unspecified media key did not select the standard default");
+    var ambiguous = template.Replace("DEFAULT_MEDIA", "ORIGINAL").Replace("ACTIVE", "");
+    bool rejected = false;
+    try { TimelineInterchangeService.ParseOtio(ambiguous, Path.GetTempPath()); }
+    catch (InvalidDataException) { rejected = true; }
+    Expect(rejected, "Ambiguous alternative media selection was silently accepted");
+});
+
+Check("Nested audio import omits silent child references without shifting later audio", () =>
+{
+    var picture = new MediaAsset { FilePath = Path.Combine(Path.GetTempPath(), "nested-silent.mov"),
+        HasVideo = true, DurationSeconds = 10 };
+    var sound = new MediaAsset { FilePath = Path.Combine(Path.GetTempPath(), "nested-sound.wav"),
+        HasAudio = true, DurationSeconds = 10 };
+    var child = new TimelineInterchangeService.StackPlan { Key = "silent" };
+    var v = new TimelineInterchangeService.TrackPlan { Duration = 3 };
+    v.Items.Add(new("Picture", 0, 3, 0, picture.FilePath, null, 1, false, 0, null));
+    child.Video.Add(v);
+    var root = new TimelineInterchangeService.StackPlan();
+    var audio = new TimelineInterchangeService.TrackPlan { Duration = 5 };
+    audio.Items.Add(new("Silent nest", 0, 3, 0, null, child, 1, false, null, null));
+    audio.Items.Add(new("Following sound", 3, 2, 0, sound.FilePath, null, 1, false, 0, null));
+    root.Audio.Add(audio);
+    var project = new EditorProject();
+    project.Media.Add(picture); project.Media.Add(sound);
+    var warnings = new List<string>();
+    var built = TimelineInterchangeService.BuildSequences(project,
+        new TimelineInterchangeService.ImportPlan { Root = root },
+        new Dictionary<string, MediaAsset> { [picture.FilePath] = picture, [sound.FilePath] = sound },
+        SequenceSettings.Default, warnings);
+    Expect(built.Clips.Count == 1 && built.Clips.Single().Start == 3 &&
+        built.Clips.Single().MediaId == sound.Id && warnings.Any(w => w.Contains("silent sequences")),
+        "Silent nested audio reference survived or shifted the following edit");
+    v.Items[0] = v.Items[0] with { MediaPath = picture.FilePath, SuppressEmbeddedAudio = false };
+    var withAudio = new MediaAsset { FilePath = picture.FilePath, HasVideo = true, HasAudio = true, DurationSeconds = 10 };
+    var second = new EditorProject();
+    second.Media.Add(withAudio); second.Media.Add(sound);
+    var playable = TimelineInterchangeService.BuildSequences(second,
+        new TimelineInterchangeService.ImportPlan { Root = root },
+        new Dictionary<string, MediaAsset> { [picture.FilePath] = withAudio, [sound.FilePath] = sound },
+        SequenceSettings.Default, new List<string>());
+    Expect(playable.Clips.Count == 2 && playable.Clips.Any(c => c.IsAudio && c.SourceSequenceId is not null),
+        "Nested child with embedded audio was discarded");
+});
+
+Check("FCP7 collections retain all top-level compositions and shared file definitions", () =>
+{
+    var xml = """
+        <xmeml version="5"><project><children>
+          <sequence id="s1"><name>First</name><rate><timebase>25</timebase></rate>
+            <media><video><track><clipitem><name>One</name><start>0</start><end>50</end><in>0</in><out>50</out>
+              <file id="file1"><pathurl>camera.mov</pathurl><rate><timebase>25</timebase></rate></file>
+            </clipitem></track></video></media></sequence>
+          <bin><children><sequence id="s2"><name>Second</name><rate><timebase>50</timebase></rate>
+            <media><video><track><clipitem><name>Two</name><start>100</start><end>200</end><in>25</in><out>75</out>
+              <file id="file1"/>
+            </clipitem></track></video></media></sequence></children></bin>
+        </children></project></xmeml>
+        """;
+    var plans = TimelineInterchangeService.ParseFcp7Compositions(xml, Path.GetTempPath(), SequenceSettings.Default);
+    Expect(plans.Count == 2 && plans[0].Name == "First" && plans[1].Name == "Second" &&
+        plans[0].FrameRate == SequenceFrameRate.Fps25 && plans[1].FrameRate?.Value == 50,
+        "FCP7 collection lost a sequence or its independent timebase");
+    var items = plans.Select(p => p.Root.Video.Single().Items.Single()).ToArray();
+    Expect(items[0].MediaPath == items[1].MediaPath && items[1].Start == 2 &&
+        items[1].Duration == 2 && items[1].SourceStart == 1 && items[1].Speed == 1,
+        "FCP7 collection lost shared source definition or mixed-rate timing");
+    var one = TimelineInterchangeService.ParseFcp7Xml(xml, Path.GetTempPath(), SequenceSettings.Default);
+    Expect(one.Warnings.Any(w => w.Contains("2 compositions")), "Single-plan API silently dropped compositions");
+    bool conflict = false;
+    try { TimelineInterchangeService.ParseFcp7Compositions(xml.Replace("<file id=\"file1\"/>",
+        "<file id=\"file1\"><pathurl>different.mov</pathurl></file>"), Path.GetTempPath(), SequenceSettings.Default); }
+    catch (InvalidDataException) { conflict = true; }
+    Expect(conflict, "Conflicting file ID resolved to arbitrary footage");
+});
+
 Check("OTIO nested definitions share only identical sequences and reject cycles", () =>
 {
     var media = new MediaAsset { FilePath = Path.Combine(Path.GetTempPath(), "nested.mov"),
