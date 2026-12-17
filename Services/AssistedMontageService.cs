@@ -97,6 +97,8 @@ internal static class AssistedMontageService
 
     internal static EditorSequence Publish(EditorProject project, EditorSequence sequence)
     {
+        if (string.IsNullOrWhiteSpace(sequence.Name) || sequence.Name.Length > 128 ||
+            !SequenceSettings.IsValid(sequence.Settings)) throw new ArgumentException("Invalid new sequence settings.");
         ProjectFileService.ValidateInterchangeCounts(project.Sequences.Count + 1, project.Media.Count,
             project.Sequences.Sum(s => (long)s.Clips.Count) + sequence.Clips.Count);
         // Admission on a detached model, so no collection observer sees a failed sequence.
