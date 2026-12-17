@@ -34,6 +34,15 @@ public sealed class MediaAsset
     public bool HasVideo { get => _hasVideo; init => _hasVideo = value; }
     public bool HasAudio { get => _hasAudio; init => _hasAudio = value; }
 
+    internal MediaAsset WithVerifiedAudioStreamCount(int count)
+    {
+        if (InterchangeOffline || count < 0 || HasAudio != (count > 0))
+            throw new InvalidOperationException("Verified audio metadata conflicts with the media asset.");
+        var copy = (MediaAsset)MemberwiseClone();
+        copy._audioStreamCount = count;
+        return copy;
+    }
+
     // Preserve the asset's stable identity and all user annotations when an
     // offline interchange reference needs a wider range or another stream.
     internal MediaAsset ExpandOfflineInterchange(double duration, bool video, bool audio, bool singleAudioStream = false)

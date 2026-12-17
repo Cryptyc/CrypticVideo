@@ -315,7 +315,7 @@ internal static partial class TimelineInterchangeService
             {
                 var source = index;
                 if (!sequence.Clips.Any(c => c.TrackIndex == source &&
-                        PlaysAudio(sequence, c))))
+                        PlaysAudio(sequence, c)))
                     continue;
                 AddTrackLanes(children, sequence, index, "Audio",
                     tracks[index].Name + " · embedded audio", true,

@@ -43,6 +43,8 @@ internal static partial class TimelineInterchangeService
                 new XAttribute("hasAudio", asset.HasAudio ? "1" : "0"),
                 new XElement("media-rep", new XAttribute("kind", "original-media"),
                     new XAttribute("src", FileUrl(asset.FilePath))));
+            if (asset.HasAudio && asset.AudioStreamCount is > 0)
+                element.SetAttributeValue("audioSources", asset.AudioStreamCount.Value);
             resources.Add(element);
             return id;
         }
@@ -64,6 +66,12 @@ internal static partial class TimelineInterchangeService
                         string.IsNullOrWhiteSpace(asset.FilePath))
                     {
                         warnings.Add("{0} generated, nested or unreferenced clip(s) omitted from FCPXML.");
+                        continue;
+                    }
+                    end = Math.Max(end, placed.End);
+                    if (audio && asset.AudioStreamCount != 1)
+                    {
+                        warnings.Add("{0} FCPXML audio edit(s) omitted because the asset has multiple or unverified audio streams.");
                         continue;
                     }
                     var frames = placed.End - placed.Start;

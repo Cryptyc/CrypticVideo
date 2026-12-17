@@ -336,6 +336,26 @@ public partial class MainWindow
                 offline++;
             }
             if (_closing || !ReferenceEquals(_project, project)) return;
+            // Legacy media entries need actual stream verification.
+            var verifiedCounts = new Dictionary<string, MediaAsset>(StringComparer.Ordinal);
+            foreach (var need in needs.Where(n => n.Requirements?.Any(r => r.SingleAudioStreamRequired) == true))
+            {
+                var asset = media[need.Path];
+                if (asset.InterchangeOffline || asset.IsMissing || asset.AudioStreamCount.HasValue) continue;
+                if (!verifiedCounts.TryGetValue(asset.Id, out var verified))
+                {
+                    var stamp = MediaSourceFileStamp.Capture(asset.FilePath);
+                    var probe = await FfmpegMediaService.ProbeAsync(asset.FilePath);
+                    if (_closing || !ReferenceEquals(_project, project)) return;
+                    if (!stamp.Matches(asset.FilePath) || probe.AudioStreamCount is not { } count ||
+                        !TimelineInterchangeService.CoversMediaNeed(probe, need, rate))
+                        throw new InvalidDataException("Could not verify FCPXML audio source: " + asset.Name);
+                    verified = asset.WithVerifiedAudioStreamCount(count);
+                    verifiedCounts.Add(asset.Id, verified);
+                    probedStamps[asset.FilePath] = stamp;
+                }
+                media[need.Path] = verified;
+            }
             // Detach every resolved asset before sending sequence building
             // to a worker. The worker never touches the live project.
             var savePath = _projectPath ?? ProjectFileService.UntitledAutosavePath;

@@ -6589,7 +6589,7 @@ Check("FCPXML round-trip preserves rational frames, media components and markers
     var media = new MediaAsset
     {
         FilePath = Path.Combine(Path.GetTempPath(), "FCPXML # camera.mov"),
-        DurationSeconds = 60, HasVideo = true, HasAudio = true
+        DurationSeconds = 60, HasVideo = true, HasAudio = true, AudioStreamCount = 1
     };
     project.Media.Add(media);
     var rate = sequence.Settings.FrameRate;
@@ -6703,7 +6703,7 @@ Check("FCPXML split edits, gap timing, default asset duration and channel safety
     foreach (var need in TimelineInterchangeService.MediaNeeds(plan))
     {
         var media = new MediaAsset { FilePath = need.Path, DurationSeconds = need.RequiredSeconds,
-            HasVideo = need.OnVideo, HasAudio = need.OnAudio };
+            HasVideo = need.OnVideo, HasAudio = need.OnAudio, AudioStreamCount = need.OnAudio ? 1 : 0 };
         project.Media.Add(media);
         resolved.Add(need.Path, media);
     }
@@ -6711,6 +6711,96 @@ Check("FCPXML split edits, gap timing, default asset duration and channel safety
         SequenceSettings.Default, new List<string>());
     Expect(sequence.Clips.Single(c => c.IsAudio).Start == 3 &&
         sequence.Clips.Single(c => c.IsAudio).SourceIn == 2, "Native split edit build");
+});
+
+Check("FCPXML multi-stream sources never restore unsupported audio", () =>
+{
+    var xml = """
+        <fcpxml version="1.10"><resources><format id="f" frameDuration="1/25s"/>
+        <asset id="a" start="0s" duration="10s" hasVideo="1" hasAudio="1" audioSources="2" audioChannels="2">
+          <media-rep kind="original-media" src="multi.mov"/>
+        </asset></resources><event><project><sequence format="f"><spine>
+          <asset-clip ref="a" duration="3s"><audio-channel-source srcCh="1,2"/></asset-clip>
+        </spine></sequence></project></event></fcpxml>
+        """;
+    var plan = TimelineInterchangeService.ParseFcpxml(xml, Path.GetTempPath(), SequenceSettings.Default);
+    Expect(plan.Root.Video.Single().Items.Single().SuppressEmbeddedAudio == true &&
+        plan.Root.Audio.Count == 0 && plan.Warnings.Any(w => w.Contains("multi-source")),
+        "Declared multiple sources restored first-stream audio");
+    var single = TimelineInterchangeService.ParseFcpxml(xml.Replace("audioSources=\"2\"", "audioSources=\"1\""),
+        Path.GetTempPath(), SequenceSettings.Default);
+    var need = TimelineInterchangeService.MediaNeeds(single).Single();
+    Expect(single.Root.Audio.Single().Items.Single().SingleAudioStreamRequired &&
+        need.Requirements!.Any(r => r.SingleAudioStreamRequired),
+        "Single-stream constraint did not survive planning");
+    var project = new EditorProject();
+    var actual = new MediaAsset { FilePath = need.Path, HasVideo = true, HasAudio = true,
+        AudioStreamCount = 2, DurationSeconds = 10 };
+    project.Media.Add(actual);
+    var warnings = new List<string>();
+    var sequence = TimelineInterchangeService.BuildSequences(project, single,
+        new Dictionary<string, MediaAsset> { [need.Path] = actual }, SequenceSettings.Default, warnings);
+    Expect(sequence.Clips.Count == 1 && sequence.Clips[0].SuppressEmbeddedAudio &&
+        warnings.Any(w => w.Contains("verified single audio stream")), "Probe disagreed with XML but audio was restored");
+    var offline = new MediaAsset { FilePath = need.Path, HasVideo = true, HasAudio = true,
+        AudioStreamCount = 1, DurationSeconds = 10, InterchangeOffline = true };
+    project.Media.Add(offline);
+    var replacement = MediaLibraryService.WithRelinkedFile(offline, actual);
+    Expect(!MediaLibraryService.IsSuitableReplacement(offline, actual, 3) &&
+        MediaSourceTransaction.Problem(project, offline, replacement) is not null,
+        "Offline single-source constraint allowed a multiple-stream relink");
+});
+
+Check("Nested split audio ownership survives capture, preview and OTIO round trip", () =>
+{
+    var directory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(directory);
+    try
+    {
+        var path = Path.Combine(directory, "nested.mov");
+        File.WriteAllText(path, "capture fixture");
+        var asset = new MediaAsset { FilePath = path, HasVideo = true, HasAudio = true,
+            AudioStreamCount = 1, DurationSeconds = 10 };
+        var child = new TimelineInterchangeService.StackPlan { Key = "child-audio" };
+        var childVideo = new TimelineInterchangeService.TrackPlan { Duration = 6 };
+        childVideo.Items.Add(new("Source", 0, 6, 0, path, null, 1, false, 0, null));
+        child.Video.Add(childVideo);
+        var root = new TimelineInterchangeService.StackPlan();
+        var video = new TimelineInterchangeService.TrackPlan { Duration = 5 };
+        var audio = new TimelineInterchangeService.TrackPlan { Duration = 6 };
+        video.Items.Add(new("Picture", 1, 4, 1, null, child, 1, false, null, null));
+        audio.Items.Add(new("Split sound", 0, 6, 0, null, child, 1, false, null, null));
+        root.Video.Add(video); root.Audio.Add(audio);
+        var project = new EditorProject();
+        project.Media.Add(asset);
+        var resolved = new Dictionary<string, MediaAsset> { [path] = asset };
+        var output = TimelineInterchangeService.BuildSequences(project,
+            new TimelineInterchangeService.ImportPlan { Root = root }, resolved,
+            SequenceSettings.Default, new List<string>());
+        Expect(output.Clips.Single(c => !c.IsAudio).SuppressEmbeddedAudio &&
+            string.IsNullOrEmpty(output.Clips.Single(c => !c.IsAudio).LinkGroupId),
+            "Unpaired nested picture retained duplicate audio");
+        project.SelectSequence(output.Id);
+        var render = TimelineRenderService.Capture(project);
+        Expect(!render.Clips.Single(c => !c.IsAudio).HasAudio &&
+            TimelinePreviewGraph.ForAudio(render).Clips.Count == 1,
+            "Preview or render captured duplicate nested audio");
+        var exported = TimelineInterchangeService.ExportOtio(project, output);
+        var parsed = TimelineInterchangeService.ParseOtio(exported.Text, directory);
+        var reopened = new EditorProject();
+        reopened.Media.Add(asset);
+        var imported = TimelineInterchangeService.BuildSequences(reopened, parsed, resolved,
+            SequenceSettings.Default, new List<string>());
+        Expect(imported.Clips.Count == 2 && imported.Clips.Single(c => !c.IsAudio).SuppressEmbeddedAudio,
+            "Nested split audio ownership was lost on round trip");
+        output.Clips.Remove(output.Clips.Single(c => c.IsAudio));
+        output.Clips.Single().SuppressEmbeddedAudio = false;
+        var embedded = TimelineInterchangeService.ParseOtio(
+            TimelineInterchangeService.ExportOtio(project, output).Text, directory);
+        Expect(embedded.Root.Audio.SelectMany(t => t.Items).Count() == 1,
+            "Unlinked nested embedded soundtrack was not exported");
+    }
+    finally { Directory.Delete(directory, recursive: true); }
 });
 
 Check("FCPXML implicit transition keeps the following edit at the overlap", () =>
