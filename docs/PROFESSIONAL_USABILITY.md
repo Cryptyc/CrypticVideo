@@ -18,3 +18,5 @@ Build with `dotnet build -p:BundleFFmpeg=false` and run `dotnet run --project te
 - Common effect stack, grading and mixer sliders have explicit numeric entry, range hints and accessible names. VST3 normalized values reject NaN, infinity and out-of-range values for both static writes and automation keys. Existing edit transactions and locks remain authoritative.
 - Toolbar shortcut hints refresh when bindings are changed; workspace/sequence and command controls have accessible names.
 - Tests extend pure contract coverage for preference normalization, favourite/recency order, activity severity and finite bounded numeric input. Windows UI and assistive-technology checks are still required.
+
+The numeric-entry pattern also covers keying, mask settings, stabilisation (commit-on-release retained), constant speed staging, title and shape properties, composition preview position and curve handles. The application and workspace toolbars scroll horizontally at narrow widths rather than clipping commands.

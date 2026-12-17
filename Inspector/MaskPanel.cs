@@ -655,7 +655,7 @@ internal sealed class MaskPanel : UserControl
     {
         var header = new TextBlock
         {
-            Text = $"{name}  {value:0.000}",
+            Text = name,
             FontSize = 11, Foreground = Brush.Parse("#E3EEFF")
         };
         var slider = new Slider
@@ -665,10 +665,14 @@ internal sealed class MaskPanel : UserControl
         };
         slider.ValueChanged += (_, _) =>
         {
-            header.Text = $"{name}  {slider.Value:0.000}";
             ChangeLive(id, mask => update(mask, slider.Value));
         };
-        _settings.Children.Add(header);
+        var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+        row.Children.Add(header);
+        var entry = InspectorNumericEntry.ForSlider(slider, name, "");
+        Grid.SetColumn(entry, 1);
+        row.Children.Add(entry);
+        _settings.Children.Add(row);
         _settings.Children.Add(slider);
     }
 

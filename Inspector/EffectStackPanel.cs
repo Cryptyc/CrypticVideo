@@ -737,7 +737,9 @@ internal sealed class EffectStackPanel : UserControl
         var panel=new StackPanel {Spacing=4};
         panel.Children.Add(segment);panel.Children.Add(mode);panel.Children.Add(graph);
         panel.Children.Add(new TextBlock {Text="Outgoing control",FontSize=10});panel.Children.Add(first);
+        panel.Children.Add(InspectorNumericEntry.ForSlider(first, "Outgoing curve control", ""));
         panel.Children.Add(new TextBlock {Text="Incoming control",FontSize=10});panel.Children.Add(second);
+        panel.Children.Add(InspectorNumericEntry.ForSlider(second, "Incoming curve control", ""));
         panel.Children.Add(summary);panel.Children.Add(seek);panel.Children.Add(apply);
         controls.Children.Add(new Expander {Header="Edit parameter curve",Content=panel,IsExpanded=false});
         ShowSegment();

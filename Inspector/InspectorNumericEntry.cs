@@ -15,7 +15,7 @@ internal static class InspectorNumericEntry
         double.TryParse(text, NumberStyles.Float, culture, out value) &&
         double.IsFinite(value) && value >= min && value <= max;
 
-    internal static TextBox ForSlider(Slider slider, string label, string unit, double width = 78)
+    internal static TextBox ForSlider(Slider slider, string label, string unit, double width = 78, Action? commit = null)
     {
         var entry = new TextBox { Width = width, FontSize = 11, IsEnabled = slider.IsEnabled,
             VerticalAlignment = VerticalAlignment.Center, HorizontalContentAlignment = HorizontalAlignment.Right };
@@ -38,7 +38,10 @@ internal static class InspectorNumericEntry
             if (e.Key == Key.Enter)
             {
                 if (slider.IsEnabled && TryRead(entry.Text, slider.Minimum, slider.Maximum, CultureInfo.CurrentCulture, out var value))
+                {
                     slider.Value = value;
+                    commit?.Invoke();
+                }
                 Reset();
                 e.Handled = true;
             }

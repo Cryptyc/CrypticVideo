@@ -246,6 +246,7 @@ internal sealed class TitleMotionPanel : UserControl
         position.ValueChanged += (_, _) => Draw();
         _compositionEditors.Children.Add(image);
         _compositionEditors.Children.Add(position);
+        _compositionEditors.Children.Add(InspectorNumericEntry.ForSlider(position, "Composition preview position", "s"));
         Draw();
         void Update(Func<LayeredMotionSettings, LayeredMotionSettings> edit) =>
             BoundEdit(t => t.Composition is { } c ? t with { Composition = c with { Settings = edit(c.Settings) } } : t);
@@ -470,7 +471,7 @@ internal sealed class TitleMotionPanel : UserControl
     private Control ShapeValue(string name, int index, double min, double max,
         double current, Func<MotionShape, double, MotionShape> update)
     {
-        var row = new Grid { ColumnDefinitions = new ColumnDefinitions("90,*"),
+        var row = new Grid { ColumnDefinitions = new ColumnDefinitions("90,*,Auto"),
             ColumnSpacing = 5 };
         row.Children.Add(new TextBlock { Text = name, FontSize = 11,
             Foreground = Brush.Parse("#C9D9EE"),
@@ -481,6 +482,9 @@ internal sealed class TitleMotionPanel : UserControl
             EditShape(index, shape => update(shape, Math.Round(slider.Value, 1)));
         Grid.SetColumn(slider, 1);
         row.Children.Add(slider);
+        var entry = InspectorNumericEntry.ForSlider(slider, name, "", 68);
+        Grid.SetColumn(entry, 2);
+        row.Children.Add(entry);
         return row;
     }
 

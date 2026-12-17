@@ -196,7 +196,12 @@ internal sealed class TitleEditor : UserControl
         };
         control.ValueChanged += (_, _) =>
             Edit(t => transform(t, Math.Round(control.Value, 1)));
-        field.Children.Add(control);
+        var numberRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 6 };
+        numberRow.Children.Add(control);
+        var numberEntry = InspectorNumericEntry.ForSlider(control, label, "");
+        Grid.SetColumn(numberEntry, 1);
+        numberRow.Children.Add(numberEntry);
+        field.Children.Add(numberRow);
         slider = control;
         return field;
     }

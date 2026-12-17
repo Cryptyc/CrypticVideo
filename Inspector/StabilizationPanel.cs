@@ -47,12 +47,10 @@ internal sealed class StabilizationPanel : UserControl
 
         // Sliders apply on release, not on every step: each change makes
         // the prepared footage obsolete.
-        _smoothing = AddSlider(panel, "Camera smoothing", 0, 120, 30, "frames");
-        OnRelease(_smoothing, () => Change(s => s with
+        _smoothing = AddSlider(panel, "Camera smoothing", 0, 120, 30, "frames", () => Change(s => s with
             { SmoothingFrames = (int)Math.Round(_smoothing.Value) }));
 
-        _shakiness = AddSlider(panel, "Motion sensitivity", 1, 10, 5, "");
-        OnRelease(_shakiness, () => Change(s => s with
+        _shakiness = AddSlider(panel, "Motion sensitivity", 1, 10, 5, "", () => Change(s => s with
             { Shakiness = (int)Math.Round(_shakiness.Value) }));
 
         panel.Children.Add(new TextBlock
@@ -77,8 +75,7 @@ internal sealed class StabilizationPanel : UserControl
         };
         panel.Children.Add(_crop);
 
-        _zoom = AddSlider(panel, "Extra edge zoom", 0, 20, 2, "%");
-        OnRelease(_zoom, () => Change(s => s with
+        _zoom = AddSlider(panel, "Extra edge zoom", 0, 20, 2, "%", () => Change(s => s with
             { ExtraZoomPercent = Math.Round(_zoom.Value, 1) }));
 
         _state = new TextBlock
@@ -125,7 +122,7 @@ internal sealed class StabilizationPanel : UserControl
     }
 
     private static Slider AddSlider(StackPanel parent, string label,
-        double min, double max, double initial, string unit)
+        double min, double max, double initial, string unit, Action apply)
     {
         var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
         var name = new TextBlock
@@ -133,24 +130,18 @@ internal sealed class StabilizationPanel : UserControl
             Text = label, Foreground = Brush.Parse("#B8CBE1"),
             FontSize = 11, VerticalAlignment = VerticalAlignment.Center
         };
-        var value = new TextBlock
-        {
-            Text = initial.ToString("0.#") + unit,
-            Foreground = Brush.Parse("#DCE8F8"), FontSize = 11,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        Grid.SetColumn(value, 1);
-        row.Children.Add(name);
-        row.Children.Add(value);
-        parent.Children.Add(row);
         var slider = new Slider
         {
             Minimum = min, Maximum = max, Value = initial,
             HorizontalAlignment = HorizontalAlignment.Stretch
         };
-        slider.ValueChanged += (_, _) =>
-            value.Text = slider.Value.ToString("0.#") + unit;
+        var value = InspectorNumericEntry.ForSlider(slider, label, unit, commit: apply);
+        Grid.SetColumn(value, 1);
+        row.Children.Add(name);
+        row.Children.Add(value);
+        parent.Children.Add(row);
         parent.Children.Add(slider);
+        OnRelease(slider, apply);
         return slider;
     }
 
@@ -158,6 +149,7 @@ internal sealed class StabilizationPanel : UserControl
     {
         slider.PointerReleased += (_, _) => apply();
         slider.LostFocus += (_, _) => apply();
+        slider.KeyUp += (_, _) => apply();
     }
 
     /// <summary>Show how far the running preparation has got.</summary>

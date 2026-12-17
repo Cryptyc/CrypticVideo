@@ -130,24 +130,16 @@ internal sealed class KeyingPanel : UserControl
             Foreground = Brush.Parse("#C4D5E9"),
             VerticalAlignment = VerticalAlignment.Center
         });
-        var display = new TextBlock
-        {
-            Text = initial.ToString("0.###", CultureInfo.InvariantCulture),
-            FontSize = 11, Foreground = Brush.Parse("#E4ECFC")
-        };
-        Grid.SetColumn(display, 1);
-        header.Children.Add(display);
-        parent.Children.Add(header);
         var slider = new Slider
         {
             Minimum = min, Maximum = max, Value = initial,
             HorizontalAlignment = HorizontalAlignment.Stretch
         };
-        slider.ValueChanged += (_, _) =>
-        {
-            display.Text = slider.Value.ToString("0.###", CultureInfo.InvariantCulture);
-            onChanged(slider.Value);
-        };
+        var display = InspectorNumericEntry.ForSlider(slider, name, "");
+        Grid.SetColumn(display, 1);
+        header.Children.Add(display);
+        parent.Children.Add(header);
+        slider.ValueChanged += (_, _) => onChanged(slider.Value);
         parent.Children.Add(slider);
         return slider;
     }
