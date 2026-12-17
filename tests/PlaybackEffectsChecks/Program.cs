@@ -6795,6 +6795,15 @@ Check("FCPXML validates declared channels against the physical single audio stre
     Expect(!MediaLibraryService.IsSuitableReplacement(offline, wrong, 3) &&
         MediaSourceTransaction.Problem(owner, offline, MediaLibraryService.WithRelinkedFile(offline, wrong)) is not null,
         "Channel requirement was lost on relink");
+    var stereo = new MediaAsset { FilePath = need.Path, DurationSeconds = 10, HasAudio = true, HasVideo = true,
+        AudioStreamCount = 1, AudioChannelCount = 2 };
+    var promoted = MediaLibraryService.WithRelinkedFile(offline, stereo);
+    owner.Media[0] = promoted;
+    Expect(!promoted.InterchangeOffline &&
+        !MediaLibraryService.IsSuitableReplacement(promoted, wrong, 3) &&
+        MediaSourceTransaction.Problem(owner, promoted, MediaLibraryService.WithRelinkedFile(promoted, wrong)) is not null,
+        "Verified channel count became optional after promotion");
+    owner.Media[0] = offline;
     var path = Path.Combine(Path.GetTempPath(), "channel-count.cvproj");
     var roundTrip = ProjectFileService.ToModel(ProjectFileService.Capture(owner, path, false, 310, 290), path);
     Expect(roundTrip.Media.Single().AudioChannelCount == 2 &&

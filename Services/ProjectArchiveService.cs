@@ -188,7 +188,9 @@ internal static class ProjectArchiveService
                     if (info.DurationSeconds + .05 < to - from ||
                         info.HasVideo != entry.HasVideo ||
                         info.HasAudio != entry.HasAudio ||
-                        info.Width != entry.Width || info.Height != entry.Height)
+                        info.Width != entry.Width || info.Height != entry.Height ||
+                        entry.HasAudio && (entry.AudioStreamCount == 1 && info.AudioStreamCount != 1 ||
+                            entry.AudioChannelCount.HasValue && entry.AudioChannelCount != info.AudioChannelCount))
                         throw new InvalidDataException(
                             "Trimmed source failed stream, dimensions or duration verification.");
                     // Clip positions remain the same; only source offsets
