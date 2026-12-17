@@ -19,7 +19,12 @@ public sealed class MediaAsset
     public string Name => Path.GetFileName(FilePath);
     public string Kind => Path.GetExtension(FilePath).ToUpperInvariant().TrimStart('.');
     public bool IsStillImage => GraphicOverlayService.IsImageFile(FilePath);
-    public bool IsMissing => !File.Exists(FilePath);
+    // Interchange metadata is provisional until the file has been probed
+    // and the existing source references have passed relink validation.
+    public bool InterchangeOffline { get; init; }
+    public bool InterchangeUnresolvedTimecode { get; init; }
+    public string InterchangeIdentity { get; init; } = "";
+    public bool IsMissing => InterchangeOffline || !File.Exists(FilePath);
     private double _durationSeconds;
     private bool _hasVideo, _hasAudio;
     public double DurationSeconds { get => _durationSeconds; init => _durationSeconds = value; }

@@ -72,6 +72,9 @@ internal static partial class ProjectFileService
                 AudioChannelLayout = m.AudioChannelLayout,
                 RotationDegrees = m.RotationDegrees,
                 SourceTimecode = m.SourceTimecode,
+                InterchangeOffline = m.InterchangeOffline,
+                InterchangeUnresolvedTimecode = m.InterchangeUnresolvedTimecode,
+                InterchangeIdentity = m.InterchangeIdentity,
                 SourceSettings = m.SourceSettings, Camera = m.Camera, SourceGeneration = m.SourceGeneration,
                 ColourInfo = m.ColourInfo,
                 BinId = m.BinId, Tags = m.Tags, Rating = m.Rating,
@@ -371,6 +374,9 @@ internal static partial class ProjectFileService
                 AudioChannelLayout = item.AudioChannelLayout ?? "",
                 RotationDegrees = item.RotationDegrees,
                 SourceTimecode = item.SourceTimecode ?? "",
+                InterchangeOffline = item.InterchangeOffline,
+                InterchangeUnresolvedTimecode = item.InterchangeOffline && item.InterchangeUnresolvedTimecode,
+                InterchangeIdentity = item.InterchangeIdentity ?? "",
                 SourceSettings = item.SourceSettings ?? new(), Camera = item.Camera ?? new(),
                 SourceGeneration = item.SourceGeneration ?? "",
                 ColourInfo = item.ColourInfo ?? new MediaColourInfo(),
@@ -564,6 +570,9 @@ internal sealed class MediaEntry
     public string AudioChannelLayout { get; set; } = "";
     public int RotationDegrees { get; set; }
     public string SourceTimecode { get; set; } = "";
+    public bool InterchangeOffline { get; set; }
+    public bool InterchangeUnresolvedTimecode { get; set; }
+    public string InterchangeIdentity { get; set; } = "";
     public SourceMediaSettings? SourceSettings { get; set; } = new();
     public string? SourceGeneration { get; set; } = "";
     public CameraMetadata? Camera { get; set; } = new();

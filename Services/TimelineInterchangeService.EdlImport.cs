@@ -251,7 +251,7 @@ internal static partial class TimelineInterchangeService
             var start = (entry.RecordIn - origin) / rate.Value;
             var baseItem = new ItemPlan(entry.Name, start, duration,
                 (speed < 0 ? Math.Min(entry.SourceIn, entry.SourceOut) : entry.SourceIn) / rate.Value, path, null, speed, freeze,
-                null, null);
+                null, null, UnresolvedTimecode: true);
             var audioTrack = entry.Channel == "A2" ? audio2 : audio;
             // A separate A2 event that repeats an A1 event exactly is the
             // second channel of the same source; one clip already plays it.
@@ -290,7 +290,7 @@ internal static partial class TimelineInterchangeService
                     else if (EntryPath(from) is { } fromPath)
                         track.Items.Add(new ItemPlan(from.Name, start, fade,
                             from.SourceIn / rate.Value, fromPath, null, 1, false,
-                            null, null));
+                            null, null, UnresolvedTimecode: true));
                 }
                 track.Items.Add(incoming);
             }

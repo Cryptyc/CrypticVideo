@@ -391,6 +391,18 @@ Regex.Matches(query ?? "", "(?:[^\\s\"]+:\"[^\"]*\"|\"[^\"]*\"|\\S+)")
     public static bool IsSuitableReplacement(MediaAsset original, MediaAsset probe,
         double requiredEnd, bool strictDuration = false)
     {
+        if (original.InterchangeOffline)
+        {
+            if (!TimelineInterchangeService.TryRelinkOrigin(original, probe, out var offset))
+                return false;
+            if (original.HasVideo && !probe.HasVideo || original.HasAudio && !probe.HasAudio ||
+                !probe.IsStillImage && probe.DurationSeconds + .05 < Math.Max(0, requiredEnd - offset) ||
+                !SourceMediaSettings.IsValid(original.SourceSettings with { Transcript = null }, probe.DurationSeconds,
+                    probe.HasVideo, probe.HasAudio, probe.AudioChannelLayout))
+                return false;
+            return original.IsStillImage == probe.IsStillImage ||
+                original.InterchangeIdentity.Length > 0 && !probe.IsStillImage;
+        }
         if (probe.HasVideo != original.HasVideo ||
             probe.HasAudio != original.HasAudio ||
             probe.DurationSeconds + .05 < requiredEnd ||
@@ -452,6 +464,7 @@ Regex.Matches(query ?? "", "(?:[^\\s\"]+:\"[^\"]*\"|\"[^\"]*\"|\\S+)")
             AudioChannelLayout = replacement.AudioChannelLayout,
             RotationDegrees = replacement.RotationDegrees,
             SourceTimecode = replacement.SourceTimecode,
+            InterchangeIdentity = original.InterchangeIdentity,
             BinId = original.BinId, Tags = original.Tags, Rating = original.Rating,
             Notes = original.Notes,
             SourceSettings = original.SourceSettings, Camera = replacement.Camera,

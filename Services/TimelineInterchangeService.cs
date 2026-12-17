@@ -55,17 +55,23 @@ internal static partial class TimelineInterchangeService
     /// timebase, or 0 when the file carries no readable timecode.</summary>
     internal static long SourceTimecodeFrames(MediaAsset asset, SequenceSettings settings)
     {
+        return SourceTimecodeSeconds(asset, settings.FrameRate) is { } seconds
+            ? SequenceTimecode.FrameAt(seconds, settings.FrameRate) : 0;
+    }
+
+    internal static double? SourceTimecodeSeconds(MediaAsset asset, SequenceFrameRate fallback)
+    {
         var text = asset.SourceTimecode?.Trim() ?? "";
-        if (text.Length == 0) return 0;
+        if (text.Length == 0) return null;
         var native = SequenceFrameRate.Nearest(asset.NominalFramesPerSecond) ??
-            SequenceFrameRate.Nearest(asset.FramesPerSecond) ?? settings.FrameRate;
-        var parse = settings with
+            SequenceFrameRate.Nearest(asset.FramesPerSecond) ?? fallback;
+        var parse = SequenceSettings.Default with
         {
             FrameRate = native,
             DropFrame = text.Contains(';') && native.SupportsDropFrame
         };
         return SequenceTimecode.TryParseFrame(text, parse, out var frame)
-            ? SequenceTimecode.FrameAt(SequenceTimecode.SecondsAt(frame, native), settings.FrameRate) : 0;
+            ? SequenceTimecode.SecondsAt(frame, native) : null;
     }
 
     /// <summary>
@@ -673,10 +679,11 @@ internal static partial class TimelineInterchangeService
         AudioTransitionKind AudioTransition = AudioTransitionKind.None,
         double AudioFadeIn = 0, double Opacity = 1, double VolumeDb = 0,
         bool? SuppressEmbeddedAudio = null, double Zoom = 1, double Rotation = 0,
-        double XHeightFraction = 0, double YHeightFraction = 0, string? OfflineIdentity = null);
+        double XHeightFraction = 0, double YHeightFraction = 0, string? OfflineIdentity = null,
+        bool UnresolvedTimecode = false);
 
     internal sealed record SourceRequirement(double SourceStart, double Duration, double Speed,
-        bool Freeze, double? AvailableStart, SequenceFrameRate? FrameRate);
+        bool Freeze, double? AvailableStart, SequenceFrameRate? FrameRate, bool UnresolvedTimecode = false);
 
     internal sealed record MediaNeed(string Path, bool OnVideo, bool OnAudio,
         double RequiredSeconds, double? SourceTimecodeSeconds = null, string? OfflineIdentity = null,
@@ -1139,7 +1146,7 @@ internal static partial class TimelineInterchangeService
                     if (!ranges.TryGetValue(item.MediaPath, out var sourceRanges))
                         ranges.Add(item.MediaPath, sourceRanges = new List<SourceRequirement>());
                     sourceRanges.Add(new SourceRequirement(item.SourceStart, item.Duration, item.Speed,
-                        item.Freeze, item.AvailableStart, plan.FrameRate));
+                        item.Freeze, item.AvailableStart, plan.FrameRate, item.UnresolvedTimecode));
                     var end = item.SourceStart - (item.AvailableStart ?? 0) +
                         (item.Freeze ? 1 / (plan.FrameRate ?? SequenceFrameRate.Fps25).Value : item.Duration * Math.Abs(item.Speed));
                     var required = Math.Max(end, item.AvailableDuration ?? 0);
@@ -1329,7 +1336,8 @@ internal static partial class TimelineInterchangeService
             double sourceIn = 0;
             if (!asset.IsStillImage)
             {
-                var offset = ResolveSourceOffset(asset, Rate, item.SourceStart, item.AvailableStart);
+                var offset = item.UnresolvedTimecode && asset.InterchangeUnresolvedTimecode ? 0 :
+                    ResolveSourceOffset(asset, Rate, item.SourceStart, item.AvailableStart);
                 var first = Math.Max(0, item.SourceStart - offset);
                 var speed = Math.Abs(item.Speed);
                 if (item.Freeze)

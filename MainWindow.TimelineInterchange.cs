@@ -214,11 +214,13 @@ public partial class MainWindow
             foreach (var need in needs)
             {
                 if (_closing || !ReferenceEquals(_project, project)) return;
-                var matching = project.Media.Where(a => SameFile(a.FilePath, need.Path) ||
-                    SameFile(a.OriginalFilePath, need.Path)).ToArray();
-                var existing = matching.FirstOrDefault(a => !a.IsMissing &&
-                    TimelineInterchangeService.CoversMediaNeed(a, need, rate));
-                if (existing is not null)
+                var existing = TimelineInterchangeService.UniquePathMatch(project.Media.Where(a =>
+                    SameFile(a.FilePath, need.Path) || SameFile(a.OriginalFilePath, need.Path)));
+                var unresolved = need.Requirements?.Any(r => r.UnresolvedTimecode) == true;
+                if (unresolved && need.Requirements?.Any(r => !r.UnresolvedTimecode) == true)
+                    throw new InvalidDataException("Cannot mix unresolved EDL timecode and file-relative edits for the same source.");
+                if (existing is { IsMissing: false } &&
+                    TimelineInterchangeService.CoversMediaNeed(existing, need, rate))
                 {
                     reused.Add(existing);
                     media[need.Path] = existing;
@@ -226,11 +228,14 @@ public partial class MainWindow
                 }
                 // Don't silently choose a different recording if an online
                 // exact-path match has inadequate source length or streams.
-                if (matching.Any(a => !a.IsMissing))
+                if (existing is { IsMissing: false })
                     throw new InvalidDataException($"Existing media cannot cover the imported edits: {need.Path}. Relink or repair the source first.");
-                var oldOffline = matching.FirstOrDefault();
-                if (matching.Length > 1)
-                    throw new InvalidDataException($"Multiple existing offline assets match {need.Path}; resolve the duplicate media first.");
+                var oldOffline = existing;
+                if (oldOffline is { InterchangeOffline: true } &&
+                    oldOffline.InterchangeUnresolvedTimecode != unresolved)
+                    throw new InvalidDataException("The existing placeholder uses a different source time coordinate system; relink it first.");
+                if (oldOffline is not null && File.Exists(oldOffline.FilePath))
+                    throw new InvalidDataException($"Source {oldOffline.Name} is available but its offline metadata is provisional. Use Media > Relink to verify it before importing.");
                 if (need.OfflineIdentity is null && File.Exists(need.Path))
                 {
                     if (!AcceptedMediaExtensions.Contains(Path.GetExtension(need.Path)))
@@ -254,6 +259,13 @@ public partial class MainWindow
                 if (oldOffline is not null)
                 {
                     reused.Add(oldOffline);
+                    if (!oldOffline.InterchangeOffline)
+                    {
+                        if (!TimelineInterchangeService.CoversMediaNeed(oldOffline, need, rate))
+                            throw new InvalidDataException("Previously probed missing source cannot cover the new edits. Relink it first.");
+                        media[need.Path] = oldOffline;
+                        continue;
+                    }
                     var basis = replacements.TryGetValue(oldOffline, out var previous) ? previous : oldOffline;
                     var expanded = basis.ExpandOfflineInterchange(Math.Max(1, need.RequiredSeconds), need.OnVideo, need.OnAudio);
                     replacements[oldOffline] = expanded;
@@ -280,6 +292,8 @@ public partial class MainWindow
                     FilePath = need.Path, DurationSeconds = Math.Max(1, need.RequiredSeconds),
                     HasVideo = need.OnVideo, HasAudio = need.OnAudio,
                     BinId = SelectedImportBinId(), Notes = need.OfflineIdentity ?? "",
+                    InterchangeOffline = true, InterchangeUnresolvedTimecode = unresolved,
+                    InterchangeIdentity = need.OfflineIdentity ?? "",
                     SourceTimecode = need.SourceTimecodeSeconds is > 0
                         ? SequenceTimecode.FormatFrame(SequenceTimecode.FrameAt(need.SourceTimecodeSeconds.Value, rate),
                             fallback with { FrameRate = rate, DropFrame = false }) : "",
