@@ -33,6 +33,11 @@ internal static class ProfessionalUsabilityChecks
         Check(CrypticVideo.Inspector.InspectorNumericEntry.TryRead("0.25", 0, 1, culture, out var parsed) && parsed == .25, "numeric commit");
         Check(!CrypticVideo.Inspector.InspectorNumericEntry.TryRead("NaN", 0, 1, culture, out _), "reject nonfinite value");
         Check(!CrypticVideo.Inspector.InspectorNumericEntry.TryRead("1.5", 0, 1, culture, out _), "reject outside range");
+        var fit = WorkspaceLayouts.Fit(1200, 1200, 850, 1030, 640);
+        Check(fit.Left >= 150 && fit.Right >= 150 && fit.Left + fit.Right <= 686 &&
+            fit.Timeline >= 200 && fit.Timeline <= 312, "small display layout fit");
+        var normal = WorkspaceLayouts.Fit(310, 360, 390, 1510, 920);
+        Check(normal == (310d, 360d, 390d), "normal layout unchanged");
         Console.WriteLine("PASS professional usability contracts");
     }
 }

@@ -169,6 +169,16 @@ public partial class MainWindow
         };
     }
 
+    private (double Left, double Right, double Timeline) FitDockDimensions(double left, double right, double timeline) =>
+        WorkspaceLayouts.Fit(left, right, timeline, ClientSize.Width, ClientSize.Height);
+
+    private void ApplyFittedDockDimensions(double left, double right)
+    {
+        var fitted = FitDockDimensions(left, right, _timelineDockHeight.Value);
+        WorkspaceGrid.ColumnDefinitions[0].Width = new GridLength(fitted.Left);
+        WorkspaceGrid.ColumnDefinitions[4].Width = new GridLength(fitted.Right);
+    }
+
     private void ApplyWorkspaceLayout(WorkspaceLayoutPreset preset)
     {
         if (!WorkspaceLayouts.Valid(preset)) return;
@@ -176,14 +186,17 @@ public partial class MainWindow
         // windows must be closed first to avoid one control having two hosts.
         DockTimeline();
         foreach (var floating in _floating.Values.ToArray()) floating.Close();
-        WorkspaceGrid.ColumnDefinitions[0].Width =
-            new GridLength(preset.LeftWidth);
-        WorkspaceGrid.ColumnDefinitions[4].Width =
-            new GridLength(preset.RightWidth);
-        _timelineDockHeight = new GridLength(preset.TimelineHeight);
+        var fitted = FitDockDimensions(preset.LeftWidth, preset.RightWidth, preset.TimelineHeight);
+        WorkspaceGrid.ColumnDefinitions[0].Width = new GridLength(fitted.Left);
+        WorkspaceGrid.ColumnDefinitions[4].Width = new GridLength(fitted.Right);
+        _timelineDockHeight = new GridLength(fitted.Timeline);
         EditorRootGrid.RowDefinitions[4].Height = _timelineDockHeight;
-        _timelineFloatWidth = preset.TimelineWindowWidth;
-        _timelineFloatHeight = preset.TimelineWindowHeight;
+        var screen = Screens.ScreenFromWindow(this) ?? Screens.Primary;
+        var scale = screen?.Scaling ?? 1;
+        var maxWidth = screen is null ? ClientSize.Width : screen.WorkingArea.Width / scale;
+        var maxHeight = screen is null ? ClientSize.Height : screen.WorkingArea.Height / scale;
+        _timelineFloatWidth = Math.Min(preset.TimelineWindowWidth, Math.Max(720, maxWidth));
+        _timelineFloatHeight = Math.Min(preset.TimelineWindowHeight, Math.Max(300, maxHeight));
         _swapped = preset.Swapped;
         if (TrackHeightPicker is not null)
         {

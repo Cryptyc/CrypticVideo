@@ -16,6 +16,7 @@ public partial class MainWindow
 {
     private readonly EditorActivityHistory _editorActivity = new();
     private bool _openingProjectFromPicker;
+    private bool _replacingProject;
     private UsabilityPreferences _usability = UsabilityPreferences.Load();
     private Window? _activityWindow;
     private bool _workspaceSavedOnExit;
@@ -33,8 +34,16 @@ public partial class MainWindow
 
     private void RestoreStartupWorkspace()
     {
-        if (!_closing && _usability.RestoreWorkspace && _usability.LastWorkspace is { } preset)
-            ApplyWorkspaceLayout(preset);
+        if (_closing || !_usability.RestoreWorkspace || _usability.LastWorkspace is not { } preset) return;
+        try { ApplyWorkspaceLayout(preset); }
+        catch (Exception ex) when (!UiErrorGuard.IsFatal(ex))
+        {
+            DiagnosticsLog.Write("Startup workspace restore failed", ex);
+            try { ApplyWorkspaceLayout(new WorkspaceLayoutPreset("Safe layout", 310, 360, 390, 64, false, "Editing")); }
+            catch (Exception fallback) when (!UiErrorGuard.IsFatal(fallback))
+            { DiagnosticsLog.Write("Safe workspace restore failed", fallback); }
+            SetStatus("Could not restore the last workspace; startup recovery will continue.", isError: true);
+        }
     }
 
     private void SaveWorkspaceOnExit()
@@ -83,14 +92,55 @@ public partial class MainWindow
                 (includeKeyframes && v is KeyframeDopeSheet));
     }
 
+    private sealed record ReplacementStamp(CrypticVideo.Models.EditorProject Project, string? Path, long Revision);
+
+    private ReplacementStamp CaptureReplacement() => new(_project, _projectPath, _documentRevision);
+    private bool ReplacementCurrent(ReplacementStamp stamp) =>
+        !_closing && _pendingEdit is null && ReferenceEquals(stamp.Project, _project) &&
+        stamp.Path == _projectPath && stamp.Revision == _documentRevision;
+
+    // All destructive replacements use one lease and the same final check,
+    // after both IO gates. No await separates the final check and swap.
+    private async Task<bool> ReplaceProjectUnderGatesAsync(ReplacementStamp stamp, Action apply)
+    {
+        await _importGate.WaitAsync();
+        try
+        {
+            await _saveGate.WaitAsync();
+            try
+            {
+                if (!ReplacementCurrent(stamp))
+                {
+                    if (!_closing) SetStatus("Project changed while preparing replacement; retry after finishing the edit.");
+                    return false;
+                }
+                apply();
+                return true;
+            }
+            finally { _saveGate.Release(); }
+        }
+        finally { _importGate.Release(); }
+    }
+
+    private async Task RunProjectReplacementAsync(Func<ReplacementStamp, Task> replace,
+        bool confirm = true, bool requireClean = false)
+    {
+        if (_replacingProject || _closing) return;
+        _replacingProject = true;
+        try
+        {
+            if (confirm && !await ConfirmReplaceProjectAsync()) return;
+            if (_closing || _pendingEdit is not null || (requireClean && (_dirty || _projectPath is not null))) return;
+            await replace(CaptureReplacement());
+        }
+        finally { _replacingProject = false; }
+    }
+
     private async Task OpenProjectWithConfirmationAsync(string path)
     {
         if (_openingProjectFromPicker || _closing) return;
         _openingProjectFromPicker = true;
-        try
-        {
-            if (await ConfirmReplaceProjectAsync()) await OpenProjectPathAsync(path);
-        }
+        try { await RunProjectReplacementAsync(stamp => OpenProjectPathAsync(path, stamp)); }
         finally { _openingProjectFromPicker = false; }
     }
 

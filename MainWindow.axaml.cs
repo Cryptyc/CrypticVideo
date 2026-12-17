@@ -304,9 +304,12 @@ public partial class MainWindow : Window
         Opened += async (_, _) =>
         {
             RestoreStartupWorkspace();
-            await TryRestoreCrashedSessionAsync();
-            if (_projectPath is null && !_dirty && !_handledCrashRecoveryPrompt)
-                await TryRecoverUntitledAsync();
+            await RunProjectReplacementAsync(async _ =>
+            {
+                await TryRestoreCrashedSessionAsync();
+                if (!_closing && _projectPath is null && !_dirty && !_handledCrashRecoveryPrompt)
+                    await TryRecoverUntitledAsync();
+            }, confirm: false, requireClean: true);
         };
         _autosaveTimer.Tick += async (_, _) => await AutosaveAsync();
         _autosaveTimer.Start();
@@ -650,22 +653,16 @@ public partial class MainWindow : Window
 
     private async void NewProject_Click(object? sender, RoutedEventArgs e)
     {
-        if (!await ConfirmReplaceProjectAsync()) return;
-        // Wait for in-flight import and autosave I/O before swapping models.
-        await _importGate.WaitAsync();
-        try
+        await RunProjectReplacementAsync(async stamp =>
         {
-            await _saveGate.WaitAsync();
-            try
+            await ReplaceProjectUnderGatesAsync(stamp, () =>
             {
-                if (_dirty) RemoveAutosave(_projectPath); // Explicit discard only.
+                if (_dirty) RemoveAutosave(_projectPath);
                 ApplyProject(new EditorProject(), null, false, 310, 290, isRecovery: false);
                 RefreshRecoveryJournal();
                 SetStatus("New project created.");
-            }
-            finally { _saveGate.Release(); }
-        }
-        finally { _importGate.Release(); }
+            });
+        });
     }
 
     // Existing operation tokens are captured when each project job begins,
@@ -710,10 +707,8 @@ public partial class MainWindow : Window
         return answer == "Discard";
     }
 
-    private async Task OpenProjectPathAsync(string path)
+    private async Task OpenProjectPathAsync(string path, ReplacementStamp stamp)
     {
-        var replacingProject = _project;
-        var replacingRevision = _documentRevision;
         try
         {
             var readPath = path;
@@ -748,25 +743,13 @@ public partial class MainWindow : Window
 
             // Do not discard the currently open project until the new one has
             // been parsed and validated (including every clip/media reference).
-            await _importGate.WaitAsync();
-            try
+            if (!await ReplaceProjectUnderGatesAsync(stamp, () =>
             {
-                await _saveGate.WaitAsync();
-                try
-                {
-                    if (!ReferenceEquals(replacingProject, _project) || replacingRevision != _documentRevision || _pendingEdit is not null)
-                    {
-                        SetStatus("Project changed while opening; retry Open after finishing the edit.");
-                        return;
-                    }
-                    if (_dirty) RemoveAutosave(_projectPath); // Explicit discard only.
-                    ApplyProject(loaded, path, data.MediaInspectorSwapped,
-                        data.LeftDockWidth, data.RightDockWidth, recovered);
-                    RefreshRecoveryJournal();
-                }
-                finally { _saveGate.Release(); }
-            }
-            finally { _importGate.Release(); }
+                if (_dirty) RemoveAutosave(_projectPath);
+                ApplyProject(loaded, path, data.MediaInspectorSwapped,
+                    data.LeftDockWidth, data.RightDockWidth, recovered);
+                RefreshRecoveryJournal();
+            })) return;
 
             RememberRecentProject(path);
             var repaired = await ReportLoadRepairsAsync(data, readPath);
@@ -843,8 +826,7 @@ public partial class MainWindow : Window
             _mediaSearch = "";
             if (_mediaSearchBox is not null) _mediaSearchBox.Text = "";
             _swapped = swapped;
-            WorkspaceGrid.ColumnDefinitions[0].Width = new GridLength(Math.Clamp(leftWidth, 150, 1200));
-            WorkspaceGrid.ColumnDefinitions[4].Width = new GridLength(Math.Clamp(rightWidth, 150, 1200));
+            ApplyFittedDockDimensions(leftWidth, rightWidth);
             RebuildTrackDependentPanels();
             RefreshSequencePicker();
             RefreshMediaBin();
@@ -872,9 +854,11 @@ public partial class MainWindow : Window
     {
         var path = ProjectFileService.UntitledAutosavePath;
         if (!File.Exists(path) || _projectPath is not null || _dirty) return;
+        var stamp = CaptureReplacement();
         var answer = await AskAsync("Recover unsaved project",
             "A previous unsaved project was recovered from the autosave folder. Restore it?",
             "Recover", "Discard");
+        if (!ReplacementCurrent(stamp)) return;
         if (answer != "Recover")
         {
             if (answer == "Discard") RemoveAutosave(null);
@@ -884,9 +868,12 @@ public partial class MainWindow : Window
         {
             var data = await ProjectFileService.ReadAsync(path);
             var loaded = ProjectFileService.ToModel(data, path);
-            ApplyProject(loaded, null, data.MediaInspectorSwapped,
-                data.LeftDockWidth, data.RightDockWidth, isRecovery: true);
-            RefreshRecoveryJournal();
+            if (!await ReplaceProjectUnderGatesAsync(stamp, () =>
+            {
+                ApplyProject(loaded, null, data.MediaInspectorSwapped,
+                    data.LeftDockWidth, data.RightDockWidth, isRecovery: true);
+                RefreshRecoveryJournal();
+            })) return;
             var repaired = await ReportLoadRepairsAsync(data, path);
             var missing = loaded.Media.Where(m => m.IsMissing).ToArray();
             if (missing.Length > 0) await ShowMissingMediaWarningAsync(missing);
@@ -1090,9 +1077,13 @@ public partial class MainWindow : Window
         try
         {
             if (!await ConfirmReplaceProjectAsync()) return;
-            if (_dirty) RemoveAutosave(_projectPath);
-            _allowClose = true;
-            Close();
+            var stamp = CaptureReplacement();
+            await ReplaceProjectUnderGatesAsync(stamp, () =>
+            {
+                if (_dirty) RemoveAutosave(_projectPath);
+                _allowClose = true;
+                Close();
+            });
         }
         finally { _closeDialogActive = false; }
     }
@@ -2160,10 +2151,11 @@ public partial class MainWindow : Window
         DockTimeline();
         foreach (var window in _floating.Values.ToArray()) window.Close();
         _swapped = false;
-        _timelineDockHeight = new GridLength(390);
+        var fitted = FitDockDimensions(310, 360, 390);
+        _timelineDockHeight = new GridLength(fitted.Timeline);
         EditorRootGrid.RowDefinitions[4].Height = _timelineDockHeight;
-        WorkspaceGrid.ColumnDefinitions[0].Width = new GridLength(310);
-        WorkspaceGrid.ColumnDefinitions[4].Width = new GridLength(360);
+        WorkspaceGrid.ColumnDefinitions[0].Width = new GridLength(fitted.Left);
+        WorkspaceGrid.ColumnDefinitions[4].Width = new GridLength(fitted.Right);
         DockAll(); MarkDirty(); SetStatus("Workspace layout reset.");
     }
     private void Demo_Click(object? sender, RoutedEventArgs e)
