@@ -3,7 +3,7 @@
 CrypticVideo's **native project format** remains the only full-fidelity source
 of truth. Interchange exports contain portable editorial timelines; effects
 which other editors cannot interpret are **reported, not silently claimed to
-be transferred**. The File menu offers four distinct formats.
+be transferred**. The File menu offers five distinct formats.
 
 ## Supported interchange formats
 
@@ -12,9 +12,10 @@ be transferred**. The File menu offers four distinct formats.
 | **OpenTimelineIO** (`.otio`) | Yes | Yes | Named video/audio tracks, media paths, gaps, markers, nested stacks, constant speed/freeze | Standard overlapping dissolve via `Transition.1` with rational `in_offset`/`out_offset` |
 | **Final Cut Pro 7 XML** (`.xml`, `.xmeml`) | Yes | Yes | FCP7 `xmeml` v1–v5, named video/audio tracks, media `file/pathurl`, clip in/out/start/end, markers and constant forward speed | Video Cross Dissolve and audio Cross Fade `transitionitem`; advanced transitions reported |
 | **Modern Final Cut Pro FCPXML** (`.fcpxml`) | Yes (media cuts) | Yes (connected media lanes) | Rational times, source timecode, original media references, markers, explicit picture/audio | Effects, transitions and retimes require manual conform |
+| **Linked-media AAF** (`.aaf`) | Optional | Optional | OTIO adapter for referenced media | Adapter-dependent; effects and retime export not supported |
 | **CMX3600 EDL** (`.edl`) | Yes | Yes | One V1 picture track, cuts, file-path comments, clip names and timecode; `B` events carry linked source audio | `D NNN` dissolve duration, compatible `M2` speed lines; wipes are imported as cuts with warnings |
 
-**Not supported:** binary AAF, FCPXML bundles/compound and multicam edits, Premiere's proprietary XML extensions, native effect plugins,
+**Not supported:** embedded AAF essence, FCPXML bundles/compound and multicam edits, Premiere's proprietary XML extensions, native effect plugins,
 masks, grading, most advanced transitions, nested FCP7 XML references and
 round-tripping complex titles/graphics without a rendered intermediate.
 
@@ -26,7 +27,7 @@ as constant speeds for portable formats and reported.
 ## Export
 
 1. Open the sequence to hand off.
-2. Choose **File → Export Timeline (OTIO / FCP7 XML / FCPXML / EDL)…**.
+2. Choose **File → Export Timeline (OTIO / FCP7 XML / FCPXML / AAF / EDL)…**.
 3. Select `.otio`, `.xml`/`.xmeml`, `.fcpxml`, or `.edl` in the save picker.
 4. A compatibility report appears if unsupported material is detected.
    It is also written to `<export_filename>.report.txt`, next to the
@@ -45,7 +46,7 @@ overlaps stay in the same track with a native dissolve element.
 
 ## Import
 
-1. Choose **File → Import Timeline (OTIO / FCP7 XML / FCPXML / EDL)…**.
+1. Choose **File → Import Timeline (OTIO / FCP7 XML / FCPXML / AAF / EDL)…**.
 2. Choose a file. Imported edits become a **new sequence**, never replace
    your active sequence.
 3. Existing project media are reused by path; supported online sources
@@ -155,4 +156,16 @@ source-only changes cannot guarantee 1:1 interpretation by every NLE.
 
 ## Modern FCPXML (PR 18 initial implementation)
 
-The new adapter targets the media-cut subset of FCPXML 1.10. It reads original-media URLs (and legacy asset src), rational source and record times, nonzero sequence timecode, connected asset-clip offsets, media component selection and markers. Export uses a gap-based spine with separate connected picture and sound lanes, with compatibility notes. It does not claim a faithful native FCP magnetic storyline, retiming, dissolves, compound clips, multicam, roles or effect mapping. Inspect every reported loss. No third-party AAF adapter is bundled. The new tests exercise a rational-frame round trip and independent external XML coordinates; Windows compilation and real Final Cut Pro/Resolve exchange are still required.
+The new adapter targets the media-cut subset of FCPXML 1.10. It reads original-media URLs (and legacy asset src), rational source and record times, nonzero sequence timecode, connected asset-clip offsets, media component selection and markers. Export uses a gap-based spine with separate connected picture and sound lanes, with compatibility notes. It does not claim a faithful native FCP magnetic storyline, retiming, dissolves, compound clips, multicam, roles or effect mapping. Inspect every reported loss. The optional AAF adapter is externally installed, not bundled. The new tests exercise a rational-frame round trip and independent external XML coordinates; Windows compilation and real Final Cut Pro/Resolve exchange are still required.
+
+
+## Optional linked-media AAF
+Install into a dedicated trusted Python environment on Windows:
+~~~powershell
+py -m venv C:\Tools\CrypticAaf
+C:\Tools\CrypticAaf\Scripts\python.exe -m pip install opentimelineio otio-aaf-adapter
+$env:CRYPTICVIDEO_AAF_PYTHON = "C:\Tools\CrypticAaf\Scripts\python.exe"
+~~~
+Launch CrypticVideo from that environment. The adapter is invoked without a shell, with a two-minute conversion limit and 64 MiB input/output checks; no installation or media copying is automatic. AAF output is a binary linked-media reference, not embedded audio essence. Generated MobIDs require destination conform; validate in Avid/Pro Tools/Resolve. See https://github.com/OpenTimelineIO/otio-aaf-adapter for supported features. Actual adapter compatibility, source IDs and cross-NLE round trips are qualification work, not guaranteed.
+
+Offline conform uses an exact basename, nonzero source timecode, stream compatibility and adequate duration; ambiguity retains an offline placeholder. CMX EDL exports now include a rational rate comment (ignored by other editors) and per-file eight-character reel identifiers. FCPXML translates static normal-blend opacity and audio gain; animations, transforms and compound edits still require manual recreation.

@@ -46,6 +46,10 @@ public partial class MainWindow
                     {
                         Patterns = new[] { "*.fcpxml" }
                     },
+                    new FilePickerFileType("Linked media AAF — optional adapter (.aaf)")
+                    {
+                        Patterns = new[] { "*.aaf" }
+                    },
                     new FilePickerFileType("CMX3600 EDL — V1 picture track (.edl)")
                     {
                         Patterns = new[] { "*.edl" }
@@ -59,11 +63,12 @@ public partial class MainWindow
             var format = extension switch
             {
                 ".otio" => "OpenTimelineIO",
+                ".aaf" => "Linked media AAF",
                 ".xml" or ".xmeml" => "Final Cut Pro 7 XML",
                 ".edl" => "CMX3600 EDL",
                 ".fcpxml" => "Final Cut Pro FCPXML",
                 _ => throw new InvalidDataException(
-                    "Export timeline as .otio, .xml/.xmeml, .fcpxml or .edl.")
+                    "Export timeline as .otio, .xml/.xmeml, .fcpxml, .aaf or .edl.")
             };
             var result = extension switch
             {
@@ -73,13 +78,20 @@ public partial class MainWindow
                 ".fcpxml" => TimelineInterchangeService.ExportFcpxml(_project, sequence),
                 _ => TimelineInterchangeService.ExportOtio(_project, sequence)
             };
-            await AtomicFile.WriteAllTextAsync(path, result.Text,
+            if (extension == ".aaf")
+            {
+                result = result with { Warnings = result.Warnings.Concat(new[] {
+                    "AAF is a linked-media conversion via OTIO; verify source identifiers and track layout in the receiving editor. Embedded essence and retime export are not supported." }).ToArray() };
+                await AafInterchangeBridge.ExportAsync(path, result.Text);
+            }
+            else await AtomicFile.WriteAllTextAsync(path, result.Text,
                 encoding: new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
             var summary = $"Exported {result.EventCount} clip event(s) " +
                 $"as {format} to {path}.";
             string? reportPath = null;
-            if (result.Warnings.Count > 0)
             {
+                // Always replace the sidecar, including clean exports, so old
+                // loss notes cannot be mistaken for the current export.
                 // Sidecar makes the loss report available to the receiving
                 // editor/operator after the dialog has been dismissed.
                 try
@@ -121,7 +133,7 @@ public partial class MainWindow
     {
         var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
         {
-            Title = "Import a timeline as a new sequence (OTIO / FCP7 XML / FCPXML / EDL)",
+            Title = "Import a timeline as a new sequence (OTIO / FCP7 XML / FCPXML / AAF / EDL)",
             AllowMultiple = false,
             FileTypeFilter = new[]
             {
@@ -136,6 +148,10 @@ public partial class MainWindow
                 new FilePickerFileType("Final Cut Pro FCPXML (.fcpxml)")
                 {
                     Patterns = new[] { "*.fcpxml" }
+                },
+                new FilePickerFileType("Linked media AAF — optional adapter (.aaf)")
+                {
+                    Patterns = new[] { "*.aaf" }
                 },
                 new FilePickerFileType("CMX3600 EDL (.edl)")
                 {
@@ -170,21 +186,23 @@ public partial class MainWindow
                 return;
             }
             SetStatus($"Reading {Path.GetFileName(path)}…");
-            var text = await File.ReadAllTextAsync(path);
             var extension = Path.GetExtension(path).ToLowerInvariant();
+            var text = extension == ".aaf" ? await AafInterchangeBridge.ImportAsync(path) :
+                await File.ReadAllTextAsync(path);
             var directory = Path.GetDirectoryName(Path.GetFullPath(path));
             var plan = extension switch
             {
-                ".otio" => TimelineInterchangeService.ParseOtio(text, directory),
+                ".otio" or ".aaf" => TimelineInterchangeService.ParseOtio(text, directory),
                 ".xml" or ".xmeml" => TimelineInterchangeService.ParseFcp7Xml(
                     text, directory, _project.SequenceSettings),
                 ".fcpxml" => TimelineInterchangeService.ParseFcpxml(text, directory, _project.SequenceSettings),
                 ".edl" => TimelineInterchangeService.ParseEdl(
                     text, directory, _project.SequenceSettings),
                 _ => throw new InvalidDataException(
-                    "Unsupported timeline format. Choose .otio, .xml/.xmeml, .fcpxml or .edl.")
+                    "Unsupported timeline format. Choose .otio, .xml/.xmeml, .fcpxml, .aaf or .edl.")
             };
             var warnings = new List<string>(plan.Warnings);
+            if (extension == ".aaf") warnings.Add("AAF was converted through OTIO. Verify referenced media, source ranges and omitted audio/video effects.");
 
             // Reuse media already in the project; probe new files; keep
             // offline files as missing media that can be relinked later.
@@ -227,6 +245,15 @@ public partial class MainWindow
                     }
                     continue;
                 }
+                var conform = TimelineInterchangeService.FindConformCandidate(need, _project.Media,
+                    plan.FrameRate ?? _project.SequenceSettings.FrameRate, out var ambiguous);
+                if (conform is not null)
+                {
+                    media[need.Path] = conform;
+                    warnings.Add($"Conformed {Path.GetFileName(need.Path)} to {conform.FilePath} by matching filename, timecode, streams and duration.");
+                    continue;
+                }
+                if (ambiguous) warnings.Add($"Ambiguous conform for {need.Path}; kept offline for manual relinking.");
                 var placeholder = new MediaAsset
                 {
                     FilePath = need.Path,

@@ -53,12 +53,22 @@ internal static partial class TimelineInterchangeService
         var drop = false;
         var rate = fallback.FrameRate;
         var sawFcm = false;
+        SequenceFrameRate? declaredRate = null;
         foreach (var line in lines)
         {
             if (line.StartsWith("TITLE:", StringComparison.OrdinalIgnoreCase))
             {
                 name = line["TITLE:".Length..].Trim();
                 if (name.Length == 0) name = "Imported EDL";
+            }
+            if (line.StartsWith("* CRYPTICVIDEO RATE:", StringComparison.OrdinalIgnoreCase))
+            {
+                var parts = line["* CRYPTICVIDEO RATE:".Length..].Trim().Split('/');
+                if (parts.Length == 2 && int.TryParse(parts[0], out var n) && int.TryParse(parts[1], out var d) && d > 0)
+                {
+                    var exact = new SequenceFrameRate(n, d);
+                    if (exact.IsValid) declaredRate = exact;
+                }
             }
             if (line.StartsWith("FCM:", StringComparison.OrdinalIgnoreCase))
             {
@@ -70,6 +80,7 @@ internal static partial class TimelineInterchangeService
         // FCM describes the counter convention, not its exact rational fps.
         // A DF 30/60-base EDL maps to the appropriate NTSC rate; for
         // non-DF EDLs use the current editor sequence's configured rate.
+        rate = declaredRate ?? rate;
         if (drop && !rate.SupportsDropFrame)
         {
             if (rate.TimecodeBase == 30) rate = SequenceFrameRate.Fps29_97;
@@ -81,7 +92,7 @@ internal static partial class TimelineInterchangeService
         };
         var entries = new List<EdlEntry>();
         var warnings = new List<string>();
-        if (!sawFcm || !drop)
+        if (declaredRate is null && (!sawFcm || !drop))
             warnings.Add("CMX3600 does not specify an exact frame rate: " +
                 "the active sequence frame rate was used.");
         if (drop && !rate.SupportsDropFrame)
@@ -239,7 +250,7 @@ internal static partial class TimelineInterchangeService
                 ? Math.Min(duration, entry.TransitionFrames / rate.Value) : 0;
             var start = (entry.RecordIn - origin) / rate.Value;
             var baseItem = new ItemPlan(entry.Name, start, duration,
-                entry.SourceIn / rate.Value, path, null, speed, freeze,
+                (speed < 0 ? Math.Min(entry.SourceIn, entry.SourceOut) : entry.SourceIn) / rate.Value, path, null, speed, freeze,
                 null, null);
             var audioTrack = entry.Channel == "A2" ? audio2 : audio;
             // A separate A2 event that repeats an A1 event exactly is the

@@ -29,10 +29,10 @@ internal static partial class TimelineInterchangeService
                 !clip.Grade.IsNeutral || clip.EffectStack.Count > 0 ||
                 clip.Masks.Count > 0 || clip.VideoKey.Mode != VideoKeyMode.Off ||
                 clip.BlendMode != ClipBlendMode.Normal ||
-                Math.Abs(clip.Opacity - 1) > 1e-6)
+                (format != "FCPXML" && Math.Abs(clip.Opacity - 1) > 1e-6))
                 warnings.Add("{0} clip(s) use colour, keying, masks, " +
                     "opacity or other video effects not transferred by " + format + ".");
-            if (Math.Abs(clip.VolumeDb) > 1e-6)
+            if (format != "FCPXML" && Math.Abs(clip.VolumeDb) > 1e-6)
                 warnings.Add("{0} clip(s) use clip volume settings that will " +
                     "need to be recreated in the destination editor.");
             if (clip.TimeRemap.IsVariable)

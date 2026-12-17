@@ -530,7 +530,8 @@ internal static partial class TimelineInterchangeService
         var title = new string(sequence.Name.Where(ch => !char.IsControl(ch)).ToArray());
         output.Append("TITLE: ").Append(title.Length == 0 ? "Sequence" : title).Append("\r\n");
         output.Append("FCM: ").Append(settings.UsesDropFrame ? "DROP FRAME" : "NON-DROP FRAME")
-            .Append("\r\n\r\n");
+            .Append("\r\n");
+        output.Append(CultureInfo.InvariantCulture, $"* CRYPTICVIDEO RATE: {rate.Numerator}/{rate.Denominator}\r\n\r\n");
 
         var lanes = primary < 0 ? new List<List<Placed>>() :
             Lanes(sequence.Clips.Where(c => c.TrackIndex == primary), rate,
@@ -540,6 +541,7 @@ internal static partial class TimelineInterchangeService
             warnings.Add($"{overlapping} overlapping clip(s) on V1 were left out.");
         var omitted = sequence.Clips.Count(c => c.TrackIndex != primary);
         var events = 0;
+        var reels = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         long previousEnd = 0;
         string Tc(long frame) => SequenceTimecode.FormatFrame(frame, settings);
 
@@ -589,10 +591,13 @@ internal static partial class TimelineInterchangeService
                 ? "D " + overlap.ToString("000", CultureInfo.InvariantCulture)
                 : "C";
             events++;
+            string reel = "AX";
+            if (file is not null && !reels.TryGetValue(file, out reel!))
+                reels.Add(file, reel = FormattableString.Invariant($"R{reels.Count + 1:0000000}"));
             var sourceIn = offset + timing.SourceStart;
             var sourceOut = sourceIn + (timing.Freeze ? 0 : timing.SourceFrames);
             output.Append(CultureInfo.InvariantCulture,
-                $"{events:000}  {"AX",-8} {channel,-5} {transition,-8} " +
+                $"{events:000}  {reel,-8} {channel,-5} {transition,-8} " +
                 $"{Tc(sourceIn)} {Tc(sourceOut)} " +
                 $"{Tc(placed.Start)} {Tc(placed.End)}\r\n");
             previousEnd = placed.End;
@@ -601,7 +606,7 @@ internal static partial class TimelineInterchangeService
                 // M2 lines carry the playback rate in source frames per second.
                 var fps = timing.Speed * rate.Value;
                 output.Append(CultureInfo.InvariantCulture,
-                    $"M2   {"AX",-8} {fps.ToString("000.0", CultureInfo.InvariantCulture)}" +
+                    $"M2   {reel,-8} {fps.ToString("000.0", CultureInfo.InvariantCulture)}" +
                     $"                {Tc(sourceIn)}\r\n");
             }
             output.Append("* FROM CLIP NAME: ").Append(Comment(name)).Append("\r\n");
@@ -662,10 +667,10 @@ internal static partial class TimelineInterchangeService
         VideoTransitionKind VideoTransition = VideoTransitionKind.None,
         double VideoFadeIn = 0,
         AudioTransitionKind AudioTransition = AudioTransitionKind.None,
-        double AudioFadeIn = 0);
+        double AudioFadeIn = 0, double Opacity = 1, double VolumeDb = 0);
 
     internal sealed record MediaNeed(string Path, bool OnVideo, bool OnAudio,
-        double RequiredSeconds);
+        double RequiredSeconds, double? SourceTimecodeSeconds = null);
 
     public static ImportPlan ParseOtio(string json, string? baseDirectory)
     {
@@ -765,6 +770,7 @@ internal static partial class TimelineInterchangeService
         public Warnings Warnings { get; } = new();
         public double? FirstRate { get; private set; }
         private int _stacks;
+        private int _events;
 
         public OtioReader(string? baseDirectory) => _baseDirectory = baseDirectory;
 
@@ -774,7 +780,10 @@ internal static partial class TimelineInterchangeService
             var value = Number(time, "value");
             if (rate is not > 0 || value is null) return null;
             FirstRate ??= rate;
-            return value.Value / rate.Value;
+            var seconds = value.Value / rate.Value;
+            if (!double.IsFinite(seconds) || Math.Abs(seconds) > 172800)
+                throw new InvalidDataException("OTIO time is outside the supported range.");
+            return seconds;
         }
 
         private (double Start, double Duration)? Range(JsonNode? range)
@@ -832,6 +841,7 @@ internal static partial class TimelineInterchangeService
             foreach (var child in node["children"] as JsonArray ?? new JsonArray())
             {
                 if (child is not JsonObject item) continue;
+                if (++_events > 100000) throw new InvalidDataException("OTIO contains more than 100,000 events.");
                 var schema = Schema(item);
                 if (schema == "Transition")
                 {
@@ -945,6 +955,8 @@ internal static partial class TimelineInterchangeService
                 }
                 lastAdjacent = track.Items.Count > countBefore ? track.Items.Count - 1 : -1;
                 cursor += Math.Max(0, duration);
+                if (!double.IsFinite(cursor) || cursor > 86400)
+                    throw new InvalidDataException("OTIO track exceeds 24 hours.");
                 pendingHead = 0;
                 pendingOverlap = 0;
                 pendingDissolve = false;
@@ -1020,6 +1032,8 @@ internal static partial class TimelineInterchangeService
                     speed *= scalar;
                 else Warnings.Add("{0} clip effect(s) other than speed changes were ignored.");
             }
+            if (!double.IsFinite(speed) || Math.Abs(speed) > 1000)
+                throw new InvalidDataException("Invalid OTIO speed multiplier.");
             if (Math.Abs(speed) < 1e-9) return (0, true);
             return (speed, false);
         }
@@ -1050,9 +1064,11 @@ internal static partial class TimelineInterchangeService
                         {
                             OnVideo = old.OnVideo || video,
                             OnAudio = old.OnAudio || !video,
-                            RequiredSeconds = Math.Max(old.RequiredSeconds, required)
+                            RequiredSeconds = Math.Max(old.RequiredSeconds, required),
+                            SourceTimecodeSeconds = old.SourceTimecodeSeconds == item.AvailableStart
+                                ? old.SourceTimecodeSeconds : null
                         }
-                        : new MediaNeed(item.MediaPath, video, !video, required);
+                        : new MediaNeed(item.MediaPath, video, !video, required, item.AvailableStart);
                 }
         }
         Visit(plan.Root);
@@ -1282,6 +1298,8 @@ internal static partial class TimelineInterchangeService
                 // Explicit audio tracks carry the sound in OTIO; a video
                 // clip's own soundtrack would otherwise play twice.
                 SuppressEmbeddedAudio = !audioTrack && hasAudioClips,
+                Opacity = audioTrack ? 1 : item.Opacity,
+                VolumeDb = audioTrack ? item.VolumeDb : 0,
                 Fit = audioTrack ? CanvasFit.Fit : EditorProject.DefaultCanvasFit(asset, _settings)
             };
             sequence.Clips.Add(clip);

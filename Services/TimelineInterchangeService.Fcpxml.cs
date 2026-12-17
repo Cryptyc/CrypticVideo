@@ -72,14 +72,19 @@ internal static partial class TimelineInterchangeService
                         warnings.Add("{0} clip(s) with fades or dissolves require manual transition recreation in FCPXML.");
                     // Absolute source time includes the asset's declared timecode.
                     var source = SourceTimecodeFrames(asset, settings) + timing.SourceStart;
-                    gap.Add(new XElement("asset-clip",
+                    var outputClip = new XElement("asset-clip",
                         new XAttribute("name", clip.Name ?? ""),
                         new XAttribute("ref", Resource(asset)),
                         new XAttribute("lane", number),
                         new XAttribute("offset", Time(placed.Start)),
                         new XAttribute("start", Time(source)),
                         new XAttribute("duration", Time(frames)),
-                        new XAttribute("srcEnable", audio ? "audio" : "video")));
+                        new XAttribute("srcEnable", audio ? "audio" : "video"));
+                    if (!audio && clip.BlendMode == ClipBlendMode.Normal && Math.Abs(clip.Opacity - 1) > 1e-6)
+                        outputClip.Add(new XElement("adjust-blend", new XAttribute("amount", Math.Clamp(clip.Opacity, 0, 1).ToString("R", CultureInfo.InvariantCulture))));
+                    if (audio && Math.Abs(clip.VolumeDb) > 1e-6)
+                        outputClip.Add(new XElement("adjust-volume", new XAttribute("amount", clip.VolumeDb.ToString("R", CultureInfo.InvariantCulture) + "dB")));
+                    gap.Add(outputClip);
                     end = Math.Max(end, placed.End);
                     count++;
                 }
@@ -220,7 +225,7 @@ internal static partial class TimelineInterchangeService
                 }
                 if (kind is not ("asset-clip" or "gap"))
                 {
-                    if (kind is not ("note" or "metadata"))
+                    if (kind is not ("note" or "metadata" or "adjust-blend" or "adjust-volume"))
                         warnings.Add("{0} unsupported FCPXML element(s), including transitions/effects or compound clips, require manual conform.");
                     continue;
                 }
@@ -266,7 +271,9 @@ internal static partial class TimelineInterchangeService
                             warnings.Add("{0} FCPXML retime(s) imported as unretimed reference edits; reconform required.");
                         var item = new ItemPlan((string?)node.Attribute("name") ?? Path.GetFileName(path),
                             position, duration.Value, source, path, null, 1, false,
-                            assetStart, FcpSeconds((string?)resource.Attribute("duration")));
+                            assetStart, FcpSeconds((string?)resource.Attribute("duration")),
+                            Opacity: StaticAdjustment(node.Element("adjust-blend"), 1, 0, 1, warnings),
+                            VolumeDb: StaticAdjustment(node.Element("adjust-volume"), 0, -96, 24, warnings));
                         var enable = (string?)node.Attribute("srcEnable") ?? "all";
                         bool picture = enable != "audio" && (string?)resource.Attribute("hasVideo") != "0";
                         bool sound = enable != "video" && (string?)resource.Attribute("hasAudio") == "1";
@@ -293,6 +300,22 @@ internal static partial class TimelineInterchangeService
         };
         plan.Warnings.AddRange(warnings.ToList());
         return plan;
+    }
+
+    private static double StaticAdjustment(XElement? element, double fallback, double min,
+        double max, Warnings warnings)
+    {
+        if (element is null) return fallback;
+        var text = ((string?)element.Attribute("amount") ?? "").Trim();
+        if (text.EndsWith("dB", StringComparison.OrdinalIgnoreCase)) text = text[..^2];
+        if (element.HasElements || (string?)element.Attribute("mode") is { } mode && mode != "normal")
+        {
+            warnings.Add("{0} animated or nonstandard FCPXML adjustment(s) require manual recreation.");
+            return fallback;
+        }
+        if (!double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) || !double.IsFinite(value)) return fallback;
+        if (value < min || value > max) warnings.Add("{0} FCPXML adjustment(s) were clamped.");
+        return Math.Clamp(value, min, max);
     }
 
     // FCPXML time values are rational seconds, not locale-sensitive decimals.
