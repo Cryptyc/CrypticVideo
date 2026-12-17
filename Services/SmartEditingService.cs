@@ -260,7 +260,7 @@ internal static class SmartEditingService
             }
             position+=range.Duration;
         }
-        var result=project.CreateSequence(name, source.Settings);
+        var result=new EditorSequence { Name=name, Settings=source.Settings };
         // New sequences have default lanes; copy source lane names/settings
         // so overlay/audio track indices remain valid.
         result.Tracks=source.Tracks.ToList();
@@ -271,6 +271,6 @@ internal static class SmartEditingService
         foreach(var clip in prepared)result.Clips.Add(clip);
         result.Markers.Add(new TimelineMarker(Guid.NewGuid().ToString("N"),0,
             "AI-assisted rough cut • review cuts before export"));
-        return result;
+        return AssistedMontageService.Publish(project,result);
     }
 }
