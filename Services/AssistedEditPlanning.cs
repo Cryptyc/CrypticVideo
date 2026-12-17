@@ -14,7 +14,8 @@ internal static class AssistedEditPlanning
         var output = new List<SmartEditRange>();
         foreach (var passage in transcript.Passages)
         {
-            if (speaker.Length == 0 || string.Equals(passage.Speaker, speaker, StringComparison.OrdinalIgnoreCase))
+            if (speaker.Length == 0 || (string.Equals(passage.Speaker, speaker, StringComparison.OrdinalIgnoreCase) &&
+                !passage.Words.Any(w => w.Speaker.Length > 0 && !string.Equals(w.Speaker, speaker, StringComparison.OrdinalIgnoreCase))))
             {
                 if (query.Length == 0 || IntelligentMediaSearch.TextScore(passage.Text, query) > 0)
                     Add(passage.Start, passage.End, Label(passage.Speaker, passage.Text));
