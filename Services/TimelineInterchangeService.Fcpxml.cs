@@ -322,9 +322,18 @@ internal static partial class TimelineInterchangeService
                             if (channels.Length > 0)
                             {
                                 // A partial channel selection cannot be reproduced by the whole-source audio model.
-                                bool disabled = channels.Any(ch => (string?)ch.Attribute("enabled") == "0");
-                                bool custom = channels.Any(ch => ch.Attribute("srcCh") is not null ||
-                                    ch.Attribute("outCh") is not null || ch.HasElements);
+                                bool disabled = channels.Any(ch => (string?)ch.Attribute("enabled") == "0" ||
+                                    (string?)ch.Attribute("active") == "0");
+                                int.TryParse((string?)resource.Attribute("audioChannels"), out var channelCount);
+                                var selected = channels.SelectMany(ch => ((string?)ch.Attribute("srcCh") ?? "")
+                                    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                                    .Select(s => int.TryParse(s, out var n) ? n : 0).ToArray();
+                                bool wholeSource = channelCount is > 0 and <= 128 &&
+                                    selected.Length == channelCount &&
+                                    selected.OrderBy(n => n).SequenceEqual(Enumerable.Range(1, channelCount));
+                                bool custom = !wholeSource || channels.Any(ch =>
+                                    ch.Attribute("outCh") is not null || ch.Attribute("start") is not null ||
+                                    ch.Attribute("duration") is not null || ch.HasElements);
                                 if (disabled || custom)
                                 {
                                     sound = false;
@@ -341,8 +350,9 @@ internal static partial class TimelineInterchangeService
                                 audioStart += trim;
                                 audioDuration -= trim;
                                 var (audioSource, audioSpeed, audioFreeze) = ReadFcpTimeMap(
-                                    node.Element("timeMap"), audioStart, audioDuration, assetStart, warnings);
-                                if (audioDuration > 0 && audioPosition + audioDuration <= 86400 &&
+                                    node.Element("timeMap"), audioStart, audioDuration, assetStart, warnings,
+                                    allowFallback: audioStart == source && audioDuration == duration.Value);
+                                if (double.IsFinite(audioSource) && audioDuration > 0 && audioPosition + audioDuration <= 86400 &&
                                     audioSource >= assetStart - 1e-6 &&
                                     (availableDuration is null || audioSource - assetStart +
                                         (audioFreeze ? 0 : audioDuration * Math.Abs(audioSpeed)) <= availableDuration + 1e-6))
@@ -356,8 +366,10 @@ internal static partial class TimelineInterchangeService
                             warnings.Add("{0} FCPXML clip(s) have no enabled media component.");
                     }
                 }
-                if (portable || node.Elements().Any(e => e.Attribute("lane") is not null))
+                if (portable)
                     Read(node, position, source, depth + 1, lane);
+                else if (node.Elements().Any(e => e.Attribute("lane") is not null))
+                    warnings.Add("{0} connected edit group(s) attached to unsupported elements need manual conform.");
             }
         }
         Read(spine, 0, origin, 0, 0);
@@ -379,7 +391,8 @@ internal static partial class TimelineInterchangeService
     }
 
     private static (double Start, double Speed, bool Freeze) ReadFcpTimeMap(
-        XElement? map, double start, double duration, double assetStart, Warnings warnings)
+        XElement? map, double start, double duration, double assetStart, Warnings warnings,
+        bool allowFallback = true)
     {
         if (map is null) return (start, 1, false);
         var points = map.Elements("timept").Take(3).ToArray();
@@ -397,7 +410,7 @@ internal static partial class TimelineInterchangeService
                 return (Math.Max(assetStart, Math.Min(first, last)), speed, Math.Abs(speed) < 1e-9);
         }
         warnings.Add("{0} nonlinear or invalid FCPXML retime(s) imported as unretimed reference edits.");
-        return (start, 1, false);
+        return (allowFallback ? start : double.NaN, 1, false);
     }
 
     private static (double Zoom, double Rotation, double X, double Y) ReadFcpTransform(

@@ -6404,6 +6404,99 @@ Check("FCPXML static adjustments, linear time map and silent video", () =>
         "Video-only FCPXML must not restore embedded audio");
 });
 
+Check("FCPXML split edits, gap timing, default asset duration and channel safety", () =>
+{
+    var xml = """
+        <fcpxml version="1.10"><resources>
+          <format id="f" frameDuration="1/25s"/>
+          <asset id="a" start="100s" duration="30s" hasVideo="1" hasAudio="1" audioChannels="2">
+            <media-rep kind="original-media" src="take.mov"/>
+          </asset>
+          <asset id="b" start="0s" duration="2s" hasVideo="1" hasAudio="0" src="b.mov"/>
+        </resources><event><project name="Test"><sequence format="f"><spine>
+          <asset-clip ref="a" offset="5s" start="104s" duration="4s" audioStart="102s" audioDuration="8s">
+            <adjust-blend amount="0.5" mode="0 (Normal)"/>
+            <audio-channel-source srcCh="1,2"/>
+          </asset-clip>
+          <ref-clip ref="unknown" duration="6s"/>
+          <asset-clip ref="b"/>
+          <asset-clip ref="a" start="104s" duration="4s">
+            <audio-channel-source srcCh="1" enabled="0"/>
+            <audio-channel-source srcCh="2"/>
+          </asset-clip>
+        </spine></sequence></project></event></fcpxml>
+        """;
+    var plan = TimelineInterchangeService.ParseFcpxml(xml, Path.GetTempPath(), SequenceSettings.Default);
+    var picture = plan.Root.Video.Single().Items;
+    var sound = plan.Root.Audio.Single().Items.Single();
+    Expect(picture.Count == 3 && picture[0].Opacity == .5 && picture[1].Start == 15 &&
+        picture[1].Duration == 2 && picture[2].Start == 17, "FCPXML sequential gap or default duration");
+    Expect(sound.Start == 3 && sound.SourceStart == 102 && sound.Duration == 8,
+        "J/L audio edit lost independent source or record range");
+    Expect(picture[2].SuppressEmbeddedAudio == true && plan.Warnings.Any(w => w.Contains("muted")),
+        "Disabled channel selection restored excluded audio");
+    var project = new EditorProject();
+    var resolved = new Dictionary<string, MediaAsset>(StringComparer.OrdinalIgnoreCase);
+    foreach (var need in TimelineInterchangeService.MediaNeeds(plan))
+    {
+        var media = new MediaAsset { FilePath = need.Path, DurationSeconds = need.RequiredSeconds,
+            HasVideo = need.OnVideo, HasAudio = need.OnAudio };
+        project.Media.Add(media);
+        resolved.Add(need.Path, media);
+    }
+    var sequence = TimelineInterchangeService.BuildSequences(project, plan, resolved,
+        SequenceSettings.Default, new List<string>());
+    Expect(sequence.Clips.Single(c => c.IsAudio).Start == 3 &&
+        sequence.Clips.Single(c => c.IsAudio).SourceIn == 2, "Native split edit build");
+});
+
+Check("AAF collections preserve every composition and distinct offline sources", () =>
+{
+    var timeline = """
+        {"OTIO_SCHEMA":"Timeline.1","name":"Composition","tracks":{"OTIO_SCHEMA":"Stack.1","children":[
+          {"OTIO_SCHEMA":"Track.1","kind":"Video","children":[
+            {"OTIO_SCHEMA":"Clip.1","name":"Camera","source_range":{"start_time":{"value":25,"rate":25},"duration":{"value":50,"rate":25}},
+             "media_reference":{"OTIO_SCHEMA":"MissingReference.1","name":"Camera","metadata":{"AAF":{"MobID":"SOURCE-ID"}}}}
+          ]}
+        ]}}
+        """;
+    var json = "{\"OTIO_SCHEMA\":\"SerializableCollection.1\",\"children\":[" +
+        timeline.Replace("Composition", "First") + "," +
+        timeline.Replace("Composition", "Second").Replace("SOURCE-ID", "SOURCE-ID-2") + "]}";
+    var plans = TimelineInterchangeService.ParseOtioCompositions(json, Path.GetTempPath(),
+        preserveAafOffline: true, sourceDocument: "fixture.aaf");
+    Expect(plans.Count == 2 && plans[0].Name == "First" && plans[1].Name == "Second",
+        "AAF collection discarded a composition");
+    var needs = plans.SelectMany(TimelineInterchangeService.MediaNeeds).ToArray();
+    Expect(needs.Length == 2 && needs[0].Path != needs[1].Path &&
+        needs.All(n => n.RequiredSeconds == 3 && n.OfflineIdentity!.Contains("MobID")),
+        "AAF missing locator lost source identity or required range");
+    Expect(TimelineInterchangeService.ParseOtio(json, Path.GetTempPath()).Warnings.Any(w => w.Contains("compositions")),
+        "Legacy single-plan entry silently omitted compositions");
+});
+
+Check("Native source timecode and expanded offline media preserve identity", () =>
+{
+    var media = new MediaAsset
+    {
+        FilePath = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"), "take.mov"),
+        SourceTimecode = "01:00:00:40", NominalFramesPerSecond = 50, DurationSeconds = 10,
+        HasVideo = true, Notes = "Keep annotation"
+    };
+    var rate = SequenceFrameRate.Fps25;
+    Expect(TimelineInterchangeService.SourceTimecodeFrames(media,
+        SequenceSettings.Default with { FrameRate = rate }) == 90020,
+        "Source timecode interpreted in record rate");
+    var need = new TimelineInterchangeService.MediaNeed(media.FilePath, true, true, 30);
+    Expect(!TimelineInterchangeService.CoversMediaNeed(media, need, rate),
+        "Short offline asset accepted");
+    var copy = media.ExpandOfflineInterchange(30, true, true);
+    Expect(copy.Id == media.Id && copy.Notes == media.Notes && copy.SourceTimecode == media.SourceTimecode &&
+        copy.HasAudio && copy.DurationSeconds == 30 && media.DurationSeconds == 10 &&
+        TimelineInterchangeService.CoversMediaNeed(copy, need, rate),
+        "Offline expansion mutated original or lost identity");
+});
+
 Check("FCP7 mixed source and sequence frame rates", () =>
 {
     var xml = """

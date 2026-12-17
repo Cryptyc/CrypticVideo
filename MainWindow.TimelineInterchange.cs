@@ -253,8 +253,11 @@ public partial class MainWindow
                 if (oldOffline is not null)
                 {
                     reused.Add(oldOffline);
-                    var expanded = oldOffline.ExpandOfflineInterchange(Math.Max(1, need.RequiredSeconds), need.OnVideo, need.OnAudio);
-                    replacements.Add(oldOffline, expanded);
+                    var basis = replacements.TryGetValue(oldOffline, out var previous) ? previous : oldOffline;
+                    var expanded = basis.ExpandOfflineInterchange(Math.Max(1, need.RequiredSeconds), need.OnVideo, need.OnAudio);
+                    replacements[oldOffline] = expanded;
+                    foreach (var key in media.Where(kv => kv.Value.Id == oldOffline.Id).Select(kv => kv.Key).ToArray())
+                        media[key] = expanded;
                     media[need.Path] = expanded;
                     offline++;
                     continue;

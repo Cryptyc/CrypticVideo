@@ -802,7 +802,9 @@ internal static partial class TimelineInterchangeService
 
         private readonly bool _preserveAafOffline;
         private readonly string _sourceDocument;
+        private readonly string _offlineSession = Guid.NewGuid().ToString("N");
         private int _offlineSerial;
+        private readonly Dictionary<string, string> _offlinePaths = new(StringComparer.Ordinal);
         public OtioReader(string? baseDirectory, bool preserveAafOffline, string? sourceDocument)
         {
             _baseDirectory = baseDirectory;
@@ -826,14 +828,18 @@ internal static partial class TimelineInterchangeService
             if (identity.Length == 0) identity = Identity(clipMetadata);
             var name = Text(reference, "name");
             if (name.Length == 0) name = Text(clip, "name");
-            var key = identity.Length > 0 ? identity : "unidentified-" + (++_offlineSerial);
+            var key = identity.Length > 0 ? identity : "unidentified-" + _offlineSession + "-" + (++_offlineSerial);
             var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
                 Encoding.UTF8.GetBytes(_sourceDocument + "|" + key)));
             var safeName = new string(name.Where(ch => !char.IsControl(ch) &&
                 !Path.GetInvalidFileNameChars().Contains(ch)).Take(100).ToArray()).Trim(' ', '.');
             if (safeName.Length == 0) safeName = "AAF source";
-            var path = Path.Combine(_baseDirectory ?? Path.GetTempPath(), ".cryptic-aaf-offline",
-                digest, safeName + ".offline");
+            if (!_offlinePaths.TryGetValue(key, out var path))
+            {
+                path = Path.Combine(_baseDirectory ?? Path.GetTempPath(), ".cryptic-aaf-offline",
+                    digest, safeName + ".offline");
+                _offlinePaths.Add(key, path);
+            }
             return (path, "AAF source: " + name + "; MobID: " + key);
         }
 
