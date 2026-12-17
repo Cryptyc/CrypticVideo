@@ -6569,6 +6569,64 @@ Check("Interchange placeholder persists after the source file reappears and reso
     finally { Directory.Delete(directory, recursive: true); }
 });
 
+Check("Interchange source identity validation checks all declared origins", () =>
+{
+    var rate = SequenceFrameRate.Fps25;
+    var path = Path.Combine(Path.GetTempPath(), "tc.mov");
+    var need = new TimelineInterchangeService.MediaNeed(path, true, false, 10, 3600,
+        Requirements: new[] { new TimelineInterchangeService.SourceRequirement(3601, 2, 1, false, 3600, rate) });
+    var good = new MediaAsset { FilePath = path, HasVideo = true, DurationSeconds = 10,
+        NominalFramesPerSecond = 50, SourceTimecode = "01:00:00:00" };
+    var wrong = new MediaAsset { FilePath = path, HasVideo = true, DurationSeconds = 10,
+        NominalFramesPerSecond = 50, SourceTimecode = "02:00:00:00" };
+    var missingTag = new MediaAsset { FilePath = path, HasVideo = true, DurationSeconds = 10 };
+    Expect(TimelineInterchangeService.CoversMediaNeed(good, need, rate) &&
+        !TimelineInterchangeService.CoversMediaNeed(wrong, need, rate) &&
+        !TimelineInterchangeService.CoversMediaNeed(missingTag, need, rate),
+        "Same path and length bypassed source identity");
+    var conflicting = need with { SourceTimecodeSeconds = null, Requirements = new[] {
+        new TimelineInterchangeService.SourceRequirement(3601, 2, 1, false, 3600, rate),
+        new TimelineInterchangeService.SourceRequirement(7201, 2, 1, false, 7200, rate) } };
+    Expect(TimelineInterchangeService.HasConflictingDeclaredOrigins(conflicting, rate) &&
+        !TimelineInterchangeService.CoversMediaNeed(good, conflicting, rate),
+        "Aggregation hid conflicting source origins");
+    var fileRelative = need with { SourceTimecodeSeconds = 0, Requirements = new[] {
+        new TimelineInterchangeService.SourceRequirement(1, 2, 1, false, 0, rate) } };
+    Expect(TimelineInterchangeService.CoversMediaNeed(good, fileRelative, rate),
+        "File-relative source was mistaken for a physical zero timecode");
+});
+
+Check("Picture-only interchange intent survives discovery of embedded audio", () =>
+{
+    var settings = SequenceSettings.Default with { FrameRate = SequenceFrameRate.Fps25 };
+    var path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"), "take.mov");
+    var edl = "TITLE: Picture\nFCM: NON-DROP FRAME\n" +
+        "001 AX V C 00:00:01:00 00:00:03:00 00:00:00:00 00:00:02:00\n" +
+        "* SOURCE FILE: " + path + "\n";
+    var plan = TimelineInterchangeService.ParseEdl(edl, Path.GetTempPath(), settings);
+    var need = TimelineInterchangeService.MediaNeeds(plan).Single();
+    var offline = new MediaAsset { FilePath = need.Path, HasVideo = true, DurationSeconds = 10,
+        InterchangeOffline = true, InterchangeUnresolvedTimecode = true };
+    var online = new MediaAsset { Id = offline.Id, FilePath = need.Path, HasVideo = true,
+        HasAudio = true, DurationSeconds = 10 };
+    var project = new EditorProject();
+    project.Media.Add(offline);
+    var seq = TimelineInterchangeService.BuildSequences(project, plan,
+        new Dictionary<string, MediaAsset> { [need.Path] = offline }, settings, new List<string>());
+    var picture = seq.Clips.Single();
+    Expect(picture.SuppressEmbeddedAudio, "Picture-only EDL forgot its silence");
+    Expect(MediaSourceTransaction.RequiresEmbeddedAudioProtection(offline, online),
+        "Relink failed to identify new embedded audio");
+    Expect(!MediaSourceTransaction.NeedsEmbeddedAudioSuppression(picture, offline, online),
+        "Already protected clip must not need a mutation");
+    picture.SuppressEmbeddedAudio = false;
+    Expect(MediaSourceTransaction.NeedsEmbeddedAudioSuppression(picture, offline, online),
+        "Legacy unsuppressed picture clip not protected on relink");
+    seq.LockedTracks[picture.TrackIndex] = true;
+    Expect(MediaSourceTransaction.Problem(project, offline, online) is not null,
+        "Relink allowed a silent change to locked picture audio intent");
+});
+
 Check("Native source timecode and expanded offline media preserve identity", () =>
 {
     var media = new MediaAsset
