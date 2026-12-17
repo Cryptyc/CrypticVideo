@@ -47,6 +47,13 @@ internal static class ProfessionalUsabilityChecks
         Check(!binding.Matches(new(new object(), "sequence", clipIdentity)), "project switch invalidates numeric target");
         var parameter = new CrypticVideo.Inspector.NumericEditTarget(projectIdentity, "sequence", clipIdentity, ("effect", 1));
         Check(!parameter.Matches(new(projectIdentity, "sequence", clipIdentity, ("effect", 2))), "parameter switch invalidates numeric target");
+        var lease = new ProjectReplacementStamp(projectIdentity, "test.crypticvideo", 42);
+        Check(lease.Matches(projectIdentity, "test.crypticvideo", 42, false, false), "confirmed replacement lease");
+        Check(!lease.Matches(projectIdentity, "test.crypticvideo", 43, false, false), "new edit invalidates replacement");
+        Check(!lease.Matches(projectIdentity, "other.crypticvideo", 42, false, false), "save as invalidates replacement");
+        Check(!lease.Matches(new object(), "test.crypticvideo", 42, false, false), "project swap invalidates replacement");
+        Check(!lease.Matches(projectIdentity, "test.crypticvideo", 42, true, false), "pending edit blocks replacement");
+        Check(!lease.Matches(projectIdentity, "test.crypticvideo", 42, false, true), "closing blocks replacement");
         Console.WriteLine("PASS professional usability contracts");
     }
 }

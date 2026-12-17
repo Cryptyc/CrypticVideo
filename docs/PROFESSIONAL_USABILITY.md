@@ -25,3 +25,5 @@ The numeric-entry pattern also covers keying, mask settings, stabilisation (comm
 - Numeric fields carry a model/sequence/clip identity, reject stale or detached rows, and explicitly dispatch typed values even if equal to the slider display. Model-backed fields read their accepted value back after edits; staged speed and curve values remain local until Apply.
 - All project replacement paths revalidate identity, path, revision, pending edits and shutdown under import/save gates. Startup recovery uses the same final check.
 - Workspace restore fits side widths and timeline height to current client DIPs; startup layout failure falls back without blocking recovery.
+
+Additional contract coverage verifies a replacement lease rejects changed project identity, path, revision, pending edits and shutdown; numeric targets distinguish parameter identity as well as project/sequence/clip. Small-display and standard-display workspace fits are checked independently of Avalonia.

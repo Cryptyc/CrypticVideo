@@ -685,7 +685,7 @@ public partial class MainWindow : Window
         _reviewPackageCancellation?.Cancel();
     }
 
-    private async Task<ReplacementStamp?> ConfirmReplacementAsync()
+    private async Task<ProjectReplacementStamp?> ConfirmReplacementAsync()
     {
         if (_closing) return null;
         // Dirty publication is deferred until the gesture commits.
@@ -711,7 +711,7 @@ public partial class MainWindow : Window
         return answer == "Discard" ? confirmed : null;
     }
 
-    private async Task OpenProjectPathAsync(string path, ReplacementStamp stamp)
+    private async Task OpenProjectPathAsync(string path, ProjectReplacementStamp stamp)
     {
         try
         {

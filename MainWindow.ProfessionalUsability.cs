@@ -92,16 +92,13 @@ public partial class MainWindow
                 (includeKeyframes && v is KeyframeDopeSheet));
     }
 
-    private sealed record ReplacementStamp(CrypticVideo.Models.EditorProject Project, string? Path, long Revision);
-
-    private ReplacementStamp CaptureReplacement() => new(_project, _projectPath, _documentRevision);
-    private bool ReplacementCurrent(ReplacementStamp stamp) =>
-        !_closing && _pendingEdit is null && ReferenceEquals(stamp.Project, _project) &&
-        stamp.Path == _projectPath && stamp.Revision == _documentRevision;
+    private ProjectReplacementStamp CaptureReplacement() => new(_project, _projectPath, _documentRevision);
+    private bool ReplacementCurrent(ProjectReplacementStamp stamp) =>
+        stamp.Matches(_project, _projectPath, _documentRevision, _pendingEdit is not null, _closing);
 
     // All destructive replacements use one lease and the same final check,
     // after both IO gates. No await separates the final check and swap.
-    private async Task<bool> ReplaceProjectUnderGatesAsync(ReplacementStamp stamp, Action apply)
+    private async Task<bool> ReplaceProjectUnderGatesAsync(ProjectReplacementStamp stamp, Action apply)
     {
         await _importGate.WaitAsync();
         try
@@ -122,7 +119,7 @@ public partial class MainWindow
         finally { _importGate.Release(); }
     }
 
-    private async Task RunProjectReplacementAsync(Func<ReplacementStamp, Task> replace,
+    private async Task RunProjectReplacementAsync(Func<ProjectReplacementStamp, Task> replace,
         bool confirm = true, bool requireClean = false)
     {
         if (_replacingProject || _closing) return;

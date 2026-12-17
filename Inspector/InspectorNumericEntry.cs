@@ -106,16 +106,15 @@ internal static class InspectorNumericEntry
                     if (!slider.IsVisible) Reset();
                 }
             };
-            Entry.LostFocus += (_, _) => Reset();
+            Entry.LostFocus += (_, _) => Reset(Current(_bound) ? _read?.Invoke() : null);
             Entry.DetachedFromVisualTree += (_, _) => Reset();
             Entry.KeyDown += (_, e) =>
             {
-                if (e.Key == Key.Escape) { Reset(); e.Handled = true; return; }
+                if (e.Key == Key.Escape) { Reset(Current(_bound) ? _read?.Invoke() : null); e.Handled = true; return; }
                 if (e.Key != Key.Enter) return;
                 if (_edited && Current(_pending) && TryRead(Entry.Text, slider.Minimum, slider.Maximum,
                     CultureInfo.CurrentCulture, out var value)) Apply(value);
-                else Refresh();
-                Reset();
+                else { Refresh(); Reset(Current(_bound) ? _read?.Invoke() : null); }
                 e.Handled = true;
             };
         }
@@ -127,11 +126,11 @@ internal static class InspectorNumericEntry
             return stamp?.Matches(current) == true && (_fixed is null || _fixed.Matches(current));
         }
 
-        private void Reset()
+        private void Reset(double? displayed = null)
         {
             _edited = false; _pending = null;
             var wasUpdating = _updating; _updating = true;
-            try { Entry.Text = _slider.Value.ToString("0.###", CultureInfo.CurrentCulture); }
+            try { Entry.Text = (displayed ?? _slider.Value).ToString("0.###", CultureInfo.CurrentCulture); }
             finally { _updating = wasUpdating; }
         }
 
@@ -149,7 +148,7 @@ internal static class InspectorNumericEntry
                 SetSlider(value);
             }
             else if (_write is null) _accepted = _slider.Value;
-            if (changed || !_edited || !Entry.IsKeyboardFocusWithin) Reset();
+            if (changed || !_edited || !Entry.IsKeyboardFocusWithin) Reset(actual);
         }
 
         private void SetSlider(double value)
@@ -189,7 +188,7 @@ internal static class InspectorNumericEntry
                     var actual = _read?.Invoke();
                     if (actual is { } value && double.IsFinite(value)) _accepted = value;
                     SetSlider(_accepted);
-                    Reset();
+                    Reset(_accepted);
                 }
                 else { Refresh(); Reset(); }
             }

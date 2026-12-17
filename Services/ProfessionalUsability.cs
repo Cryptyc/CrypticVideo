@@ -124,3 +124,10 @@ internal sealed record UsabilityPreferences
 
     internal void Save() => AtomicFile.WriteAllText(PathName, JsonSerializer.Serialize(Normalized()));
 }
+
+internal sealed record ProjectReplacementStamp(object Project, string? Path, long Revision)
+{
+    internal bool Matches(object project, string? path, long revision, bool pendingEdit, bool closing) =>
+        !closing && !pendingEdit && ReferenceEquals(Project, project) &&
+        string.Equals(Path, path, StringComparison.OrdinalIgnoreCase) && Revision == revision;
+}

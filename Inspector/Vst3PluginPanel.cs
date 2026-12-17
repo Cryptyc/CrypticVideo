@@ -363,8 +363,8 @@ internal sealed class Vst3PluginPanel : UserControl
             ToolTip.SetTip(entry, "Normalized value 0–1. Enter commits; Escape cancels. Use a decimal point.");
             void Reset()
             {
-                var actual = bound.Matches(Target()) ? Chain.FirstOrDefault(item => item.Id == effect.Id)?
-                    .Parameters?.FirstOrDefault(item => item.ParameterId == parameter.Id)?.Value : null;
+                var actual = bound.Matches(Target()) ? Chain.FirstOrDefault(item => item.Id == effect.Id)?.Parameters
+                    ?.FirstOrDefault(item => item.ParameterId == parameter.Id)?.Value : null;
                 entry.Text = (actual ?? normalized).ToString("0.000", CultureInfo.InvariantCulture);
             }
             void Commit()
