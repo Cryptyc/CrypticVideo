@@ -52,6 +52,7 @@ Regex.Matches(query ?? "", "(?:[^\\s\"]+:\"[^\"]*\"|\"[^\"]*\"|\\S+)")
         VideoCodec = a.VideoCodec, AudioCodec = a.AudioCodec, PixelFormat = a.PixelFormat,
         AudioSampleRate = a.AudioSampleRate, AudioChannelLayout = a.AudioChannelLayout,
         AudioStreamCount = a.AudioStreamCount,
+        AudioChannelCount = a.AudioChannelCount,
         RotationDegrees = a.RotationDegrees, SourceTimecode = a.SourceTimecode,
         InterchangeOffline = a.InterchangeOffline, InterchangeUnresolvedTimecode = a.InterchangeUnresolvedTimecode,
         InterchangeIdentity = a.InterchangeIdentity,
@@ -396,7 +397,8 @@ Regex.Matches(query ?? "", "(?:[^\\s\"]+:\"[^\"]*\"|\"[^\"]*\"|\\S+)")
     {
         if (original.InterchangeOffline)
         {
-            if (original.AudioStreamCount == 1 && probe.AudioStreamCount != 1) return false;
+            if (original.AudioStreamCount == 1 && probe.AudioStreamCount != 1 ||
+                original.AudioChannelCount.HasValue && original.AudioChannelCount != probe.AudioChannelCount) return false;
             if (!TimelineInterchangeService.TryRelinkOrigin(original, probe, out var offset))
                 return false;
             if (original.HasVideo && !probe.HasVideo || original.HasAudio && !probe.HasAudio ||
@@ -467,6 +469,7 @@ Regex.Matches(query ?? "", "(?:[^\\s\"]+:\"[^\"]*\"|\"[^\"]*\"|\\S+)")
             AudioSampleRate = replacement.AudioSampleRate,
             AudioChannelLayout = replacement.AudioChannelLayout,
             AudioStreamCount = replacement.AudioStreamCount,
+            AudioChannelCount = replacement.AudioChannelCount,
             RotationDegrees = replacement.RotationDegrees,
             SourceTimecode = replacement.SourceTimecode,
             InterchangeIdentity = original.InterchangeIdentity,

@@ -116,11 +116,14 @@ internal static partial class TimelineInterchangeService
                 if (current is null) continue;
                 var comment = line[1..].TrimStart();
                 if (comment.StartsWith("SOURCE FILE:", StringComparison.OrdinalIgnoreCase) ||
-                    comment.StartsWith("FROM FILE:", StringComparison.OrdinalIgnoreCase))
+                    comment.StartsWith("FROM FILE:", StringComparison.OrdinalIgnoreCase) ||
+                    comment.StartsWith("TO FILE:", StringComparison.OrdinalIgnoreCase))
                 {
                     var colon = comment.IndexOf(':');
                     var rawPath = comment[(colon + 1)..].Trim();
-                    current.Path = LocalPathFromUrl(rawPath, baseDirectory);
+                    var owner = comment.StartsWith("FROM FILE:", StringComparison.OrdinalIgnoreCase)
+                        ? current.Outgoing ?? current : current;
+                    owner.Path = LocalPathFromUrl(rawPath, baseDirectory);
                 }
                 else if (comment.StartsWith("FROM CLIP NAME:", StringComparison.OrdinalIgnoreCase))
                 {
@@ -216,6 +219,31 @@ internal static partial class TimelineInterchangeService
                 (Path.HasExtension(entry.Name) || entry.Name.Contains('/') ||
                  entry.Name.Contains('\\'))
                 ? LocalPathFromUrl(entry.Name, baseDirectory) : null);
+        // Index exact unity-speed source endpoints and audio event geometry.
+        // A record cut alone is not evidence of the outgoing recording.
+        var endpoints = new Dictionary<(TrackPlan Track, string Path, long RecordEnd, long SourceEnd), HashSet<int>>();
+        var audioEvents = new HashSet<(string Path, long Start, long Source, long Duration)>();
+        string Identity(string path) => path.ToUpperInvariant();
+        long Frame(double seconds) => SequenceTimecode.FrameAt(seconds, rate);
+        (string Path, long Start, long Source, long Duration) AudioKey(ItemPlan item) =>
+            (Identity(item.MediaPath!), Frame(item.Start), Frame(item.SourceStart), Frame(item.Duration));
+        bool Indexable(ItemPlan item) => item.MediaPath is not null && !item.Freeze && Math.Abs(item.Speed - 1) < 1e-9;
+        (TrackPlan Track, string Path, long RecordEnd, long SourceEnd) Endpoint(TrackPlan track, ItemPlan item) =>
+            (track, Identity(item.MediaPath!), Frame(item.Start + item.Duration), Frame(item.SourceStart + item.Duration));
+        void Index(TrackPlan track, int index)
+        {
+            var item = track.Items[index];
+            if (ReferenceEquals(track, audio)) audioEvents.Add(AudioKey(item));
+            if (!Indexable(item)) return;
+            var key = Endpoint(track, item);
+            if (!endpoints.TryGetValue(key, out var indices)) endpoints.Add(key, indices = new());
+            indices.Add(index);
+        }
+        void Append(TrackPlan track, ItemPlan item)
+        {
+            track.Items.Add(item);
+            Index(track, track.Items.Count - 1);
+        }
         foreach (var entry in entries)
         {
             if (entry.ZeroLength) continue;
@@ -255,8 +283,7 @@ internal static partial class TimelineInterchangeService
             var audioTrack = entry.Channel == "A2" ? audio2 : audio;
             // A separate A2 event that repeats an A1 event exactly is the
             // second channel of the same source; one clip already plays it.
-            if (audioEvent && entry.Channel == "A2" && audio.Items.Any(x =>
-                    SameEvent(x, baseItem)))
+            if (audioEvent && entry.Channel == "A2" && audioEvents.Contains(AudioKey(baseItem)))
                 audioEvent = false;
             if (videoEvent)
                 AddWithOutgoing(video, baseItem with
@@ -281,25 +308,49 @@ internal static partial class TimelineInterchangeService
             {
                 if (entry.Outgoing is { } from && fade > 0)
                 {
-                    var previous = track.Items.FindLastIndex(x =>
-                        Math.Abs(x.Start + x.Duration - start) < .5 / rate.Value);
-                    if (previous >= 0)
-                        track.Items[previous] = track.Items[previous] with
+                    var fromPath = EntryPath(from);
+                    bool valid = fromPath is not null && from.RecordIn == entry.RecordIn &&
+                        from.SourceIn >= 0 && from.SourceOut >= from.SourceIn &&
+                        (from.SourceOut == from.SourceIn || from.SourceOut - from.SourceIn >= Frame(fade)) &&
+                        (!from.M2FramesPerSecond.HasValue ||
+                         Math.Abs(from.M2FramesPerSecond.Value / rate.Value - 1) < 1e-9);
+                    if (valid)
+                    {
+                        var key = (track, Identity(fromPath!), Frame(start), from.SourceIn);
+                        if (endpoints.TryGetValue(key, out var indices) && indices.Count == 1)
                         {
-                            Duration = track.Items[previous].Duration + fade
-                        };
-                    else if (EntryPath(from) is { } fromPath)
-                        track.Items.Add(new ItemPlan(from.Name, start, fade,
-                            from.SourceIn / rate.Value, fromPath, null, 1, false,
-                            null, null, SuppressEmbeddedAudio: ReferenceEquals(track, video) ? true : null, UnresolvedTimecode: true));
+                            int previous = indices.Single();
+                            indices.Remove(previous);
+                            if (indices.Count == 0) endpoints.Remove(key);
+                            if (ReferenceEquals(track, audio)) audioEvents.Remove(AudioKey(track.Items[previous]));
+                            track.Items[previous] = track.Items[previous] with
+                            {
+                                Duration = track.Items[previous].Duration + fade,
+                                RequireFullSourceRange = true
+                            };
+                            Index(track, previous);
+                        }
+                        else
+                        {
+                            // The explicit outgoing source is authoritative.
+                            // A different preceding cut is left untouched.
+                            Append(track, new ItemPlan(from.Name, start, fade,
+                                from.SourceIn / rate.Value, fromPath, null, 1, false,
+                                null, null, SuppressEmbeddedAudio: ReferenceEquals(track, video) ? true : null,
+                                UnresolvedTimecode: true, RequireFullSourceRange: true));
+                            warnings.Add("Dissolve " + entry.Number + " used its explicit outgoing source rather than extending an unmatched preceding clip.");
+                        }
+                    }
+                    else
+                    {
+                        warnings.Add("Dissolve " + entry.Number + " has an unresolved or incompatible outgoing handle; retained the incoming cut without the transition.");
+                        incoming = incoming with { VideoTransition = VideoTransitionKind.None, VideoFadeIn = 0,
+                            AudioTransition = AudioTransitionKind.None, AudioFadeIn = 0 };
+                    }
                 }
-                track.Items.Add(incoming);
+                Append(track, incoming);
             }
         }
-        static bool SameEvent(ItemPlan a, ItemPlan b) =>
-            string.Equals(a.MediaPath, b.MediaPath, StringComparison.OrdinalIgnoreCase) &&
-            Math.Abs(a.Start - b.Start) < 1e-6 && Math.Abs(a.SourceStart - b.SourceStart) < 1e-6 &&
-            Math.Abs(a.Duration - b.Duration) < 1e-6;
         foreach (var track in new[] { video, audio, audio2 })
             track.Duration = track.Items.Select(x => x.Start + x.Duration)
                 .DefaultIfEmpty(0).Max();

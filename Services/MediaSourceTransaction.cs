@@ -21,8 +21,9 @@ internal static class MediaSourceTransaction
     {
         if (!project.Media.Contains(current) || target.Id != current.Id)
             return "The source changed before commit.";
-        if (current.InterchangeOffline && current.AudioStreamCount == 1 && target.AudioStreamCount != 1)
-            return "The interchange audio requires a verified single-stream recording.";
+        if (current.InterchangeOffline && (current.AudioStreamCount == 1 && target.AudioStreamCount != 1 ||
+            current.AudioChannelCount.HasValue && current.AudioChannelCount != target.AudioChannelCount))
+            return "The interchange audio requires a verified recording with matching stream and channel counts.";
         var changed = RecordingChanged(current, target);
         if (!TimelineInterchangeService.TryRelinkOrigin(current, target, out var offset))
             return "The replacement source timecode does not match the interchange reference.";

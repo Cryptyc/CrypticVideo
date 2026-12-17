@@ -362,6 +362,7 @@ internal static class MediaIngestService
             AudioSampleRate=probed.AudioSampleRate,
             AudioChannelLayout=probed.AudioChannelLayout,
             AudioStreamCount=probed.AudioStreamCount,
+            AudioChannelCount=probed.AudioChannelCount,
             RotationDegrees=probed.RotationDegrees,
             SourceTimecode=probed.SourceTimecode.Length > 0
                 ? probed.SourceTimecode : previous.SourceTimecode,

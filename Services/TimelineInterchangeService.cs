@@ -703,11 +703,12 @@ internal static partial class TimelineInterchangeService
         double AudioFadeIn = 0, double Opacity = 1, double VolumeDb = 0,
         bool? SuppressEmbeddedAudio = null, double Zoom = 1, double Rotation = 0,
         double XHeightFraction = 0, double YHeightFraction = 0, string? OfflineIdentity = null,
-        bool UnresolvedTimecode = false, bool SingleAudioStreamRequired = false);
+        bool UnresolvedTimecode = false, bool SingleAudioStreamRequired = false,
+        int? RequiredAudioChannels = null, bool RequireFullSourceRange = false);
 
     internal sealed record SourceRequirement(double SourceStart, double Duration, double Speed,
         bool Freeze, double? AvailableStart, SequenceFrameRate? FrameRate, bool UnresolvedTimecode = false,
-        bool SingleAudioStreamRequired = false);
+        bool SingleAudioStreamRequired = false, int? RequiredAudioChannels = null);
 
     internal sealed record MediaNeed(string Path, bool OnVideo, bool OnAudio,
         double RequiredSeconds, double? SourceTimecodeSeconds = null, string? OfflineIdentity = null,
@@ -1189,7 +1190,7 @@ internal static partial class TimelineInterchangeService
                     if (!ranges.TryGetValue(item.MediaPath, out var sourceRanges))
                         ranges.Add(item.MediaPath, sourceRanges = new List<SourceRequirement>());
                     sourceRanges.Add(new SourceRequirement(item.SourceStart, item.Duration, item.Speed,
-                        item.Freeze, item.AvailableStart, plan.FrameRate, item.UnresolvedTimecode, item.SingleAudioStreamRequired));
+                        item.Freeze, item.AvailableStart, plan.FrameRate, item.UnresolvedTimecode, item.SingleAudioStreamRequired, item.RequiredAudioChannels));
                     var end = item.SourceStart - (item.AvailableStart ?? 0) +
                         (item.Freeze ? 1 / (plan.FrameRate ?? SequenceFrameRate.Fps25).Value : item.Duration * Math.Abs(item.Speed));
                     var required = Math.Max(end, item.AvailableDuration ?? 0);
@@ -1544,6 +1545,11 @@ internal static partial class TimelineInterchangeService
                 Warnings.Add("{0} FCPXML audio edit(s) require a verified single audio stream; left muted for manual conform.");
                 return;
             }
+            if (audioTrack && item.RequiredAudioChannels is { } expected && asset.AudioChannelCount != expected)
+            {
+                Warnings.Add("{0} FCPXML audio edit(s) have incompatible or unverified channel counts; left muted for manual conform.");
+                return;
+            }
             var remap = new ClipTimeRemap();
             double sourceIn = 0;
             if (!asset.IsStillImage)
@@ -1574,6 +1580,9 @@ internal static partial class TimelineInterchangeService
                     }
                     // Keep the source range inside the file so the clip renders.
                     var available = asset.DurationSeconds - first;
+                    if (item.RequireFullSourceRange && (item.SourceStart - offset < -.5 / Rate.Value ||
+                        duration * speed > available + .5 / Rate.Value))
+                        throw new InvalidDataException("Insufficient source handles for EDL dissolve: " + item.Name);
                     if (duration * speed > available + .05)
                     {
                         duration = Snap(Math.Max(0, available) / speed);

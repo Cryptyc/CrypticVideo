@@ -267,6 +267,8 @@ internal static partial class ProjectFileService
         if (item.Width < 0 || item.Height < 0) return "its picture size is invalid";
         if (!ValidNonnegative(item.FramesPerSecond) || !ValidNonnegative(item.NominalFramesPerSecond))
             return "its frame rate is invalid";
+        if (item.AudioChannelCount is { } channels && (channels < 0 || item.HasAudio != (channels > 0)))
+            return "its audio channel count is invalid";
         if (item.AudioStreamCount is { } streams && (streams < 0 || item.HasAudio != (streams > 0)))
             return "its audio stream count is invalid";
         if (item.AudioSampleRate is < 0 or > 768000) return "its audio sample rate is invalid";
