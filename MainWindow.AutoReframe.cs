@@ -47,7 +47,10 @@ public partial class MainWindow
     private async Task AutoReframeSelectedClipAsync()
     {
         var clip = SelectedClip();
-        if (clip is null || clip.IsAudio || clip.IsAdjustmentLayer) return;
+        if (clip is null || clip.IsAudio || clip.IsAdjustmentLayer || _reframeCancellation is not null) return;
+        if (clip.TimeRemap.Enabled || clip.MulticamGroupId.Length > 0 || clip.SourceSequenceId is not null ||
+            clip.Duration <= 0 || clip.Duration > 14400)
+        { SetStatus("Reframe requires an ordinary, forward-playing video clip of up to four hours."); return; }
         if (_project.LockedTracks[clip.TrackIndex])
         {
             SetStatus("Unlock the track before reframing its clip.");
@@ -80,6 +83,17 @@ public partial class MainWindow
             return;
         }
 
+        var originProject = _project;
+        var originSequence = _project.ActiveSequenceId;
+        var originSettings = _project.SequenceSettings;
+        var stamp = IntelligentMediaSearch.TryStamp(asset);
+        if (stamp is null) { SetStatus("Cannot verify source recording."); return; }
+        var previousKeys = clip.Keyframes.ToArray();
+        var previousEffects = clip.GetEffects();
+        var previousFit = clip.Fit;
+        var previousX = clip.PositionX;
+        var previousY = clip.PositionY;
+        var trackIndex = clip.TrackIndex;
         PausePlayback();
         var clipId = clip.Id;
         var sourceIn = clip.SourceIn;
@@ -111,7 +125,15 @@ public partial class MainWindow
                 source = subject?.Name ?? "the frame centre";
             }
 
-            if (!_project.Clips.Contains(clip) || clip.Id != clipId ||
+            cancellation.Token.ThrowIfCancellationRequested();
+            if (_closing || _loadingProject || !ReferenceEquals(originProject, _project) ||
+                _project.ActiveSequenceId != originSequence || !Equals(_project.SequenceSettings, originSettings) ||
+                !_project.Media.Contains(asset) || !stamp.Value.Matches(asset.FilePath) ||
+                clip.MediaId != asset.Id || clip.TrackIndex != trackIndex || clip.TimeRemap.Enabled ||
+                clip.MulticamGroupId.Length > 0 || clip.Fit != previousFit || clip.PositionX != previousX ||
+                clip.PositionY != previousY || !clip.Keyframes.SequenceEqual(previousKeys) ||
+                clip.GetEffects().Zoom != previousEffects.Zoom || clip.GetEffects().RotationDegrees != previousEffects.RotationDegrees ||
+                !_project.Clips.Contains(clip) || clip.Id != clipId ||
                 clip.SourceIn != sourceIn || clip.Duration != duration ||
                 _project.LockedTracks[clip.TrackIndex])
             {
@@ -237,8 +259,10 @@ public partial class MainWindow
                 Math.Clamp(-(sy - .5) * height, -roomY, roomY) / spaceHeight));
         }
 
-        var panX = samples.Any(p => Math.Abs(p.X) * spaceWidth >= .5);
-        var panY = samples.Any(p => Math.Abs(p.Y) * spaceHeight >= .5);
+        // Clear stale position animation even for a centred subject: retaining an
+        // old pan would defeat the newly computed framing and could expose edges.
+        var panX = true;
+        var panY = true;
         clip.Keyframes.RemoveAll(k =>
             (panX && k.Property == ClipKeyframeProperty.PositionX) ||
             (panY && k.Property == ClipKeyframeProperty.PositionY));
