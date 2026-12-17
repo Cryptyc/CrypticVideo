@@ -121,6 +121,7 @@ public partial class MainWindow
                 var created = AssistedMontageService.Assemble(project, settings, shots,
                     audio.IsChecked == true, "AI Montage " + (project.Sequences.Count + 1).ToString("00"));
                 window.Close();
+                MarkDirty();
                 SwitchToSequence(created.Id);
                 SetStatus("Created " + created.Name + ". Review suggested footage before delivery.");
             }
