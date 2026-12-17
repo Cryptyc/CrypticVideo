@@ -45,6 +45,8 @@ internal static partial class TimelineInterchangeService
                     new XAttribute("src", FileUrl(asset.FilePath))));
             if (asset.HasAudio && asset.AudioStreamCount is > 0)
                 element.SetAttributeValue("audioSources", asset.AudioStreamCount.Value);
+            if (asset.AudioStreamCount == 1 && asset.AudioChannelCount is > 0)
+                element.SetAttributeValue("audioChannels", asset.AudioChannelCount.Value);
             resources.Add(element);
             return id;
         }
@@ -342,13 +344,26 @@ internal static partial class TimelineInterchangeService
                                 sound = false;
                                 warnings.Add("{0} FCPXML multi-source or unsupported audio stream selection(s) left muted for manual conform.");
                             }
+                            var declaration = (string?)resource.Attribute("audioChannels");
+                            int? declaredChannels = null;
+                            if (declaration is not null)
+                            {
+                                if (int.TryParse(declaration, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedCount) &&
+                                    parsedCount is > 0 and <= 128)
+                                    declaredChannels = parsedCount;
+                                else
+                                {
+                                    sound = false;
+                                    warnings.Add("{0} FCPXML audio edit(s) have invalid declared channel counts; left muted.");
+                                }
+                            }
                             var channels = node.Elements("audio-channel-source").ToArray();
                             if (sound && channels.Length > 0)
                             {
                                 // A partial channel selection cannot be reproduced by the whole-source audio model.
                                 bool disabled = channels.Any(ch => (string?)ch.Attribute("enabled") == "0" ||
                                     (string?)ch.Attribute("active") == "0");
-                                int.TryParse((string?)resource.Attribute("audioChannels"), out var channelCount);
+                                var channelCount = declaredChannels ?? 0;
                                 var selected = channels.SelectMany(ch => ((string?)ch.Attribute("srcCh") ?? "")
                                     .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                                     .Select(s => int.TryParse(s, out var n) ? n : 0).ToArray();
@@ -356,7 +371,7 @@ internal static partial class TimelineInterchangeService
                                     selected.Length == channelCount &&
                                     selected.OrderBy(n => n).SequenceEqual(Enumerable.Range(1, channelCount));
                                 bool custom = !wholeSource || channels.Any(ch =>
-                                    ch.Attribute("outCh") is not null || ch.Attribute("start") is not null ||
+                                    ch.Attribute("outCh") is not null || ch.Attribute("srcID") is not null || ch.Attribute("start") is not null ||
                                     ch.Attribute("duration") is not null || ch.HasElements);
                                 if (disabled || custom)
                                 {
@@ -385,7 +400,7 @@ internal static partial class TimelineInterchangeService
                                         (audioFreeze ? 0 : audioDuration * Math.Abs(audioSpeed)) <= availableDuration + 1e-6))
                                     Add(item with { Start = audioPosition, Duration = audioDuration,
                                         SourceStart = audioSource, Speed = audioSpeed, Freeze = audioFreeze,
-                                        SingleAudioStreamRequired = true },
+                                        SingleAudioStreamRequired = true, RequiredAudioChannels = declaredChannels },
                                         lane, true, picture);
                                 else warnings.Add("{0} FCPXML split audio range(s) were outside the source and left muted.");
                             }

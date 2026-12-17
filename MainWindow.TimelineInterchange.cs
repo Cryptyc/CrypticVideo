@@ -243,6 +243,11 @@ public partial class MainWindow
                     throw new InvalidDataException($"Conflicting source timecode origins for {need.Path}. Resolve the source references before importing.");
                 var unresolved = need.Requirements?.Any(r => r.UnresolvedTimecode) == true;
                 var singleAudioStream = need.Requirements?.Any(r => r.SingleAudioStreamRequired) == true;
+                var channelCounts = (need.Requirements ?? Array.Empty<TimelineInterchangeService.SourceRequirement>())
+                    .Where(r => r.RequiredAudioChannels.HasValue).Select(r => r.RequiredAudioChannels!.Value).Distinct().Take(2).ToArray();
+                if (channelCounts.Length > 1)
+                    throw new InvalidDataException("Conflicting declared audio channel counts for " + need.Path);
+                int? requiredChannels = channelCounts.Length == 1 ? channelCounts[0] : null;
                 if (unresolved && need.Requirements?.Any(r => !r.UnresolvedTimecode) == true)
                     throw new InvalidDataException("Cannot mix unresolved EDL timecode and file-relative edits for the same source.");
                 if (existing is { IsMissing: false } &&
@@ -298,7 +303,7 @@ public partial class MainWindow
                         continue;
                     }
                     var basis = replacements.TryGetValue(oldOffline, out var previous) ? previous : oldOffline;
-                    var expanded = basis.ExpandOfflineInterchange(Math.Max(1, need.RequiredSeconds), need.OnVideo, need.OnAudio, singleAudioStream);
+                    var expanded = basis.ExpandOfflineInterchange(Math.Max(1, need.RequiredSeconds), need.OnVideo, need.OnAudio, singleAudioStream, requiredChannels);
                     replacements[oldOffline] = expanded;
                     foreach (var key in media.Where(kv => kv.Value.Id == oldOffline.Id).Select(kv => kv.Key).ToArray())
                         media[key] = expanded;
@@ -323,6 +328,7 @@ public partial class MainWindow
                     FilePath = need.Path, DurationSeconds = Math.Max(1, need.RequiredSeconds),
                     HasVideo = need.OnVideo, HasAudio = need.OnAudio,
                     AudioStreamCount = singleAudioStream ? 1 : null,
+                    AudioChannelCount = requiredChannels,
                     BinId = SelectedImportBinId(), Notes = need.OfflineIdentity ?? "",
                     InterchangeOffline = true, InterchangeUnresolvedTimecode = unresolved,
                     InterchangeIdentity = need.OfflineIdentity ?? "",
@@ -342,7 +348,9 @@ public partial class MainWindow
             foreach (var need in needs.Where(n => n.Requirements?.Any(r => r.SingleAudioStreamRequired) == true))
             {
                 var asset = media[need.Path];
-                if (asset.InterchangeOffline || asset.IsMissing || asset.AudioStreamCount.HasValue) continue;
+                bool requiresChannels = need.Requirements?.Any(r => r.RequiredAudioChannels.HasValue) == true;
+                if (asset.InterchangeOffline || asset.IsMissing ||
+                    (asset.AudioStreamCount.HasValue && (!requiresChannels || asset.AudioChannelCount.HasValue))) continue;
                 if (!verifiedCounts.TryGetValue(asset.Id, out var verified))
                 {
                     var stamp = MediaSourceFileStamp.Capture(asset.FilePath);
@@ -351,7 +359,7 @@ public partial class MainWindow
                     if (!stamp.Matches(asset.FilePath) || probe.AudioStreamCount is not { } count ||
                         !TimelineInterchangeService.CoversMediaNeed(probe, need, rate))
                         throw new InvalidDataException("Could not verify FCPXML audio source: " + asset.Name);
-                    verified = asset.WithVerifiedAudioStreamCount(count);
+                    verified = asset.WithVerifiedAudioStreamCount(count, probe.AudioChannelCount);
                     verifiedCounts.Add(asset.Id, verified);
                     verifiedOriginals.Add(asset.Id, asset);
                     probedStamps[asset.FilePath] = stamp;
@@ -447,7 +455,7 @@ public partial class MainWindow
                     throw new InvalidOperationException("Offline media changed during import.");
                 // Copy latest annotations, not the snapshot taken before probing.
                 var updated = pair.Key.ExpandOfflineInterchange(pair.Value.DurationSeconds,
-                    pair.Value.HasVideo, pair.Value.HasAudio, pair.Value.AudioStreamCount == 1);
+                    pair.Value.HasVideo, pair.Value.HasAudio, pair.Value.AudioStreamCount == 1, pair.Value.AudioChannelCount);
                 appliedReplacements.Add((pair.Key, updated));
                 project.Media[index] = updated;
             }
@@ -456,7 +464,8 @@ public partial class MainWindow
                 var index = project.Media.IndexOf(original);
                 if (index < 0 || original.IsMissing)
                     throw new InvalidOperationException("Verified source changed during import.");
-                var updated = original.WithVerifiedAudioStreamCount(verifiedCounts[original.Id].AudioStreamCount!.Value);
+                var verified = verifiedCounts[original.Id];
+                var updated = original.WithVerifiedAudioStreamCount(verified.AudioStreamCount!.Value, verified.AudioChannelCount);
                 appliedReplacements.Add((original, updated));
                 project.Media[index] = updated;
             }
