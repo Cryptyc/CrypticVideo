@@ -4,13 +4,65 @@ namespace CrypticVideo.Services;
 
 internal static class AutomaticReframePlanning
 {
+    // Position units are fitted preview pixels. FFmpeg uses the width scale
+    // for both axes; native delivery may use independent axis scales. Bound
+    // against both by using the greater relevant scale for each axis.
+    internal sealed record RasterEnvelope(int Width, int Height, int FillWidth, int FillHeight,
+        double ScaleX, double ScaleY)
+    {
+        internal bool Covers(double zoom) =>
+            Math.Floor(FillWidth * zoom) >= Width && Math.Floor(FillHeight * zoom) >= Height;
+
+        internal (double X, double Y) Room(double zoom)
+        {
+            // The FFmpeg zoom filter truncates dimensions. Overlay may
+            // truncate coordinates and align to a two-pixel chroma lattice.
+            // Reserve two output pixels on each side when panning. Centered
+            // Fill remains valid even when there is no surplus raster.
+            double Axis(int fill, int canvas, double scale) =>
+                Math.Max(0, (Math.Floor(fill * zoom) - canvas) / 2 - 2) / scale;
+            return (Axis(FillWidth, Width, ScaleX), Axis(FillHeight, Height, ScaleY));
+        }
+    }
+
+    internal static RasterEnvelope[] RenderEnvelopes(SequenceSettings settings, int sourceWidth, int sourceHeight)
+    {
+        var space = settings.FitWithin(FfmpegMediaService.PreviewWidth, FfmpegMediaService.PreviewHeight);
+        var outputs = ExportProfiles.Resolutions.Select(r => (r.Width, r.Height))
+            .Append((settings.Width, settings.Height))
+            .Prepend((FfmpegMediaService.PreviewWidth, FfmpegMediaService.PreviewHeight));
+        return outputs.Select(o => settings.FitWithin(o.Item1, o.Item2)).Distinct().Select(canvas =>
+        {
+            var fitted = MaskGeometry.FittedRasterSize(CanvasFit.Fill, sourceWidth, sourceHeight,
+                canvas.Width, canvas.Height);
+            double sx = canvas.Width / (double)space.Width;
+            double sy = Math.Max(sx, canvas.Height / (double)space.Height);
+            return new RasterEnvelope(canvas.Width, canvas.Height, fitted.Width, fitted.Height, sx, sy);
+        }).ToArray();
+    }
+
+    internal static string? IncompatibleTransform(TimelineClip clip)
+    {
+        if (clip.Masks.Any(m => m.Application == MaskApplication.CornerPin))
+            return "Auto-reframe is not compatible with corner-pin masks. Use a separate nested sequence.";
+        if (Math.Abs(clip.RotationDegrees) > 1e-6 ||
+            clip.Keyframes.Any(k => k.Property == ClipKeyframeProperty.Rotation))
+            return "Auto-reframe requires no static or animated clip rotation. Remove rotation or use a nested sequence.";
+        if ((clip.VideoFadeIn > 1e-6 || clip.VideoFadeOut > 1e-6) &&
+            (ProfessionalTransitionLibrary.IsSlide(clip.VideoTransition) ||
+             ProfessionalTransitionLibrary.IsZoom(clip.VideoTransition)))
+            return "Auto-reframe cannot certify a slide or zoom transition. Remove the motion transition before reframing.";
+        return null;
+    }
+
     // Positions are in the same fitted preview coordinate space as the
     // existing affine renderer. The caller proposes normalized camera pans;
     // this method supplies linear keys whose entire intervals are safe.
     internal static MaskTrackPoint[] SafePanKeys(IReadOnlyList<MaskTrackPoint> proposed,
         double duration, double baseZoom, IReadOnlyList<ClipKeyframe> zoomKeys,
         double fillWidth, double fillHeight, double canvasWidth, double canvasHeight,
-        int preferredLimit, int availablePairs, CancellationToken token = default)
+        int preferredLimit, int availablePairs, CancellationToken token = default,
+        IReadOnlyList<RasterEnvelope>? renderEnvelopes = null)
     {
         if (!double.IsFinite(duration) || duration <= 0 || proposed.Count < 2 ||
             !double.IsFinite(baseZoom) || !double.IsFinite(fillWidth) || !double.IsFinite(fillHeight) ||
@@ -50,9 +102,14 @@ internal static class AutomaticReframePlanning
             }
             return value;
         }
+        var rasters = renderEnvelopes ?? new[] { new RasterEnvelope((int)Math.Ceiling(canvasWidth),
+            (int)Math.Ceiling(canvasHeight), (int)Math.Floor(fillWidth), (int)Math.Floor(fillHeight), 1, 1) };
+        if (rasters.Count == 0 || rasters.Any(r => r.Width <= 0 || r.Height <= 0 || r.FillWidth <= 0 ||
+            r.FillHeight <= 0 || !double.IsFinite(r.ScaleX) || !double.IsFinite(r.ScaleY) || r.ScaleX <= 0 || r.ScaleY <= 0))
+            throw new InvalidOperationException("Invalid renderer geometry.");
         var minimum = Minimum(0, duration);
         if (!double.IsFinite(minimum) || fillWidth * minimum < canvasWidth - 1e-7 ||
-            fillHeight * minimum < canvasHeight - 1e-7)
+            fillHeight * minimum < canvasHeight - 1e-7 || rasters.Any(r => !r.Covers(minimum)))
             throw new InvalidOperationException("Existing zoom exposes canvas edges even at zero pan. Raise the minimum zoom or remove the zoom animation before auto-reframing.");
 
         // Key slots match project persistence. Preserve authored zoom
@@ -91,9 +148,17 @@ internal static class AutomaticReframePlanning
             token.ThrowIfCancellationRequested();
             bounds[i] = Minimum(clock[i], clock[i + 1]);
         }
-        (double X, double Y) Room(double z) => (
-            Math.Max(0, (fillWidth * z - canvasWidth) / 2 - 1e-7),
-            Math.Max(0, (fillHeight * z - canvasHeight) / 2 - 1e-7));
+        (double X, double Y) Room(double z)
+        {
+            var x = Math.Max(0, (fillWidth * z - canvasWidth) / 2 - 1e-7);
+            var y = Math.Max(0, (fillHeight * z - canvasHeight) / 2 - 1e-7);
+            foreach (var raster in rasters)
+            {
+                var room = raster.Room(z);
+                x = Math.Min(x, room.X); y = Math.Min(y, room.Y);
+            }
+            return (x, y);
+        }
         var result = new MaskTrackPoint[clock.Length];
         for (int i = 0; i < clock.Length; i++)
         {
