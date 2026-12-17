@@ -260,13 +260,7 @@ public partial class MainWindow
                 token.ThrowIfCancellationRequested();
                 var mask = new ClipMask("reframe", CenterX: at.X, CenterY: at.Y);
                 var window = MaskMotionTracker.Window(duration, time, backwards, rate, mask.TrackingSampling);
-                if (window.Count < 2)
-                {
-                    // A stride can leave a few unsampled frames at the end.
-                    if (backwards ? time <= window.Stride / rate.Value : lastTime - time <= window.Stride / rate.Value)
-                        break;
-                    break;
-                }
+                if (window.Count < 2) break;
                 var expected = window.TimeAt(backwards ? 0 : window.Count - 1);
                 double edgeTime = time;
                 bool lost = true;
@@ -294,7 +288,7 @@ public partial class MainWindow
                         edgeTime = edge.Time;
                         at = (edge.X, edge.Y);
                         measured.Add((Math.Min(time, edgeTime), Math.Max(time, edgeTime) + 1 / rate.Value));
-                        confidence.AddRange(contiguous.Select(k => pass.Report.At(k.Time)!.Confidence));
+                        confidence.AddRange(contiguous.Skip(1).Select(k => pass.Report.At(k.Time)!.Confidence));
                         lost = Math.Abs(edgeTime - expected) > .5 / rate.Value;
                     }
                 }
