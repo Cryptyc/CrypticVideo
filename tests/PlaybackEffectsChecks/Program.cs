@@ -266,6 +266,52 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("assisted editing projects speaker and VAD evidence into trimmed clips", () =>
+{
+    var transcript = new SourceTranscript("recording", new[]
+    {
+        new TranscriptPassage("Welcome", 1, 3, "A", Array.Empty<TranscriptWord>()),
+        new TranscriptPassage("Second speaker", 4, 6, "B", Array.Empty<TranscriptWord>()),
+        new TranscriptPassage("Mixed", 7, 9, "A", new[]
+        {
+            new TranscriptWord("Mixed", 7, 8, false, "B"),
+            new TranscriptWord("guess", 8, 9, true, "B")
+        })
+    }, new[] { new TranscriptSpeechRegion(2, 2.5), new TranscriptSpeechRegion(5, 6) },
+        AnalyzedThroughSeconds: 10);
+    var passages = AssistedEditPlanning.Passages(transcript, 2, 6, "Welcome", "A");
+    Expect(passages.Length == 1, "speaker/query not applied");
+    Near(passages[0].Start, 0, "trimmed passage start");
+    Near(passages[0].End, 1, "trimmed passage end");
+    var speaker = AssistedEditPlanning.Passages(transcript, 2, 7, "", "B");
+    Expect(speaker.Length == 2, "mixed speaker or estimated word handling");
+    Near(speaker[1].End, 6, "estimated word included");
+    var speech = SmartEditingService.Merge(AssistedEditPlanning.Speech(transcript, 2, 6), 6, 25);
+    Expect(speech.Length == 3, "VAD must preserve transcript evidence");
+    bool rejected = false;
+    try { AssistedEditPlanning.Speech(transcript with { AnalyzedThroughSeconds = 5 }, 2, 6); }
+    catch (InvalidOperationException) { rejected = true; }
+    Expect(rejected, "incomplete speech analysis accepted");
+});
+
+Check("assisted footage ranks non-overlapping source-local samples", () =>
+{
+    var asset = new MediaAsset();
+    var hits = new[]
+    {
+        new IntelligentMediaSearch.Hit(asset, 1, "visual", "out of clip", 10),
+        new IntelligentMediaSearch.Hit(asset, 5, "visual", "best", 2),
+        new IntelligentMediaSearch.Hit(asset, 5.1, "visual", "duplicate", 1),
+        new IntelligentMediaSearch.Hit(asset, 8, "visual", "another", .5),
+        new IntelligentMediaSearch.Hit(asset, 9, "audio", "wrong kind", 5)
+    };
+    var ranges = AssistedEditPlanning.Footage(hits, 4, 6, 2, 10);
+    Expect(ranges.Length == 2 && ranges[0].Label.Contains("best"), "rank or overlap incorrect");
+    Near(ranges[0].Start, 0, "first source-local start");
+    Near(ranges[1].Start, 3, "second source-local start");
+    Expect(AssistedEditPlanning.Footage(hits, 4, 6, 2, 1).Length == 1, "limit ignored");
+});
+
 Check("persistent derived cache reuse, corruption, source identity and shared disk budget", () =>
     CrypticVideo.Tests.PersistentCacheChecks.RunAsync().GetAwaiter().GetResult());
 
