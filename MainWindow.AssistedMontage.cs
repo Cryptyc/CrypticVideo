@@ -100,7 +100,7 @@ public partial class MainWindow
                     var token = cancellation.Token;
                     (string Key, float[] Vector)? embedding = null;
                     if (useModel) embedding = await IntelligentMediaSearch.EmbedAsync(config.Python, config.Visual, q, token);
-                    var hits = await IntelligentMediaSearch.SearchAsync(assets, q, "visual", embedding, token, perAssetLimit: 12);
+                    var hits = await IntelligentMediaSearch.SearchAsync(assets, q, "visual", embedding, token, perAssetLimit: 12, shotSeconds: seconds);
                     return AssistedMontageService.Plan(hits, settings.FrameRate.Value, seconds, 100, maximum);
                 }, cancellation.Token);
                 cancellation.Token.ThrowIfCancellationRequested();
