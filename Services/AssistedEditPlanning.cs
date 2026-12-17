@@ -1,0 +1,92 @@
+using CrypticVideo.Models;
+
+namespace CrypticVideo.Services;
+
+/// <summary>Advisory, source-relative plans. No analysis mutates the project.</summary>
+internal static class AssistedEditPlanning
+{
+    internal static SmartEditRange[] Passages(SourceTranscript transcript, double sourceIn,
+        double duration, string query, string speaker)
+    {
+        ValidateWindow(sourceIn, duration);
+        query = query.Trim();
+        speaker = speaker.Trim();
+        var output = new List<SmartEditRange>();
+        foreach (var passage in transcript.Passages)
+        {
+            if (speaker.Length == 0 || string.Equals(passage.Speaker, speaker, StringComparison.OrdinalIgnoreCase))
+            {
+                if (query.Length == 0 || IntelligentMediaSearch.TextScore(passage.Text, query) > 0)
+                    Add(passage.Start, passage.End, Label(passage.Speaker, passage.Text));
+            }
+            else
+            {
+                // Mixed-speaker passages: only explicit aligned word intervals are usable.
+                foreach (var word in passage.Words)
+                    if (!word.Estimated && string.Equals(word.Speaker, speaker, StringComparison.OrdinalIgnoreCase) &&
+                        (query.Length == 0 || IntelligentMediaSearch.TextScore(passage.Text, query) > 0))
+                        Add(word.Start, word.End, Label(word.Speaker, word.Text));
+            }
+        }
+        return output.OrderBy(x => x.Start).ThenBy(x => x.End).ToArray();
+
+        void Add(double start, double end, string label)
+        {
+            var range = Clip(start, end, sourceIn, duration, label);
+            if (range is not null) output.Add(range);
+        }
+    }
+
+    internal static SmartEditRange[] Speech(SourceTranscript transcript, double sourceIn, double duration)
+    {
+        ValidateWindow(sourceIn, duration);
+        if (transcript.SpeechRegions is not { } speech ||
+            transcript.AnalyzedThroughSeconds is not double through ||
+            !double.IsFinite(through) || through + 1e-7 < sourceIn + duration)
+            throw new InvalidOperationException("Complete voice activity analysis is required for this clip. Use Professional Transcript Editing > Aligned speech analysis.");
+        // Preserve transcript evidence even when VAD misses a quiet word.
+        return speech.Select(x => Clip(x.Start, x.End, sourceIn, duration, "Voice activity"))
+            .Concat(transcript.Passages.Select(x => Clip(x.Start, x.End, sourceIn, duration, "Transcript speech")))
+            .OfType<SmartEditRange>().OrderBy(x => x.Start).ToArray();
+    }
+
+    internal static SmartEditRange[] Footage(IEnumerable<IntelligentMediaSearch.Hit> hits,
+        double sourceIn, double duration, double seconds, int limit)
+    {
+        ValidateWindow(sourceIn, duration);
+        if (!double.IsFinite(seconds) || seconds < .25 || seconds > 30 || limit is < 1 or > 100)
+            throw new ArgumentException("Invalid footage selection limits.");
+        var result = new List<SmartEditRange>();
+        foreach (var hit in hits.Where(h => h.Kind == "visual" && h.Time is double t &&
+                     double.IsFinite(t) && t >= sourceIn && t < sourceIn + duration &&
+                     double.IsFinite(h.Score) && h.Score > 0)
+                     .OrderByDescending(h => h.Score).ThenBy(h => h.Time))
+        {
+            var time = hit.Time!.Value;
+            var range = Clip(time - seconds / 2, time + seconds / 2, sourceIn, duration,
+                $"Visual match ({hit.Score:0.00}): {hit.Text}");
+            if (range is null || result.Any(r => r.Start < range.End && range.Start < r.End)) continue;
+            result.Add(range);
+            if (result.Count == limit) break;
+        }
+        return result.OrderBy(x => x.Start).ToArray();
+    }
+
+    private static string Label(string speaker, string text) =>
+        (string.IsNullOrWhiteSpace(speaker) ? "" : "[" + speaker + "] ") + text.Replace('\r', ' ').Replace('\n', ' ');
+
+    private static void ValidateWindow(double sourceIn, double duration)
+    {
+        if (!double.IsFinite(sourceIn) || sourceIn < 0 || !double.IsFinite(duration) ||
+            duration <= 0 || duration > 14400 || !double.IsFinite(sourceIn + duration))
+            throw new ArgumentException("Invalid source window.");
+    }
+
+    private static SmartEditRange? Clip(double start, double end, double sourceIn, double duration, string label)
+    {
+        if (!double.IsFinite(start) || !double.IsFinite(end) || end <= start) return null;
+        var from = Math.Max(0, start - sourceIn);
+        var to = Math.Min(duration, end - sourceIn);
+        return to > from ? new(from, to, label) : null;
+    }
+}
