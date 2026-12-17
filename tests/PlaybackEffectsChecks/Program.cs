@@ -2694,6 +2694,31 @@ Check("six-channel VST3 delay preserves timing and bounded degraded recovery is 
     Expect(rejected, "oversized recovery gap accepted");
 });
 
+Check("surround live control topology tracks layouts and accepts parameter-only edits", () =>
+{
+    var effect = new Vst3EffectInstance("bed", "fake.vst3", new string('0', 32), "bed");
+    var clip = new RenderClip("native", "fixture.wav", 0, 0, 1, 0,
+        new ClipEffects(), true, true, "", Array.Empty<ClipKeyframe>(),
+        VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0,
+        ClipId: "bed-clip", Vst3Effects: new[] { effect }, SourceAudioLayout: "5.1");
+    var strip = new AudioTrackSettings(Routing: new TrackAudioRouting(MasterSpeaker: MixerSpeakerPosition.Source51));
+    var seq = new RenderSequence(new[] { clip }, 1, SequenceSettings.Default, new[] { strip },
+        new MasterAudioSettings(LimiterEnabled: false));
+    var controls = Vst3LiveControls.TryCreate(seq, true)!;
+    var changed = seq with { Clips = new[] { clip with { Vst3Effects = new[] {
+        effect with { Parameters = new[] { new Vst3ParameterSetting(1, .5) } } } } } };
+    var next = Vst3LiveControls.TryCreate(changed, true)!;
+    Expect(controls is not null && next is not null && controls.CompatibleWith(next), "surround parameter edit required graph replacement");
+    controls.Publish(next);
+    Expect(controls.Chain(Vst3LiveControls.ClipKey(clip))![0].Parameters![0].Value == .5, "live parameter not published");
+    Expect(!controls.CompatibleWith(Vst3LiveControls.TryCreate(seq)!),
+        "stereo controls accepted for a surround session");
+    Expect(AudioGraphAdmission.Estimate(seq, null, true, true, true) > AudioGraphAdmission.Estimate(seq, null, true, true),
+        "surround graph had no extra admission cost");
+    Expect(Vst3StreamingProtocol.BytesPerFrame(6) == 24 && Vst3StreamingProtocol.SurroundMagic != Vst3StreamingProtocol.Magic,
+        "surround wire format did not distinguish frame width");
+});
+
 Check("native bed layout propagates through sends and nested submix buses", () =>
 {
     var bank = new MixerBusBank().Set("Dialogue", new MixerBusSettings(OutputBusId: "Music"));

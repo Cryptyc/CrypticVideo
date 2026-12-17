@@ -134,7 +134,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             throw new ArgumentException("5.1 inserts require streaming or prepared audio.", nameof(sequence));
         if (exportReference && (streamVst3 || Vst3AudioPreparation.HasEffects(sequence)))
             throw new ArgumentException("Export-reference monitoring requires prepared VST3 stems.", nameof(sequence));
-        if (exportReference && (endAt.HasValue || !AudioReferencePolicy.CanRender(sequence)))
+        if (exportReference && (endAt.HasValue || !AudioReferencePolicy.CanRender(sequence, surround)))
             throw new InvalidOperationException("Full export-reference monitoring exceeds its bounded graph limit or is a trim loop. Use ordinary preview.");
         var realtimeMix = exportReference || surround || endAt.HasValue || streamVst3 ? null : RealtimeAudioMix.TryCreate(sequence);
         if (realtimeMix is not null && !AudioGraphAdmission.Shared.CanFitPrimary(

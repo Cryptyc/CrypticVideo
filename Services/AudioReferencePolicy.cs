@@ -20,24 +20,25 @@ internal static class AudioReferencePolicy
             ",atrim=end_sample=" + frames + ",asetpts=PTS-STARTPTS[aout]";
     }
 
-    internal static bool CanRender(RenderSequence sequence)
+    internal static bool CanRender(RenderSequence sequence, bool surround = false)
     {
         var audio = TimelinePreviewGraph.ForAudio(sequence);
         if (TimelineNestedGraph.LeafInputs(audio).Count > MaxInputs) return false;
-        double seconds = 0;
-        bool Visit(RenderSequence current, int depth)
+        double delayBytes = 0;
+        bool Visit(RenderSequence current, int depth, bool bed)
         {
             if (depth > 4) return false;
             foreach (var clip in current.Clips)
             {
                 if (!double.IsFinite(clip.Start) || clip.Start < 0) return false;
-                seconds += clip.Start;
-                // Worst-case double stereo plus six-channel final graph margin.
-                if (seconds * 48000 * 32 > MaxEstimatedDelayBytes) return false;
-                if (clip.NestedSequence is { } child && !Visit(child, depth + 1)) return false;
+                var native = bed && NativeSurroundRouting.IsTrack(current, clip.TrackIndex);
+                // Double samples plus a factor of two for filter buffering.
+                delayBytes += clip.Start * 48000 * (native ? 96 : 32);
+                if (delayBytes > MaxEstimatedDelayBytes) return false;
+                if (clip.NestedSequence is { } child && !Visit(child, depth + 1, native)) return false;
             }
             return true;
         }
-        return Visit(audio, 0);
+        return Visit(audio, 0, surround);
     }
 }

@@ -35,8 +35,8 @@ internal static class AudioStreamingIntegration
     private static void Check(bool value, string message)
     { if (!value) throw new InvalidOperationException(message); }
 
-    private static BufferedWaveProvider Buffer() =>
-        new(new WaveFormat(Rate, 16, 2))
+    private static BufferedWaveProvider Buffer(int channels = 2) =>
+        new(channels == 6 ? new WaveFormatExtensible(Rate, 16, 6) : new WaveFormat(Rate, 16, 2))
         { BufferDuration = TimeSpan.FromSeconds(4), ReadFully = false };
     private static TaskCompletionSource<bool> Ready() =>
         new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -44,14 +44,15 @@ internal static class AudioStreamingIntegration
     private static async Task<byte[]> DrainAsync(BufferedWaveProvider pcm, Task producer,
         int frames, CancellationToken token)
     {
-        var data = new byte[checked(frames * 4)];
+        var frameBytes = pcm.WaveFormat.BlockAlign;
+        var data = new byte[checked(frames * frameBytes)];
         var offset = 0;
         while (offset < data.Length)
         {
             token.ThrowIfCancellationRequested();
             if (producer.IsFaulted || producer.IsCanceled) await producer;
             var take = Math.Min(data.Length - offset, pcm.BufferedBytes);
-            take -= take % 4;
+            take -= take % frameBytes;
             if (take > 0) offset += pcm.Read(data, offset, take);
             else if (producer.IsCompleted)
                 throw new EndOfStreamException("Audio producer ended before its scheduled length.");
@@ -177,12 +178,94 @@ internal static class AudioStreamingIntegration
         finally { File.Delete(path); Directory.Delete(root, true); }
     }
 
+    private static async Task CheckPersistentSurroundAsync(string stereoPath, CancellationToken token)
+    {
+        var path = Path.Combine(Path.GetTempPath(), "cryptic-stream51-" + Guid.NewGuid().ToString("N") + ".wav");
+        var root = Path.Combine(Path.GetTempPath(), "cryptic-stream51-stems-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            using (var file = File.Create(path))
+            {
+                Vst3PcmWave.WriteHeader(file, Rate, 6);
+                var bytes = new byte[Rate * 24];
+                for (var c = 0; c < 6; c++)
+                    BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan((100 + c * 200) * 24 + c * 4, 4), .05f * (c + 1));
+                file.Write(bytes);
+            }
+            Vst3EffectInstance[] Chain(string id) => new[] { new Vst3EffectInstance(id, "fake.vst3", new string('0', 32), id) };
+            var halfDb = 20 * Math.Log10(.5);
+            var native = Clip(path, 0, "bed-clip") with { Duration = 1, SourceAudioLayout = "5.1", Vst3Effects = Chain("bed-clip") };
+            var stereo = Clip(stereoPath, 0, "stereo-clip") with { TrackIndex = 4, SourceAudioLayout = "stereo", Vst3Effects = Chain("stereo-clip") };
+            var child = Sequence(new[] { native, stereo }, 1);
+            var strips = child.AudioTracks!.ToArray();
+            strips[3] = new AudioTrackSettings(Routing: new TrackAudioRouting(OutputBusId: "Dialogue",
+                MasterSpeaker: MixerSpeakerPosition.Source51, SendEnabled: true, SendBusId: "Auxiliary", SendGainDb: halfDb),
+                Vst3Effects: Chain("bed-track"));
+            strips[4] = new AudioTrackSettings(Routing: new TrackAudioRouting(OutputBusId: "Dialogue",
+                MasterSpeaker: MixerSpeakerPosition.SurroundStereo));
+            var bank = new MixerBusBank().Set("Dialogue", new MixerBusSettings(OutputBusId: "Music", GainDb: halfDb,
+                Vst3Effects: Chain("bed-bus"))).Set("Music", new MixerBusSettings(Vst3Effects: Chain("bed-downstream")));
+            child = child with { AudioTracks = strips,
+                MasterAudio = new MasterAudioSettings(LimiterEnabled: false, Buses: bank, Vst3Effects: Chain("bed-child-master")) };
+            var parentClip = Clip(path, 0, "nested-bed") with { Duration = 1, NestedSequence = child };
+            var parent = Sequence(new[] { parentClip }, 1);
+            var parentStrips = parent.AudioTracks!.ToArray();
+            parentStrips[3] = new AudioTrackSettings(Routing: new TrackAudioRouting(MasterSpeaker: MixerSpeakerPosition.Source51));
+            parent = parent with { AudioTracks = parentStrips,
+                MasterAudio = new MasterAudioSettings(LimiterEnabled: false, Vst3Effects: Chain("bed-master")) };
+            var opened = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
+            int disposed = 0;
+            var pcm = Buffer(6); var ready = Ready();
+            var producer = Vst3RealtimePreview.ProduceAsync(parent, 0, 1, pcm, ready, token,
+                surround: true, layoutFactory: (chain, _, channels, _) =>
+                {
+                    Check(opened.TryAdd(chain.Single().Id, channels), "native chain opened more than once");
+                    return Task.FromResult<IVst3StreamingSession>(new VariableDelay(() => Interlocked.Increment(ref disposed), channels));
+                });
+            var result = await DrainAsync(pcm, producer, Rate, token);
+            Check(await ready.Task && opened.Count == 7 && disposed == 7, "surround sessions not primed or retired");
+            Check(opened["stereo-clip"] == 2 && opened.Where(x => x.Key != "stereo-clip").All(x => x.Value == 6),
+                "native/stereo stage layout negotiation differs");
+            for (var i = 0; i < Rate; i++)
+                for (var c = 0; c < 6; c++)
+                {
+                    var expected = i == 100 + c * 200 ? .05 * (c + 1) : 0;
+                    if (i == Impulse && c == 4) expected += .125;
+                    if (i == Impulse && c == 5) expected += .0625;
+                    var actual = BinaryPrimitives.ReadInt16LittleEndian(result.AsSpan(i * 12 + c * 2, 2));
+                    Check(Math.Abs(actual - expected * 32768) <= 3, "surround stream moved or mixed channel " + c + " at " + i);
+                }
+
+            // Same topology without fake inserts goes through actual FFmpeg
+            // routing and stem export, including the native promoted bus taps.
+            var cleanChild = child with
+            {
+                Clips = child.Clips.Select(c => c with { Vst3Effects = null }).ToArray(),
+                AudioTracks = strips.Select(x => x with { Vst3Effects = null }).ToArray(),
+                MasterAudio = child.MasterAudio! with { Vst3Effects = null, Buses = bank.WithoutPlugins() }
+            };
+            var output = await AudioStemExportService.ExportAsync(cleanChild, root, false, true,
+                AudioDeliveryLayout.Surround51, null, token);
+            using var master = new WaveFileReader(Path.Combine(output, "00-master.wav"));
+            Check(master.WaveFormat.Channels == 6 && master.Length == Rate * 18, "native bus mix export layout differs");
+            foreach (var id in new[] { "Dialogue", "Music", "Auxiliary" })
+            {
+                var file = Directory.GetFiles(output, "bus-*.wav").Single(f =>
+                    Path.GetFileNameWithoutExtension(f).EndsWith("-" + id, StringComparison.OrdinalIgnoreCase));
+                using var wave = new WaveFileReader(file);
+                Check(wave.WaveFormat.Channels == 6 && wave.Length == Rate * 18, "promoted bus lost six-channel stem: " + id);
+            }
+        }
+        finally { File.Delete(path); Directory.Delete(root, true); }
+    }
+
     public static async Task RunAsync()
     {
         var path = Fixture();
         try
         {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(180));
             var token = timeout.Token;
             // Five edits force a 60 s window boundary; the fourth impulse
             // falls AFTER the boundary although its clip starts before it.
@@ -199,6 +282,7 @@ internal static class AudioStreamingIntegration
             await CheckFullReferenceAsync(path, token);
             await CheckRestorationPreparationAsync(path, token);
             await CheckNative51Async(token);
+            await CheckPersistentSurroundAsync(path, token);
 
             var effect = new Vst3EffectInstance("variable", "fake.vst3", new string('0', 32), "variable");
             var sequence = Sequence(new[] { Clip(path, 0, "dynamic") with
@@ -295,9 +379,10 @@ internal static class AudioStreamingIntegration
         finally { File.Delete(path); }
     }
 
-    private sealed class VariableDelay(Action disposed) : IVst3StreamingSession
+    private sealed class VariableDelay(Action disposed, int channels = 2) : IVst3StreamingSession
     {
-        private readonly byte[] _history = new byte[512 * 8];
+        private readonly byte[] _history = new byte[512 * channels * 4];
+        public int Channels => channels;
         private long _processed;
         private int _blocks;
         public int Latency { get; private set; } = 128;
@@ -307,11 +392,12 @@ internal static class AudioStreamingIntegration
             if (++_blocks == 6) Latency = 192;
             if (_blocks == 12) Latency = 128;
             var output = new byte[input.Length];
-            for (var i = 0; i < input.Length / 8; i++, _processed++)
+            var bytes = channels * 4;
+            for (var i = 0; i < input.Length / bytes; i++, _processed++)
             {
-                System.Buffer.BlockCopy(input, i * 8, _history, (int)(_processed % 512) * 8, 8);
+                System.Buffer.BlockCopy(input, i * bytes, _history, (int)(_processed % 512) * bytes, bytes);
                 if (_processed >= Latency)
-                    System.Buffer.BlockCopy(_history, (int)((_processed - Latency) % 512) * 8, output, i * 8, 8);
+                    System.Buffer.BlockCopy(_history, (int)((_processed - Latency) % 512) * bytes, output, i * bytes, bytes);
             }
             return Task.FromResult(output);
         }
