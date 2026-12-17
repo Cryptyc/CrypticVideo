@@ -85,7 +85,8 @@ public partial class MainWindow
         var speech=new Button{Content="Suggest neural speech cut"};
         var footage=new Button{Content="Find matching footage"};
         var reframe=new Button{Content="Track and reframe source clip"};
-        foreach(var button in new[]{useTranscript,speech,footage,reframe}) assistedRow.Children.Add(button);
+        var autoReframe=new Button{Content="Detect subject and reframe"};
+        foreach(var button in new[]{useTranscript,speech,footage,reframe,autoReframe}) assistedRow.Children.Add(button);
         root.Children.Add(assistedRow);
         var speaker=new TextBox{Watermark="Speaker label (exact, optional)"};
         var semantic=new CheckBox{Content="Use configured local CLIP model for footage",IsChecked=true};
@@ -223,7 +224,7 @@ public partial class MainWindow
             import.IsEnabled=false;transcribe.IsEnabled=false;
             scenes.IsEnabled=false;silence.IsEnabled=false;
             autoCut.IsEnabled=false;
-            useTranscript.IsEnabled=speech.IsEnabled=footage.IsEnabled=reframe.IsEnabled=create.IsEnabled=false;
+            useTranscript.IsEnabled=speech.IsEnabled=footage.IsEnabled=reframe.IsEnabled=autoReframe.IsEnabled=create.IsEnabled=false;
             current.Clear(); list.Children.Clear();
             abort.IsEnabled=true;busy.IsVisible=true;
             using var cancel=new CancellationTokenSource();
@@ -255,7 +256,7 @@ public partial class MainWindow
                 import.IsEnabled=true;transcribe.IsEnabled=true;
                 scenes.IsEnabled=true;silence.IsEnabled=true;
                 autoCut.IsEnabled=true;
-                useTranscript.IsEnabled=speech.IsEnabled=footage.IsEnabled=reframe.IsEnabled=true;
+                useTranscript.IsEnabled=speech.IsEnabled=footage.IsEnabled=reframe.IsEnabled=autoReframe.IsEnabled=true;
                 abort.IsEnabled=false;busy.IsVisible=false;
             }
         }
@@ -310,6 +311,13 @@ public partial class MainWindow
             { status.Text="Select the original video clip before reframing."; return; }
             window.Close();
             await AutoReframeSelectedClipAsync();
+        };
+        autoReframe.Click+=async(_,_) =>
+        {
+            if(busyFlag || picking || Stale() || SelectedClip()?.Id!=sourceId)
+            { status.Text="Select the original video clip before reframing."; return; }
+            window.Close();
+            await AutoReframeSelectedClipAsync(automaticSubject:true);
         };
         silence.Click+=async(_,_)=>await AnalyzeAsync(token=>
         {
