@@ -20,9 +20,23 @@ public sealed class MediaAsset
     public string Kind => Path.GetExtension(FilePath).ToUpperInvariant().TrimStart('.');
     public bool IsStillImage => GraphicOverlayService.IsImageFile(FilePath);
     public bool IsMissing => !File.Exists(FilePath);
-    public double DurationSeconds { get; init; }
-    public bool HasVideo { get; init; }
-    public bool HasAudio { get; init; }
+    private double _durationSeconds;
+    private bool _hasVideo, _hasAudio;
+    public double DurationSeconds { get => _durationSeconds; init => _durationSeconds = value; }
+    public bool HasVideo { get => _hasVideo; init => _hasVideo = value; }
+    public bool HasAudio { get => _hasAudio; init => _hasAudio = value; }
+
+    // Preserve the asset's stable identity and all user annotations when an
+    // offline interchange reference needs a wider range or another stream.
+    internal MediaAsset ExpandOfflineInterchange(double duration, bool video, bool audio)
+    {
+        if (!IsMissing) throw new InvalidOperationException("Cannot expand an online media asset.");
+        var copy = (MediaAsset)MemberwiseClone();
+        copy._durationSeconds = Math.Max(DurationSeconds, duration);
+        copy._hasVideo = HasVideo || video;
+        copy._hasAudio = HasAudio || audio;
+        return copy;
+    }
     public int Width { get; init; }
     public int Height { get; init; }
     public double FramesPerSecond { get; init; }

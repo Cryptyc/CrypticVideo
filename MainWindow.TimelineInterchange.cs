@@ -167,146 +167,201 @@ public partial class MainWindow
     private async Task ImportTimelineFileAsync(string path)
     {
         await _importGate.WaitAsync();
-        // The shared media library must not retain partially imported
-        // source placeholders if parsing, probing or sequence building fails.
-        // Track IDs instead of collection positions so unrelated edits are
-        // never rolled back accidentally.
-        var existingMedia = _project.Media.Select(m => m.Id)
-            .ToHashSet(StringComparer.Ordinal);
-        var existingSequences = _project.Sequences.Select(s => s.Id)
-            .ToHashSet(StringComparer.Ordinal);
-        var activeSequenceId = _project.ActiveSequenceId;
-        var committed = false;
+        var project = _project;
+        var pendingMedia = new List<MediaAsset>();
+        var replacements = new Dictionary<MediaAsset, MediaAsset>();
+        var reused = new HashSet<MediaAsset>();
+        var addedMedia = new List<MediaAsset>();
+        var appliedReplacements = new List<(MediaAsset Old, MediaAsset New)>();
+        var addedSequences = new List<EditorSequence>();
+        string? restoreActive = null;
+        bool committed = false;
         try
         {
             CommitEdit();
+            var fallback = project.SequenceSettings;
             if (new FileInfo(path).Length > 64L * 1024 * 1024)
-            {
-                SetStatus("Timeline import failed: interchange file is larger than 64 MB.");
-                return;
-            }
+                throw new InvalidDataException("Interchange file is larger than 64 MB.");
             SetStatus($"Reading {Path.GetFileName(path)}…");
             var extension = Path.GetExtension(path).ToLowerInvariant();
-            var text = extension == ".aaf" ? await AafInterchangeBridge.ImportAsync(path) :
+            var content = extension == ".aaf" ? await AafInterchangeBridge.ImportAsync(path) :
                 await File.ReadAllTextAsync(path);
+            if (_closing || !ReferenceEquals(_project, project)) return;
             var directory = Path.GetDirectoryName(Path.GetFullPath(path));
-            var plan = extension switch
+            IReadOnlyList<TimelineInterchangeService.ImportPlan> plans = extension switch
             {
-                ".otio" or ".aaf" => TimelineInterchangeService.ParseOtio(text, directory),
-                ".xml" or ".xmeml" => TimelineInterchangeService.ParseFcp7Xml(
-                    text, directory, _project.SequenceSettings),
-                ".fcpxml" => TimelineInterchangeService.ParseFcpxml(text, directory, _project.SequenceSettings),
-                ".edl" => TimelineInterchangeService.ParseEdl(
-                    text, directory, _project.SequenceSettings),
-                _ => throw new InvalidDataException(
-                    "Unsupported timeline format. Choose .otio, .xml/.xmeml, .fcpxml, .aaf or .edl.")
+                ".otio" or ".aaf" => TimelineInterchangeService.ParseOtioCompositions(content, directory,
+                    preserveAafOffline: extension == ".aaf", sourceDocument: Path.GetFullPath(path)),
+                ".xml" or ".xmeml" => new[] { TimelineInterchangeService.ParseFcp7Xml(content, directory, fallback) },
+                ".fcpxml" => new[] { TimelineInterchangeService.ParseFcpxml(content, directory, fallback) },
+                ".edl" => new[] { TimelineInterchangeService.ParseEdl(content, directory, fallback) },
+                _ => throw new InvalidDataException("Unsupported timeline format.")
             };
-            var warnings = new List<string>(plan.Warnings);
-            if (extension == ".aaf") warnings.Add("AAF was converted through OTIO. Verify referenced media, source ranges and omitted audio/video effects.");
-
-            // Reuse media already in the project; probe new files; keep
-            // offline files as missing media that can be relinked later.
+            var warnings = plans.SelectMany(p => p.Warnings).ToList();
+            if (extension == ".aaf") warnings.Add("AAF was converted through OTIO. Verify media, source ranges and omitted effects.");
             var media = new Dictionary<string, MediaAsset>(StringComparer.OrdinalIgnoreCase);
-            var probed = 0;
-            var offline = 0;
-            var unusable = 0;
-            foreach (var need in TimelineInterchangeService.MediaNeeds(plan))
+            var needs = plans.SelectMany(TimelineInterchangeService.MediaNeeds)
+                .GroupBy(n => n.Path, StringComparer.OrdinalIgnoreCase)
+                .Select(g => new TimelineInterchangeService.MediaNeed(g.Key,
+                    g.Any(n => n.OnVideo), g.Any(n => n.OnAudio), g.Max(n => n.RequiredSeconds),
+                    g.Select(n => n.SourceTimecodeSeconds).Distinct().Count() == 1
+                        ? g.First().SourceTimecodeSeconds : null,
+                    g.Select(n => n.OfflineIdentity).FirstOrDefault(i => i is not null)))
+                .ToArray();
+            var rate = plans[0].FrameRate ?? fallback.FrameRate;
+            int probed = 0, offline = 0;
+            foreach (var need in needs)
             {
-                if (_closing) return;
-                var existing = _project.Media.FirstOrDefault(asset =>
-                    SameFile(asset.FilePath, need.Path) ||
-                    SameFile(asset.OriginalFilePath, need.Path));
+                if (_closing || !ReferenceEquals(_project, project)) return;
+                var matching = project.Media.Where(a => SameFile(a.FilePath, need.Path) ||
+                    SameFile(a.OriginalFilePath, need.Path)).ToArray();
+                var existing = matching.FirstOrDefault(a => !a.IsMissing &&
+                    TimelineInterchangeService.CoversMediaNeed(a, need, rate));
                 if (existing is not null)
                 {
+                    reused.Add(existing);
                     media[need.Path] = existing;
                     continue;
                 }
-                if (File.Exists(need.Path))
+                // Don't silently choose a different recording if an online
+                // exact-path match has inadequate source length or streams.
+                if (matching.Any(a => !a.IsMissing))
+                    throw new InvalidDataException($"Existing media cannot cover the imported edits: {need.Path}. Relink or repair the source first.");
+                var oldOffline = matching.FirstOrDefault();
+                if (matching.Length > 1)
+                    throw new InvalidDataException($"Multiple existing offline assets match {need.Path}; resolve the duplicate media first.");
+                if (need.OfflineIdentity is null && File.Exists(need.Path))
                 {
                     if (!AcceptedMediaExtensions.Contains(Path.GetExtension(need.Path)))
-                    {
-                        unusable++;
-                        continue;
-                    }
-                    try
-                    {
-                        SetStatus($"Importing {Path.GetFileName(need.Path)}…");
-                        var asset = await FfmpegMediaService.ProbeAsync(need.Path);
-                        if (_closing) return;
-                        asset.BinId = SelectedImportBinId();
-                        _project.AddImportedMedia(asset);
-                        media[need.Path] = asset;
-                        probed++;
-                    }
-                    catch (Exception ex)
-                    {
-                        unusable++;
-                        DiagnosticsLog.Write($"Timeline import could not probe {need.Path}: {ex.Message}");
-                    }
+                        throw new InvalidDataException($"Unsupported media type: {need.Path}");
+                    SetStatus($"Importing {Path.GetFileName(need.Path)}…");
+                    var asset = await FfmpegMediaService.ProbeAsync(need.Path);
+                    if (_closing || !ReferenceEquals(_project, project)) return;
+                    if (!TimelineInterchangeService.CoversMediaNeed(asset, need, rate))
+                        throw new InvalidDataException($"Media does not cover the imported edits: {need.Path}");
+                    // If an existing offline asset is now online, use it only
+                    // if its original metadata was sufficient. Otherwise the
+                    // user must relink it through the existing relink workflow.
+                    if (oldOffline is not null)
+                        throw new InvalidDataException($"Existing offline reference is now available: {need.Path}. Relink it in the Media panel before importing.");
+                    asset.BinId = SelectedImportBinId();
+                    pendingMedia.Add(asset);
+                    media[need.Path] = asset;
+                    probed++;
                     continue;
                 }
-                var conform = TimelineInterchangeService.FindConformCandidate(need, _project.Media,
-                    plan.FrameRate ?? _project.SequenceSettings.FrameRate, out var ambiguous);
+                if (oldOffline is not null)
+                {
+                    reused.Add(oldOffline);
+                    var expanded = oldOffline.ExpandOfflineInterchange(Math.Max(1, need.RequiredSeconds), need.OnVideo, need.OnAudio);
+                    replacements.Add(oldOffline, expanded);
+                    media[need.Path] = expanded;
+                    offline++;
+                    continue;
+                }
+                bool ambiguous = false;
+                var conform = need.OfflineIdentity is null
+                    ? TimelineInterchangeService.FindConformCandidate(need, project.Media, rate, out ambiguous)
+                    : null;
                 if (conform is not null)
                 {
+                    reused.Add(conform);
                     media[need.Path] = conform;
-                    warnings.Add($"Conformed {Path.GetFileName(need.Path)} to {conform.FilePath} by matching filename, timecode, streams and duration.");
+                    warnings.Add($"Conformed {Path.GetFileName(need.Path)} to {conform.FilePath} by filename, timecode, streams and duration.");
                     continue;
                 }
-                if (ambiguous) warnings.Add($"Ambiguous conform for {need.Path}; kept offline for manual relinking.");
+                if (ambiguous) warnings.Add($"Ambiguous conform for {need.Path}; kept offline.");
                 var placeholder = new MediaAsset
                 {
-                    FilePath = need.Path,
-                    DurationSeconds = Math.Max(1, need.RequiredSeconds),
-                    HasVideo = need.OnVideo,
-                    HasAudio = need.OnAudio,
-                    BinId = SelectedImportBinId()
+                    FilePath = need.Path, DurationSeconds = Math.Max(1, need.RequiredSeconds),
+                    HasVideo = need.OnVideo, HasAudio = need.OnAudio,
+                    BinId = SelectedImportBinId(), Notes = need.OfflineIdentity ?? "",
+                    SourceTimecode = need.SourceTimecodeSeconds is > 0
+                        ? SequenceTimecode.FormatFrame(SequenceTimecode.FrameAt(need.SourceTimecodeSeconds.Value, rate),
+                            fallback with { FrameRate = rate, DropFrame = false }) : "",
+                    NominalFramesPerSecond = rate.Value
                 };
-                _project.Media.Add(placeholder);
+                pendingMedia.Add(placeholder);
                 media[need.Path] = placeholder;
                 offline++;
             }
-            if (unusable > 0)
-                warnings.Add($"{unusable} referenced file(s) are not supported media and were skipped.");
-            if (offline > 0)
-                warnings.Add($"{offline} referenced file(s) were not found and were added as " +
-                    "missing media — relink them in the Media panel.");
-
-            var sequence = TimelineInterchangeService.BuildSequences(_project, plan, media,
-                _project.SequenceSettings, warnings);
+            if (_closing || !ReferenceEquals(_project, project)) return;
+            // After the last await, verify that reused references are still
+            // current. Build into an isolated project, never the live project.
+            if (reused.Any(a => !project.Media.Any(m => ReferenceEquals(m, a))))
+                throw new InvalidOperationException("Media changed during import; retry against the current project.");
+            var staging = new EditorProject();
+            var initial = staging.ActiveSequence;
+            var roots = new List<EditorSequence>();
+            foreach (var plan in plans)
+                roots.Add(TimelineInterchangeService.BuildSequences(staging, plan, media, fallback, warnings));
+            var newSequences = staging.Sequences.Where(s => !ReferenceEquals(s, initial)).ToArray();
+            if (project.Sequences.Count + newSequences.Length > 128)
+                throw new InvalidOperationException("Import would exceed the project's 128-sequence limit.");
+            if (pendingMedia.Any(a => project.Media.Any(m => SameFile(m.FilePath, a.FilePath))))
+                throw new InvalidOperationException("Media was added during import; retry against the current project.");
+            restoreActive = project.ActiveSequenceId;
+            // No awaits during publication/rollback. Track actual mutations,
+            // not IDs of every object in the project before import started.
+            foreach (var pair in replacements)
+            {
+                var index = project.Media.IndexOf(pair.Key);
+                if (index < 0 || !pair.Key.IsMissing)
+                    throw new InvalidOperationException("Offline media changed during import.");
+                // Copy latest annotations, not the snapshot taken before probing.
+                var updated = pair.Key.ExpandOfflineInterchange(pair.Value.DurationSeconds,
+                    pair.Value.HasVideo, pair.Value.HasAudio);
+                appliedReplacements.Add((pair.Key, updated));
+                project.Media[index] = updated;
+            }
+            foreach (var asset in pendingMedia)
+            {
+                addedMedia.Add(asset);
+                project.Media.Add(asset);
+            }
+            foreach (var sequence in newSequences)
+            {
+                addedSequences.Add(sequence);
+                project.Sequences.Add(sequence);
+            }
             MarkDirty();
             RefreshSequencePicker();
-            SwitchToSequence(sequence.Id);
+            SwitchToSequence(roots[0].Id);
             committed = true;
-            var summary = $"Imported “{sequence.Name}” from {Path.GetFileName(path)}: " +
-                $"{sequence.Clips.Count} clip(s), {probed} new media file(s).";
+            if (offline > 0) warnings.Add($"{offline} referenced file(s) are offline; relink them in the Media panel.");
+            var summary = $"Imported {roots.Count} composition(s), {newSequences.Sum(s => s.Clips.Count)} clip(s), {probed} new media file(s).";
             SetStatus(summary + (warnings.Count > 0 ? $" {warnings.Count} note(s)." : ""));
             if (warnings.Count > 0)
-                await ShowMessageAsync("Timeline import compatibility report",
-                    summary + "\n\n" +
-                    string.Join("\n", warnings.Select(w => "• " + w)) +
-                    "\n\n" + InterchangeScopeNote);
+                await ShowMessageAsync("Timeline import compatibility report", summary + "\n\n" +
+                    string.Join("\n", warnings.Select(w => "• " + w)) + "\n\n" + InterchangeScopeNote);
         }
         catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException or
-            IOException or UnauthorizedAccessException or ArgumentException)
+            IOException or UnauthorizedAccessException or ArgumentException or System.ComponentModel.Win32Exception)
         {
             SetStatus("Timeline import failed: " + ex.Message);
         }
         finally
         {
-            if (!committed)
+            try
             {
-                foreach (var sequence in _project.Sequences
-                    .Where(s => !existingSequences.Contains(s.Id)).ToArray())
-                    _project.Sequences.Remove(sequence);
-                foreach (var asset in _project.Media
-                    .Where(m => !existingMedia.Contains(m.Id)).ToArray())
-                    _project.Media.Remove(asset);
-                if (_project.Sequences.Any(s => s.Id == activeSequenceId))
-                    _project.SelectSequence(activeSequenceId);
-                RefreshSequencePicker();
+                if (!committed)
+                {
+                    foreach (var sequence in addedSequences) project.Sequences.Remove(sequence);
+                    foreach (var asset in addedMedia) project.Media.Remove(asset);
+                    foreach (var pair in appliedReplacements.AsEnumerable().Reverse())
+                    {
+                        var index = project.Media.IndexOf(pair.New);
+                        if (index >= 0) project.Media[index] = pair.Old;
+                    }
+                    if (ReferenceEquals(_project, project) && restoreActive is not null)
+                    {
+                        if (project.Sequences.Any(s => s.Id == restoreActive))
+                            project.SelectSequence(restoreActive);
+                        RefreshSequencePicker();
+                    }
+                }
             }
-            _importGate.Release();
+            finally { _importGate.Release(); }
         }
 
         static bool SameFile(string a, string b)
