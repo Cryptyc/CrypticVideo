@@ -658,8 +658,9 @@ public partial class MainWindow : Window
         {
             await ReplaceProjectUnderGatesAsync(stamp, () =>
             {
-                if (_dirty) RemoveAutosave(_projectPath);
+                var discard = _dirty;
                 ApplyProject(new EditorProject(), null, false, 310, 290, isRecovery: false);
+                if (discard) RemoveAutosave(stamp.Path);
                 RefreshRecoveryJournal();
                 SetStatus("New project created.");
             });
@@ -749,9 +750,13 @@ public partial class MainWindow : Window
             // been parsed and validated (including every clip/media reference).
             if (!await ReplaceProjectUnderGatesAsync(stamp, () =>
             {
-                if (_dirty) RemoveAutosave(_projectPath);
+                var discard = _dirty;
                 ApplyProject(loaded, path, data.MediaInspectorSwapped,
                     data.LeftDockWidth, data.RightDockWidth, recovered);
+                // Do not delete the autosave just selected as the recovery
+                // source, nor discard the old sidecar before a successful swap.
+                if (discard && !(recovered && string.Equals(stamp.Path, path, StringComparison.OrdinalIgnoreCase)))
+                    RemoveAutosave(stamp.Path);
                 RefreshRecoveryJournal();
             })) return;
 

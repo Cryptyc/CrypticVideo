@@ -106,15 +106,15 @@ internal static class InspectorNumericEntry
                     if (!slider.IsVisible) Reset();
                 }
             };
-            Entry.LostFocus += (_, _) => Reset(Current(_bound) ? _read?.Invoke() : null);
+            Entry.LostFocus += (_, _) => Reset(Current(_bound) ? ReadModel() : null);
             Entry.DetachedFromVisualTree += (_, _) => Reset();
             Entry.KeyDown += (_, e) =>
             {
-                if (e.Key == Key.Escape) { Reset(Current(_bound) ? _read?.Invoke() : null); e.Handled = true; return; }
+                if (e.Key == Key.Escape) { Reset(Current(_bound) ? ReadModel() : null); e.Handled = true; return; }
                 if (e.Key != Key.Enter) return;
                 if (_edited && Current(_pending) && TryRead(Entry.Text, slider.Minimum, slider.Maximum,
                     CultureInfo.CurrentCulture, out var value)) Apply(value);
-                else { Refresh(); Reset(Current(_bound) ? _read?.Invoke() : null); }
+                else { Refresh(); Reset(Current(_bound) ? ReadModel() : null); }
                 e.Handled = true;
             };
         }
@@ -124,6 +124,18 @@ internal static class InspectorNumericEntry
             if (_target is null) return true;
             var current = _target();
             return stamp?.Matches(current) == true && (_fixed is null || _fixed.Matches(current));
+        }
+
+        private double? ReadModel()
+        {
+            if (_read is null) return null;
+            try { return _read(); }
+            catch (Exception ex) when (ex is ArgumentOutOfRangeException or IndexOutOfRangeException)
+            {
+                // A dynamic row may be detached while its parameter/vertex
+                // disappears during model refresh. Never dereference a stale index.
+                return null;
+            }
         }
 
         private void Reset(double? displayed = null)
@@ -141,7 +153,7 @@ internal static class InspectorNumericEntry
             var changed = _target is not null && _bound?.Matches(current) != true;
             _bound = current;
             if (_fixed is not null && !_fixed.Matches(current)) { Reset(); return; }
-            var actual = _read?.Invoke();
+            var actual = ReadModel();
             if (actual is { } value && double.IsFinite(value))
             {
                 _accepted = value;
@@ -185,7 +197,7 @@ internal static class InspectorNumericEntry
             {
                 if (Current(stamp))
                 {
-                    var actual = _read?.Invoke();
+                    var actual = ReadModel();
                     if (actual is { } value && double.IsFinite(value)) _accepted = value;
                     SetSlider(_accepted);
                     Reset(_accepted);

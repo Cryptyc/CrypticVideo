@@ -65,29 +65,25 @@ public partial class MainWindow
             !path.EndsWith(ProjectTemplateService.Extension, StringComparison.OrdinalIgnoreCase)) return;
         try
         {
-            var data = await ProjectFileService.ReadAsync(path);
-            var loaded = ProjectFileService.ToModel(data, path);
-            loaded.ProjectName = "Untitled Project";
-            if (!await ConfirmReplaceProjectAsync()) return;
-            await _importGate.WaitAsync();
-            try
+            await RunProjectReplacementAsync(async stamp =>
             {
-                await _saveGate.WaitAsync();
-                try
+                var data = await ProjectFileService.ReadAsync(path);
+                var loaded = ProjectFileService.ToModel(data, path);
+                loaded.ProjectName = "Untitled Project";
+                if (!await ReplaceProjectUnderGatesAsync(stamp, () =>
                 {
-                    if (_dirty) RemoveAutosave(_projectPath);
+                    var discard = _dirty;
                     ApplyProject(loaded, null, data.MediaInspectorSwapped,
                         data.LeftDockWidth, data.RightDockWidth, isRecovery: false);
+                    if (discard) RemoveAutosave(stamp.Path);
                     MarkDirty();
                     RefreshRecoveryJournal();
-                }
-                finally { _saveGate.Release(); }
-            }
-            finally { _importGate.Release(); }
-            await ReportLoadRepairsAsync(data, path);
-            var missing = loaded.Media.Where(m => m.IsMissing).ToArray();
-            if (missing.Length > 0) await ShowMissingMediaWarningAsync(missing);
-            SetStatus("Created an untitled project from template. Save to a new project file.");
+                })) return;
+                await ReportLoadRepairsAsync(data, path);
+                var missing = loaded.Media.Where(m => m.IsMissing).ToArray();
+                if (missing.Length > 0) await ShowMissingMediaWarningAsync(missing);
+                SetStatus("Created an untitled project from template. Save to a new project file.");
+            });
         }
         catch (Exception ex)
         {

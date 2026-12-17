@@ -27,3 +27,5 @@ The numeric-entry pattern also covers keying, mask settings, stabilisation (comm
 - Workspace restore fits side widths and timeline height to current client DIPs; startup layout failure falls back without blocking recovery.
 
 Additional contract coverage verifies a replacement lease rejects changed project identity, path, revision, pending edits and shutdown; numeric targets distinguish parameter identity as well as project/sequence/clip. Small-display and standard-display workspace fits are checked independently of Avalonia.
+
+The follow-up audit also migrated New from Template to the replacement lease and preserves recovery input files until the successful replacement has been applied.

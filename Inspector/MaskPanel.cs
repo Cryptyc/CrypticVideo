@@ -674,7 +674,8 @@ internal sealed class MaskPanel : UserControl
                 _host.SelectedClip is { } selected ? ClipTime(selected) : 0)),
             read: () => _host.SelectedClip?.Masks.FirstOrDefault(m => m.Id == id) is { } current ? read(current) : null,
             write: requested => ChangeLive(id, m => update(m, requested)),
-            canWrite: () => !_syncing && !_host.IsSyncing && !_host.IsTrackingMask, fixedTarget: true);
+            canWrite: () => !_syncing && !_host.IsSyncing && !_host.IsTrackingMask &&
+                _host.SelectedClip?.Masks.Any(m => m.Id == id) == true, fixedTarget: true);
         Grid.SetColumn(entry, 1);
         row.Children.Add(entry);
         _settings.Children.Add(row);
