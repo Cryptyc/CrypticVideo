@@ -93,7 +93,7 @@ internal static class DialogueAnalysisService
     public static async Task<(double Lufs, double TruePeakDb)> MeasureAsync(
         TimelineClip clip, MediaAsset source, CancellationToken token)
     {
-        if (!source.HasAudio || !File.Exists(source.FilePath) ||
+        if (!source.HasAudio || source.IsMissing ||
             clip.TimeRemap.Enabled || clip.Duration <= 0 ||
             clip.Title is not null || !string.IsNullOrEmpty(clip.SourceSequenceId))
             throw new InvalidOperationException(

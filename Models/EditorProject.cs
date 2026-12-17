@@ -19,10 +19,52 @@ public sealed class MediaAsset
     public string Name => Path.GetFileName(FilePath);
     public string Kind => Path.GetExtension(FilePath).ToUpperInvariant().TrimStart('.');
     public bool IsStillImage => GraphicOverlayService.IsImageFile(FilePath);
-    public bool IsMissing => !File.Exists(FilePath);
-    public double DurationSeconds { get; init; }
-    public bool HasVideo { get; init; }
-    public bool HasAudio { get; init; }
+    // Interchange metadata is provisional until the file has been probed
+    // and the existing source references have passed relink validation.
+    public bool InterchangeOffline { get; init; }
+    public bool InterchangeUnresolvedTimecode { get; init; }
+    public string InterchangeIdentity { get; init; } = "";
+    public bool IsMissing => InterchangeOffline || !File.Exists(FilePath);
+    private double _durationSeconds;
+    private bool _hasVideo, _hasAudio;
+    private int? _audioStreamCount, _audioChannelCount;
+    // Physical first-stream channel count; for offline placeholders, a required count.
+    public int? AudioChannelCount { get => _audioChannelCount; init => _audioChannelCount = value; }
+    // Null is legacy/unverified; offline value 1 is a required stream layout.
+    public int? AudioStreamCount { get => _audioStreamCount; init => _audioStreamCount = value; }
+    public double DurationSeconds { get => _durationSeconds; init => _durationSeconds = value; }
+    public bool HasVideo { get => _hasVideo; init => _hasVideo = value; }
+    public bool HasAudio { get => _hasAudio; init => _hasAudio = value; }
+
+    internal MediaAsset WithVerifiedAudioStreamCount(int count, int? channels = null)
+    {
+        if (InterchangeOffline || count < 0 || HasAudio != (count > 0) ||
+            (channels.HasValue && (channels.Value < 0 || HasAudio != (channels.Value > 0))))
+            throw new InvalidOperationException("Verified audio metadata conflicts with the media asset.");
+        var copy = (MediaAsset)MemberwiseClone();
+        copy._audioStreamCount = count;
+        copy._audioChannelCount = channels;
+        return copy;
+    }
+
+    // Preserve the asset's stable identity and all user annotations when an
+    // offline interchange reference needs a wider range or another stream.
+    internal MediaAsset ExpandOfflineInterchange(double duration, bool video, bool audio, bool singleAudioStream = false, int? requiredAudioChannels = null)
+    {
+        if (!IsMissing) throw new InvalidOperationException("Cannot expand an online media asset.");
+        var copy = (MediaAsset)MemberwiseClone();
+        copy._durationSeconds = Math.Max(DurationSeconds, duration);
+        copy._hasVideo = HasVideo || video;
+        copy._hasAudio = HasAudio || audio;
+        if (singleAudioStream) copy._audioStreamCount = 1;
+        if (requiredAudioChannels.HasValue)
+        {
+            if (_audioChannelCount.HasValue && _audioChannelCount != requiredAudioChannels)
+                throw new InvalidDataException("Conflicting offline audio channel counts; relink before importing.");
+            copy._audioChannelCount = requiredAudioChannels;
+        }
+        return copy;
+    }
     public int Width { get; init; }
     public int Height { get; init; }
     public double FramesPerSecond { get; init; }
@@ -1016,22 +1058,32 @@ public sealed class EditorProject
         return !ReachesDestination(sourceId);
     }
 
-    private bool SequenceHasAudio(EditorSequence sequence)
+    internal bool SequenceHasAudio(EditorSequence sequence)
     {
-        // A source can carry audio as an explicit A1/A2 clip, as embedded
-        // unlinked audio in a video asset, or through another nested clip.
-        return sequence.Clips.Any(clip =>
-            clip.IsAudio ||
-            (!clip.SuppressEmbeddedAudio &&
-             !string.IsNullOrEmpty(clip.MediaId) &&
-             Media.Any(asset => asset.Id == clip.MediaId && asset.HasAudio) &&
-             (string.IsNullOrEmpty(clip.LinkGroupId) ||
-              !sequence.Clips.Any(other => other.IsAudio &&
-                  other.LinkGroupId == clip.LinkGroupId))) ||
-            (!string.IsNullOrEmpty(clip.SourceSequenceId) &&
-             Sequences.FirstOrDefault(child =>
-                 child.Id == clip.SourceSequenceId) is { } nested &&
-             SequenceHasAudio(nested)));
+        var assets = Media.Where(a => a.HasAudio).Select(a => a.Id).ToHashSet(StringComparer.Ordinal);
+        var sequences = Sequences.ToDictionary(s => s.Id, StringComparer.Ordinal);
+        var memo = new Dictionary<string, bool>(StringComparer.Ordinal);
+        var active = new HashSet<string>(StringComparer.Ordinal);
+        bool Visit(EditorSequence current)
+        {
+            if (memo.TryGetValue(current.Id, out var result)) return result;
+            if (!active.Add(current.Id)) return false;
+            var linked = current.Clips.Where(c => c.IsAudio && !string.IsNullOrEmpty(c.LinkGroupId))
+                .Select(c => c.LinkGroupId).ToHashSet(StringComparer.Ordinal);
+            result = current.Clips.Any(c =>
+            {
+                if (!c.IsAudio && (c.SuppressEmbeddedAudio ||
+                    (!string.IsNullOrEmpty(c.LinkGroupId) && linked.Contains(c.LinkGroupId))))
+                    return false;
+                return !string.IsNullOrEmpty(c.SourceSequenceId)
+                    ? sequences.TryGetValue(c.SourceSequenceId, out var child) && Visit(child)
+                    : assets.Contains(c.MediaId);
+            });
+            active.Remove(current.Id);
+            memo[current.Id] = result;
+            return result;
+        }
+        return Visit(sequence);
     }
 
     public TimelineClip AddSequenceToTimeline(EditorSequence source,

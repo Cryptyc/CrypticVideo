@@ -51,7 +51,11 @@ Regex.Matches(query ?? "", "(?:[^\\s\"]+:\"[^\"]*\"|\"[^\"]*\"|\\S+)")
         VariableFrameCadence = a.VariableFrameCadence,
         VideoCodec = a.VideoCodec, AudioCodec = a.AudioCodec, PixelFormat = a.PixelFormat,
         AudioSampleRate = a.AudioSampleRate, AudioChannelLayout = a.AudioChannelLayout,
+        AudioStreamCount = a.AudioStreamCount,
+        AudioChannelCount = a.AudioChannelCount,
         RotationDegrees = a.RotationDegrees, SourceTimecode = a.SourceTimecode,
+        InterchangeOffline = a.InterchangeOffline, InterchangeUnresolvedTimecode = a.InterchangeUnresolvedTimecode,
+        InterchangeIdentity = a.InterchangeIdentity,
         SourceSettings = a.SourceSettings, SourceGeneration = a.SourceGeneration, Camera = a.Camera,
         ColourInfo = a.ColourInfo, BinId = a.BinId, Tags = a.Tags, Rating = a.Rating, Notes = a.Notes,
         ContentSha256 = a.ContentSha256, FingerprintSize = a.FingerprintSize, FingerprintWriteTicks = a.FingerprintWriteTicks
@@ -391,6 +395,20 @@ Regex.Matches(query ?? "", "(?:[^\\s\"]+:\"[^\"]*\"|\"[^\"]*\"|\\S+)")
     public static bool IsSuitableReplacement(MediaAsset original, MediaAsset probe,
         double requiredEnd, bool strictDuration = false)
     {
+        if (original.InterchangeOffline)
+        {
+            if (original.AudioStreamCount == 1 && probe.AudioStreamCount != 1 ||
+                original.AudioChannelCount.HasValue && original.AudioChannelCount != probe.AudioChannelCount) return false;
+            if (!TimelineInterchangeService.TryRelinkOrigin(original, probe, out var offset))
+                return false;
+            if (original.HasVideo && !probe.HasVideo || original.HasAudio && !probe.HasAudio ||
+                !probe.IsStillImage && probe.DurationSeconds + .05 < Math.Max(0, requiredEnd - offset) ||
+                !SourceMediaSettings.IsValid(original.SourceSettings with { Transcript = null }, probe.DurationSeconds,
+                    probe.HasVideo, probe.HasAudio, probe.AudioChannelLayout))
+                return false;
+            return original.IsStillImage == probe.IsStillImage ||
+                original.InterchangeIdentity.Length > 0 && !probe.IsStillImage;
+        }
         if (probe.HasVideo != original.HasVideo ||
             probe.HasAudio != original.HasAudio ||
             probe.DurationSeconds + .05 < requiredEnd ||
@@ -450,8 +468,11 @@ Regex.Matches(query ?? "", "(?:[^\\s\"]+:\"[^\"]*\"|\"[^\"]*\"|\\S+)")
             PixelFormat = replacement.PixelFormat,
             AudioSampleRate = replacement.AudioSampleRate,
             AudioChannelLayout = replacement.AudioChannelLayout,
+            AudioStreamCount = replacement.AudioStreamCount,
+            AudioChannelCount = replacement.AudioChannelCount,
             RotationDegrees = replacement.RotationDegrees,
             SourceTimecode = replacement.SourceTimecode,
+            InterchangeIdentity = original.InterchangeIdentity,
             BinId = original.BinId, Tags = original.Tags, Rating = original.Rating,
             Notes = original.Notes,
             SourceSettings = original.SourceSettings, Camera = replacement.Camera,

@@ -16,7 +16,7 @@ internal static class LocalTranscriptionService
     {
         if (clip.Title is not null || clip.SourceSequenceId is not null ||
             clip.TimeRemap.Enabled || !media.HasAudio ||
-            !File.Exists(media.FilePath))
+            media.IsMissing)
             throw new InvalidOperationException(
                 "Select an ordinary audio/video clip containing sound. " +
                 "Remapped and nested clips require transcription of the original source.");

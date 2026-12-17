@@ -747,16 +747,19 @@ internal sealed class TimelineEditHistory : IProjectHistory
     }
     public void Clear() { _undo.Clear(); _redo.Clear(); }
 
-    public int PruneForSource(MediaAsset replacement, bool recordingChanged = true)
+    public int PruneForSource(MediaAsset replacement, bool recordingChanged = true, bool sourceOriginChanged = false)
     {
-        return TruncateAtBoundary(_undo, replacement, recordingChanged) +
-            TruncateAtBoundary(_redo, replacement, recordingChanged);
+        return TruncateAtBoundary(_undo, replacement, recordingChanged, sourceOriginChanged) +
+            TruncateAtBoundary(_redo, replacement, recordingChanged, sourceOriginChanged);
     }
-    private static int TruncateAtBoundary(BoundedEditStack<TimelineState> stack, MediaAsset replacement, bool recordingChanged)
+    private static int TruncateAtBoundary(BoundedEditStack<TimelineState> stack, MediaAsset replacement, bool recordingChanged, bool sourceOriginChanged)
     {
         for (var i = stack.Count - 1; i >= 0; i--)
         {
-            if (SourceReplacementPolicy.StateCompatible(stack.At(i), replacement, recordingChanged)) continue;
+            var state = stack.At(i);
+            if ((!sourceOriginChanged || (!state.Clips.Any(c => c.MediaId == replacement.Id) &&
+                !state.MulticamGroups.Any(g => g.AudioMediaId == replacement.Id || g.Angles.Any(a => a.MediaId == replacement.Id)))) &&
+                SourceReplacementPolicy.StateCompatible(state, replacement, recordingChanged)) continue;
             stack.EvictPrefix(i + 1);
             return i + 1;
         }

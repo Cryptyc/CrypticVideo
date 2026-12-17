@@ -208,7 +208,7 @@ internal static class MediaIngestService
             throw new ArgumentException("Choose 24, 25, 30 or 60 fps.");
         var source=string.IsNullOrWhiteSpace(original.OriginalFilePath)
             ? original.FilePath:original.OriginalFilePath;
-        if(!File.Exists(source)||new FileInfo(source).Length==0)
+        if(original.InterchangeOffline || !File.Exists(source)||new FileInfo(source).Length==0)
             throw new IOException("Original source is missing or empty.");
         if(original.IsStillImage)
             throw new InvalidOperationException("Still images don't need frame-rate conforming.");
@@ -361,6 +361,8 @@ internal static class MediaIngestService
             PixelFormat=probed.PixelFormat,
             AudioSampleRate=probed.AudioSampleRate,
             AudioChannelLayout=probed.AudioChannelLayout,
+            AudioStreamCount=probed.AudioStreamCount,
+            AudioChannelCount=probed.AudioChannelCount,
             RotationDegrees=probed.RotationDegrees,
             SourceTimecode=probed.SourceTimecode.Length > 0
                 ? probed.SourceTimecode : previous.SourceTimecode,

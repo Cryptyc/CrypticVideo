@@ -885,7 +885,7 @@ public partial class MainWindow
             var answer = await AskAsync("Relink found media",
                 $"Found {suggestions.Length} of {missing.Length} missing files " +
                 "with matching filenames and compatible streams. " +
-                "Relink them now? No source files will be moved or modified. Unverified recordings invalidate sampled audio analysis and incompatible history.",
+                "Relink them now? No source files will be moved or modified. Unresolved EDL timecodes will be rebased against the verified source origin. Unverified recordings invalidate sampled audio analysis and incompatible history.",
                 "Relink", "Cancel");
             cts.Token.ThrowIfCancellationRequested();
             if (answer != "Relink" || !ReferenceEquals(project, _project)) return;

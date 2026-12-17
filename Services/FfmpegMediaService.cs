@@ -116,7 +116,8 @@ internal static class FfmpegMediaService
         double fps = 0, nominalFps = 0, videoTimebase = 0;
         string videoCodec = "", audioCodec = "", pixelFormat = "";
         string audioLayout = "", timecode = "";
-        int audioRate = 0, rotation = 0;
+        int audioRate = 0, rotation = 0, audioStreamCount = 0;
+        int? audioChannelCount = null;
         var colour = new MediaColourInfo();
         var camera = new CameraMetadata();
         static string Tag(JsonElement owner, params string[] names)
@@ -154,11 +155,15 @@ internal static class FfmpegMediaService
                 if (type == "audio")
                 {
                     audio = true;
-                    if (audioCodec.Length == 0)
+                    audioStreamCount++;
+                    if (audioStreamCount == 1)
                     {
                         audioCodec = GetString(stream, "codec_name");
                         audioRate = (int)GetNumber(stream, "sample_rate");
                         audioLayout = GetString(stream, "channel_layout");
+                        var channels = GetNumber(stream, "channels");
+                        if (channels is > 0 and <= int.MaxValue && channels == Math.Truncate(channels))
+                            audioChannelCount = (int)channels;
                     }
                 }
                 if (type != "video" || video) continue;
@@ -279,6 +284,8 @@ internal static class FfmpegMediaService
             DurationSeconds = duration,
             HasVideo = video,
             HasAudio = audio,
+            AudioStreamCount = audioStreamCount,
+            AudioChannelCount = audio ? audioChannelCount : 0,
             Width = width,
             Height = height,
             FramesPerSecond = fps,

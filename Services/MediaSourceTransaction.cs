@@ -10,11 +10,27 @@ internal static class MediaSourceTransaction
     public static bool RecordingChanged(MediaAsset current, MediaAsset target) =>
         current.SourceGeneration != target.SourceGeneration;
 
+    internal static bool RequiresEmbeddedAudioProtection(MediaAsset current, MediaAsset target) =>
+        current.InterchangeOffline && !current.HasAudio && target.HasAudio;
+
+    internal static bool NeedsEmbeddedAudioSuppression(TimelineClip clip, MediaAsset current, MediaAsset target) =>
+        RequiresEmbeddedAudioProtection(current, target) && clip.MediaId == current.Id &&
+        !clip.IsAudio && !clip.SuppressEmbeddedAudio;
+
     public static string? Problem(EditorProject project, MediaAsset current, MediaAsset target)
     {
         if (!project.Media.Contains(current) || target.Id != current.Id)
             return "The source changed before commit.";
+        if (current.InterchangeOffline && (current.AudioStreamCount == 1 && target.AudioStreamCount != 1 ||
+            current.AudioChannelCount.HasValue && current.AudioChannelCount != target.AudioChannelCount))
+            return "The interchange audio requires a verified recording with matching stream and channel counts.";
         var changed = RecordingChanged(current, target);
+        if (!TimelineInterchangeService.TryRelinkOrigin(current, target, out var offset))
+            return "The replacement source timecode does not match the interchange reference.";
+        if (offset > 0 && (current.SourceSettings.RequiredEnd > 0 || current.SourceSettings.Transcript is not null ||
+            project.Sequences.Any(s => s.MulticamGroups.Any(g => g.AudioMediaId == current.Id ||
+                g.Angles.Any(a => a.MediaId == current.Id)))))
+            return "Remove source annotations or multicam references before resolving an unknown source timecode origin.";
         if (changed && current.SourceSettings.Transcript is not null &&
             target.SourceSettings.Transcript is { } stale && stale.Generation != target.SourceGeneration)
             return "Clear the source transcript explicitly before switching to an unverified recording.";
@@ -24,18 +40,24 @@ internal static class MediaSourceTransaction
             !SourceMediaSettings.IsValid(target.SourceSettings, target.DurationSeconds,
                 target.HasVideo, target.HasAudio, target.AudioChannelLayout))
             return "The current source annotations or settings do not fit the target.";
-        if (current.HasVideo != target.HasVideo || current.HasAudio != target.HasAudio ||
+        if ((current.InterchangeOffline
+                ? current.HasVideo && !target.HasVideo || current.HasAudio && !target.HasAudio
+                : current.HasVideo != target.HasVideo || current.HasAudio != target.HasAudio) ||
             current.IsStillImage != target.IsStillImage ||
-            target.DurationSeconds + .05 < MediaLibraryService.RequiredSourceEnd(project, current) ||
+            target.DurationSeconds + .05 < Math.Max(0, MediaLibraryService.RequiredSourceEnd(project, current) - offset) ||
             MediaLibraryService.HasConflictingPath(project, current, target.FilePath))
             return "The target has incompatible streams, source ranges or a conflicting media path.";
 
         foreach (var sequence in project.Sequences)
         foreach (var clip in sequence.Clips.Where(c => c.MediaId == current.Id))
         {
-            if (!target.IsStillImage && (clip.SourceRange().Minimum < -.02 ||
-                clip.SourceRange().Maximum > target.DurationSeconds + .05))
+            if (!target.IsStillImage && (clip.SourceRange().Minimum - offset < -.02 ||
+                clip.SourceRange().Maximum - offset > target.DurationSeconds + .05))
                 return "An existing clip would extend outside the new recording.";
+            if ((offset > 0 || NeedsEmbeddedAudioSuppression(clip, current, target)) &&
+                (clip.TrackIndex < 0 || clip.TrackIndex >= sequence.LockedTracks.Length ||
+                sequence.LockedTracks[clip.TrackIndex]))
+                return "Unlock tracks containing unresolved interchange edits or picture-only clips before relinking.";
             if (!changed) continue;
             // Never silently delete motion/roto/stabilization work. An exact
             // fingerprint-verified relink may retain it; an unverified file

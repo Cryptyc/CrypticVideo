@@ -6315,6 +6315,844 @@ Check("OTIO round-trip retains tracks, media, markers and overlapping dissolve",
         "OTIO built clips without the dissolve");
 });
 
+Check("OTIO active reference selection never substitutes another source", () =>
+{
+    var template = """
+        {"OTIO_SCHEMA":"Timeline.1","tracks":{"OTIO_SCHEMA":"Stack.1","children":[
+          {"OTIO_SCHEMA":"Track.1","kind":"Video","children":[
+            {"OTIO_SCHEMA":"Clip.2","name":"Selected take","source_range":{"start_time":{"value":0,"rate":25},"duration":{"value":50,"rate":25}},
+             "media_references":{"DEFAULT_MEDIA":{"OTIO_SCHEMA":"ExternalReference.1","target_url":"original.mov"},
+                                  "PROXY":{"OTIO_SCHEMA":"ExternalReference.1","target_url":"proxy.mov"}}
+             ACTIVE}
+          ]}
+        ]}}
+        """;
+    bool Rejected(string active)
+    {
+        try { TimelineInterchangeService.ParseOtio(template.Replace("ACTIVE", active), Path.GetTempPath()); return false; }
+        catch (InvalidDataException) { return true; }
+    }
+    Expect(Rejected(",\"active_media_reference_key\":\"UNKNOWN\"") &&
+        Rejected(",\"active_media_reference_key\":\"\"") &&
+        Rejected(",\"active_media_reference_key\":null"),
+        "Invalid active media key selected a different reference");
+    var proxy = TimelineInterchangeService.ParseOtio(template.Replace("ACTIVE",
+        ",\"active_media_reference_key\":\"PROXY\""), Path.GetTempPath());
+    Expect(Path.GetFileName(TimelineInterchangeService.MediaNeeds(proxy).Single().Path) == "proxy.mov",
+        "Valid explicit proxy reference was not selected");
+    var fallback = TimelineInterchangeService.ParseOtio(template.Replace("ACTIVE", ""), Path.GetTempPath());
+    Expect(Path.GetFileName(TimelineInterchangeService.MediaNeeds(fallback).Single().Path) == "original.mov",
+        "Unspecified media key did not select the standard default");
+    var ambiguous = template.Replace("DEFAULT_MEDIA", "ORIGINAL").Replace("ACTIVE", "");
+    bool rejected = false;
+    try { TimelineInterchangeService.ParseOtio(ambiguous, Path.GetTempPath()); }
+    catch (InvalidDataException) { rejected = true; }
+    Expect(rejected, "Ambiguous alternative media selection was silently accepted");
+});
+
+Check("Nested audio import omits silent child references without shifting later audio", () =>
+{
+    var picture = new MediaAsset { FilePath = Path.Combine(Path.GetTempPath(), "nested-silent.mov"),
+        HasVideo = true, DurationSeconds = 10 };
+    var sound = new MediaAsset { FilePath = Path.Combine(Path.GetTempPath(), "nested-sound.wav"),
+        HasAudio = true, DurationSeconds = 10 };
+    var child = new TimelineInterchangeService.StackPlan { Key = "silent" };
+    var v = new TimelineInterchangeService.TrackPlan { Duration = 3 };
+    v.Items.Add(new("Picture", 0, 3, 0, picture.FilePath, null, 1, false, 0, null));
+    child.Video.Add(v);
+    var root = new TimelineInterchangeService.StackPlan();
+    var audio = new TimelineInterchangeService.TrackPlan { Duration = 5 };
+    audio.Items.Add(new("Silent nest", 0, 3, 0, null, child, 1, false, null, null));
+    audio.Items.Add(new("Following sound", 3, 2, 0, sound.FilePath, null, 1, false, 0, null));
+    root.Audio.Add(audio);
+    var project = new EditorProject();
+    project.Media.Add(picture); project.Media.Add(sound);
+    var warnings = new List<string>();
+    var built = TimelineInterchangeService.BuildSequences(project,
+        new TimelineInterchangeService.ImportPlan { Root = root },
+        new Dictionary<string, MediaAsset> { [picture.FilePath] = picture, [sound.FilePath] = sound },
+        SequenceSettings.Default, warnings);
+    Expect(built.Clips.Count == 1 && built.Clips.Single().Start == 3 &&
+        built.Clips.Single().MediaId == sound.Id && warnings.Any(w => w.Contains("silent sequences")),
+        "Silent nested audio reference survived or shifted the following edit");
+    v.Items[0] = v.Items[0] with { MediaPath = picture.FilePath, SuppressEmbeddedAudio = false };
+    var withAudio = new MediaAsset { FilePath = picture.FilePath, HasVideo = true, HasAudio = true, DurationSeconds = 10 };
+    var second = new EditorProject();
+    second.Media.Add(withAudio); second.Media.Add(sound);
+    var playable = TimelineInterchangeService.BuildSequences(second,
+        new TimelineInterchangeService.ImportPlan { Root = root },
+        new Dictionary<string, MediaAsset> { [picture.FilePath] = withAudio, [sound.FilePath] = sound },
+        SequenceSettings.Default, new List<string>());
+    Expect(playable.Clips.Count == 2 && playable.Clips.Any(c => c.IsAudio && c.SourceSequenceId is not null),
+        "Nested child with embedded audio was discarded");
+});
+
+Check("FCP7 collections retain all top-level compositions and shared file definitions", () =>
+{
+    var xml = """
+        <xmeml version="5"><project><children>
+          <sequence id="s1"><name>First</name><rate><timebase>25</timebase></rate>
+            <media><video><track><clipitem><name>One</name><start>0</start><end>50</end><in>0</in><out>50</out>
+              <file id="file1"><pathurl>camera.mov</pathurl><rate><timebase>25</timebase></rate></file>
+            </clipitem></track></video></media></sequence>
+          <bin><children><sequence id="s2"><name>Second</name><rate><timebase>50</timebase></rate>
+            <media><video><track><clipitem><name>Two</name><start>100</start><end>200</end><in>25</in><out>75</out>
+              <file id="file1"/>
+            </clipitem></track></video></media></sequence></children></bin>
+        </children></project></xmeml>
+        """;
+    var plans = TimelineInterchangeService.ParseFcp7Compositions(xml, Path.GetTempPath(), SequenceSettings.Default);
+    Expect(plans.Count == 2 && plans[0].Name == "First" && plans[1].Name == "Second" &&
+        plans[0].FrameRate == SequenceFrameRate.Fps25 && plans[1].FrameRate?.Value == 50,
+        "FCP7 collection lost a sequence or its independent timebase");
+    var items = plans.Select(p => p.Root.Video.Single().Items.Single()).ToArray();
+    Expect(items[0].MediaPath == items[1].MediaPath && items[1].Start == 2 &&
+        items[1].Duration == 2 && items[1].SourceStart == 1 && items[1].Speed == 1,
+        "FCP7 collection lost shared source definition or mixed-rate timing");
+    var inferred = TimelineInterchangeService.ParseFcp7Compositions(xml.Replace("<out>75</out>", ""),
+        Path.GetTempPath(), SequenceSettings.Default)[1].Root.Video.Single().Items.Single();
+    Expect(inferred.SourceStart == 1 && inferred.Duration == 2 && inferred.Speed == 1,
+        "Missing source-out was inferred in record frames instead of source frames");
+    var one = TimelineInterchangeService.ParseFcp7Xml(xml, Path.GetTempPath(), SequenceSettings.Default);
+    Expect(one.Warnings.Any(w => w.Contains("2 compositions")), "Single-plan API silently dropped compositions");
+    bool conflict = false;
+    try { TimelineInterchangeService.ParseFcp7Compositions(xml.Replace("<file id=\"file1\"/>",
+        "<file id=\"file1\"><pathurl>different.mov</pathurl></file>"), Path.GetTempPath(), SequenceSettings.Default); }
+    catch (InvalidDataException) { conflict = true; }
+    Expect(conflict, "Conflicting file ID resolved to arbitrary footage");
+});
+
+Check("OTIO nested definitions share only identical sequences and reject cycles", () =>
+{
+    var media = new MediaAsset { FilePath = Path.Combine(Path.GetTempPath(), "nested.mov"),
+        HasVideo = true, DurationSeconds = 100 };
+    var parent = new TimelineInterchangeService.StackPlan { Key = "parent" };
+    var track = new TimelineInterchangeService.TrackPlan { Name = "V1", Duration = 4 };
+    parent.Video.Add(track);
+    TimelineInterchangeService.StackPlan Child(string name, double source)
+    {
+        var child = new TimelineInterchangeService.StackPlan { Name = name, Key = "child" };
+        var video = new TimelineInterchangeService.TrackPlan { Name = "V1", Duration = 2 };
+        video.Items.Add(new TimelineInterchangeService.ItemPlan("Media", 0, 2, source,
+            media.FilePath, null, 1, false, 0, null));
+        child.Video.Add(video);
+        return child;
+    }
+    var first = Child("Instance one", 0);
+    var second = Child("Instance two", 0);
+    TimelineInterchangeService.ItemPlan Nested(TimelineInterchangeService.StackPlan child, double start) =>
+        new("Nested", start, 2, 0, null, child, 1, false, null, null);
+    track.Items.Add(Nested(first, 0));
+    track.Items.Add(Nested(second, 2));
+    var plan = new TimelineInterchangeService.ImportPlan { Root = parent };
+    var project = new EditorProject();
+    project.Media.Add(media);
+    var resolved = new Dictionary<string, MediaAsset> { [media.FilePath] = media };
+    var output = TimelineInterchangeService.BuildSequences(project, plan, resolved,
+        SequenceSettings.Default, new List<string>());
+    Expect(output.Clips.Count == 2 && output.Clips[0].SourceSequenceId == output.Clips[1].SourceSequenceId &&
+        project.Sequences.Count == 3, "Identical repeated nested definitions were not shared");
+    bool Rejected(Action action)
+    {
+        try { action(); return false; }
+        catch (InvalidDataException) { return true; }
+    }
+    track.Items[1] = Nested(Child("Conflicting", 1), 2);
+    int before = project.Sequences.Count;
+    Expect(Rejected(() => TimelineInterchangeService.BuildSequences(project, plan, resolved,
+        SequenceSettings.Default, new List<string>())) && project.Sequences.Count == before,
+        "Conflicting nested definitions modified the project");
+    track.Items[1] = Nested(parent, 2);
+    Expect(Rejected(() => TimelineInterchangeService.MediaNeeds(plan)), "Reference cycle accepted");
+    track.Items[1] = Nested(new TimelineInterchangeService.StackPlan { Key = "parent" }, 2);
+    Expect(Rejected(() => TimelineInterchangeService.MediaNeeds(plan)), "Identifier cycle accepted");
+});
+
+Check("Interchange admission rejects unrepresentable nested intervals without publishing", () =>
+{
+    var project = new EditorProject();
+    var media = new MediaAsset { FilePath = Path.Combine(Path.GetTempPath(), "nested-gap.mov"),
+        HasVideo = true, DurationSeconds = 10 };
+    project.Media.Add(media);
+    var child = new TimelineInterchangeService.StackPlan { Name = "Child with tail gap" };
+    var childTrack = new TimelineInterchangeService.TrackPlan { Duration = 5 };
+    childTrack.Items.Add(new("Media", 0, 2, 0, media.FilePath, null, 1, false, 0, null));
+    child.Video.Add(childTrack);
+    var parent = new TimelineInterchangeService.StackPlan();
+    var parentTrack = new TimelineInterchangeService.TrackPlan { Duration = 5 };
+    parentTrack.Items.Add(new("Child", 0, 5, 0, null, child, 1, false, null, null));
+    parent.Video.Add(parentTrack);
+    bool rejected = false;
+    try
+    {
+        TimelineInterchangeService.BuildSequences(project, new TimelineInterchangeService.ImportPlan { Root = parent },
+            new Dictionary<string, MediaAsset> { [media.FilePath] = media }, SequenceSettings.Default, new List<string>());
+    }
+    catch (InvalidDataException ex) { rejected = ex.Message.Contains("representable duration"); }
+    Expect(rejected && project.Sequences.Count == 1 && project.Media.Single() == media,
+        "Invalid nested source range was published or left partial sequences");
+});
+
+Check("Interchange admission checks native project counts and combined save document", () =>
+{
+    bool Rejected(Action action)
+    {
+        try { action(); return false; }
+        catch (InvalidDataException) { return true; }
+    }
+    ProjectFileService.ValidateInterchangeCounts(128, 20000, 100000);
+    Expect(Rejected(() => ProjectFileService.ValidateInterchangeCounts(129, 1, 1)) &&
+        Rejected(() => ProjectFileService.ValidateInterchangeCounts(1, 20001, 1)) &&
+        Rejected(() => ProjectFileService.ValidateInterchangeCounts(1, 1, 100001)),
+        "Import exceeded native project limits");
+    var path = Path.Combine(Path.GetTempPath(), "admission.crypticvideo");
+    var project = new EditorProject();
+    var staging = new EditorProject();
+    var source = new MediaAsset { FilePath = Path.Combine(Path.GetTempPath(), "admission.mov"),
+        HasVideo = true, DurationSeconds = 5, InterchangeOffline = true };
+    staging.Media.Add(source);
+    staging.ActiveSequence.Clips.Add(new TimelineClip { Name = "Edit", MediaId = source.Id,
+        TrackIndex = 2, Duration = 2, SuppressEmbeddedAudio = true });
+    var imported = ProjectFileService.Capture(staging, path, false, 310, 290);
+    var ids = new HashSet<string> { source.Id };
+    var current = ProjectFileService.Capture(project, path, false, 310, 290);
+    ProjectFileService.ValidateInterchangeAdmission(current, imported, ids, new HashSet<string>());
+    Expect(current.Media.Count == 1 && current.Sequences.Count == 2 && project.Sequences.Count == 1,
+        "Admission modified the live project");
+    var missing = ProjectFileService.Capture(project, path, false, 310, 290);
+    Expect(Rejected(() => ProjectFileService.ValidateInterchangeAdmission(missing, imported,
+        new HashSet<string>(), new HashSet<string>())), "Admission accepted dangling media references");
+});
+
+Check("Indexed link pairing handles repeated and mismatched source ranges", () =>
+{
+    var asset = new MediaAsset { FilePath = Path.Combine(Path.GetTempPath(), "pair.mov"),
+        HasVideo = true, HasAudio = true, DurationSeconds = 100 };
+    var root = new TimelineInterchangeService.StackPlan();
+    var video = new TimelineInterchangeService.TrackPlan { Name = "V1", Duration = 2 };
+    var audio = new TimelineInterchangeService.TrackPlan { Name = "A1", Duration = 2 };
+    root.Video.Add(video); root.Audio.Add(audio);
+    const int pairs = 10000;
+    for (int i = 0; i < pairs; i++)
+    {
+        video.Items.Add(new("Picture", 0, 2, 1, asset.FilePath, null, 1, false, 0, null));
+        audio.Items.Add(new("Sound", 0, 2, 1.005, asset.FilePath, null, 1, false, 0, null));
+    }
+    // Same record range but different source or playback speed cannot pair.
+    video.Items.Add(new("Different source", 0, 2, 5, asset.FilePath, null, 1, false, 0, null));
+    audio.Items.Add(new("Different speed", 0, 2, 5, asset.FilePath, null, 2, false, 0, null));
+    var project = new EditorProject();
+    project.Media.Add(asset);
+    var output = TimelineInterchangeService.BuildSequences(project,
+        new TimelineInterchangeService.ImportPlan { Root = root },
+        new Dictionary<string, MediaAsset> { [asset.FilePath] = asset },
+        SequenceSettings.Default, new List<string>());
+    var groups = output.Clips.Where(c => !string.IsNullOrEmpty(c.LinkGroupId)).GroupBy(c => c.LinkGroupId).ToArray();
+    Expect(groups.Length == pairs && groups.All(g => g.Count() == 2 && g.Count(c => c.IsAudio) == 1),
+        "Indexed pairing duplicated or dropped a partner");
+    Expect(output.Clips.Where(c => c.Name.StartsWith("Different")).All(c => string.IsNullOrEmpty(c.LinkGroupId)),
+        "Mismatched retime was linked");
+});
+
+Check("All interchange exporters reject unresolved EDL origins in reachable nested sequences", () =>
+{
+    var project = new EditorProject();
+    var root = project.ActiveSequence;
+    var child = project.CreateSequence("Unresolved child");
+    var source = new MediaAsset { FilePath = Path.Combine(Path.GetTempPath(), "unresolved.mov"),
+        HasVideo = true, DurationSeconds = 3603, InterchangeOffline = true, InterchangeUnresolvedTimecode = true };
+    project.Media.Add(source);
+    child.Clips.Add(new TimelineClip { MediaId = source.Id, TrackIndex = 2, Start = 0,
+        Duration = 2, SourceIn = 3601 });
+    root.Clips.Add(new TimelineClip { SourceSequenceId = child.Id, TrackIndex = 2, Start = 0, Duration = 2 });
+    foreach (var export in new Func<EditorProject, EditorSequence, InterchangeExport>[]
+        { TimelineInterchangeService.ExportOtio, TimelineInterchangeService.ExportFcpxml,
+          TimelineInterchangeService.ExportFcp7Xml, TimelineInterchangeService.ExportEdl })
+    {
+        bool blocked = false;
+        try { export(project, root); }
+        catch (InvalidDataException ex) { blocked = ex.Message.Contains("Relink"); }
+        Expect(blocked, "An interchange exporter accepted unresolved absolute source timecode");
+    }
+    root.Clips.Clear();
+    TimelineInterchangeService.ValidateExportSourceOrigins(project, root);
+});
+
+Check("FCPXML round-trip preserves rational frames, media components and markers", () =>
+{
+    var project = new EditorProject();
+    var sequence = project.ActiveSequence;
+    sequence.Settings = SequenceSettings.Default with
+    {
+        FrameRate = SequenceFrameRate.Fps29_97, DropFrame = true
+    };
+    var media = new MediaAsset
+    {
+        FilePath = Path.Combine(Path.GetTempPath(), "FCPXML # camera.mov"),
+        DurationSeconds = 60, HasVideo = true, HasAudio = true, AudioStreamCount = 1
+    };
+    project.Media.Add(media);
+    var rate = sequence.Settings.FrameRate;
+    sequence.Clips.Add(new TimelineClip
+    {
+        Name = "Picture", MediaId = media.Id, TrackIndex = 2,
+        Start = SequenceTimecode.SecondsAt(30, rate),
+        Duration = SequenceTimecode.SecondsAt(90, rate),
+        SourceIn = SequenceTimecode.SecondsAt(15, rate)
+    });
+    sequence.Markers.Add(new TimelineMarker("m1", SequenceTimecode.SecondsAt(42, rate), "Note"));
+    var exported = TimelineInterchangeService.ExportFcpxml(project, sequence);
+    var plan = TimelineInterchangeService.ParseFcpxml(exported.Text, Path.GetTempPath(),
+        SequenceSettings.Default);
+    Expect(plan.FrameRate == rate && plan.DropFrame, "FCPXML lost rational rate");
+    var picture = plan.Root.Video.SelectMany(t => t.Items).Single();
+    var sound = plan.Root.Audio.SelectMany(t => t.Items).Single();
+    Expect(SequenceTimecode.FrameAt(picture.Start, rate) == 30 &&
+        SequenceTimecode.FrameAt(picture.Duration, rate) == 90 &&
+        SequenceTimecode.FrameAt(picture.SourceStart, rate) == 15 &&
+        sound.Start == picture.Start, "FCPXML lost clip geometry");
+    Expect(TimelineInterchangeService.MediaNeeds(plan).Single().Path == media.FilePath,
+        "FCPXML lost encoded media path");
+    Expect(plan.Root.Markers.Any(m => m.Name == "Note" &&
+        SequenceTimecode.FrameAt(m.Time, rate) == 42), "FCPXML lost marker");
+});
+
+Check("FCPXML external connected clip coordinates and loss warnings", () =>
+{
+    var xml = """
+        <fcpxml version="1.10"><resources>
+          <format id="f" frameDuration="1/25s" width="1920" height="1080"/>
+          <asset id="a" start="100s" duration="30s" hasVideo="1" hasAudio="1">
+            <media-rep kind="original-media" src="source.mov"/>
+          </asset>
+        </resources><event><project name="External"><sequence format="f" tcStart="3600s">
+          <spine><asset-clip ref="a" offset="3602s" start="104s" duration="8s">
+            <asset-clip ref="a" lane="1" offset="106s" start="110s" duration="2s" srcEnable="video">
+              <adjust-transform scale="1 2"/>
+            </asset-clip><marker start="107s" value="Review"/>
+          </asset-clip></spine>
+        </sequence></project></event></fcpxml>
+        """;
+    var plan = TimelineInterchangeService.ParseFcpxml(xml, Path.GetTempPath(), SequenceSettings.Default);
+    Expect(plan.Root.Video.Count == 2 && plan.Root.Audio.Count == 1, "FCPXML component routing");
+    Expect(plan.Root.Video[1].Items.Single().Start == 4, "Connected clip offset");
+    Expect(plan.Root.Markers.Single().Time == 5, "Source-relative marker offset");
+    Expect(plan.Warnings.Count > 0, "Unsupported transform not reported");
+});
+
+Check("FCPXML static adjustments, linear time map and silent video", () =>
+{
+    var xml = """
+        <fcpxml version="1.10"><resources>
+          <format id="f" frameDuration="1/25s"/>
+          <asset id="a" start="100s" duration="60s" hasVideo="1" hasAudio="1">
+            <media-rep kind="original-media" src="take.mov"/>
+          </asset>
+        </resources><event><project name="Test"><sequence format="f"><spine>
+          <asset-clip ref="a" start="104s" duration="4s" srcEnable="video">
+            <timeMap><timept time="104s" value="110s" interp="linear"/>
+            <timept time="108s" value="118s" interp="linear"/></timeMap>
+            <adjust-transform position="25 -10" scale="1.5 1.5" rotation="-30"/>
+            <adjust-blend amount="0.5"/>
+          </asset-clip>
+        </spine></sequence></project></event></fcpxml>
+        """;
+    var plan = TimelineInterchangeService.ParseFcpxml(xml, Path.GetTempPath(), SequenceSettings.Default);
+    var item = plan.Root.Video.Single().Items.Single();
+    Expect(item.Speed == 2 && item.SourceStart == 110 && item.Opacity == .5,
+        "FCPXML adjustment or linear speed conversion");
+    Expect(item.Zoom == 1.5 && item.Rotation == 30 && item.XHeightFraction == .25 && item.YHeightFraction == .1,
+        "FCPXML transform coordinate conversion");
+    Expect(item.SuppressEmbeddedAudio == true && plan.Root.Audio.Count == 0,
+        "Video-only FCPXML must not restore embedded audio");
+});
+
+Check("FCPXML split edits, gap timing, default asset duration and channel safety", () =>
+{
+    var xml = """
+        <fcpxml version="1.10"><resources>
+          <format id="f" frameDuration="1/25s"/>
+          <asset id="a" start="100s" duration="30s" hasVideo="1" hasAudio="1" audioChannels="2">
+            <media-rep kind="original-media" src="take.mov"/>
+          </asset>
+          <asset id="b" start="0s" duration="2s" hasVideo="1" hasAudio="0" src="b.mov"/>
+        </resources><event><project name="Test"><sequence format="f"><spine>
+          <asset-clip ref="a" offset="5s" start="104s" duration="4s" audioStart="102s" audioDuration="8s">
+            <adjust-blend amount="0.5" mode="0 (Normal)"/>
+            <audio-channel-source srcCh="1,2"/>
+          </asset-clip>
+          <ref-clip ref="unknown" duration="6s"/>
+          <asset-clip ref="b"/>
+          <asset-clip ref="a" start="104s" duration="4s">
+            <audio-channel-source srcCh="1" enabled="0"/>
+            <audio-channel-source srcCh="2"/>
+          </asset-clip>
+        </spine></sequence></project></event></fcpxml>
+        """;
+    var plan = TimelineInterchangeService.ParseFcpxml(xml, Path.GetTempPath(), SequenceSettings.Default);
+    var picture = plan.Root.Video.Single().Items;
+    var sound = plan.Root.Audio.Single().Items.Single();
+    Expect(picture.Count == 3 && picture[0].Opacity == .5 && picture[1].Start == 15 &&
+        picture[1].Duration == 2 && picture[2].Start == 17, "FCPXML sequential gap or default duration");
+    Expect(sound.Start == 3 && sound.SourceStart == 102 && sound.Duration == 8,
+        "J/L audio edit lost independent source or record range");
+    Expect(picture[2].SuppressEmbeddedAudio == true && plan.Warnings.Any(w => w.Contains("muted")),
+        "Disabled channel selection restored excluded audio");
+    var project = new EditorProject();
+    var resolved = new Dictionary<string, MediaAsset>(StringComparer.OrdinalIgnoreCase);
+    foreach (var need in TimelineInterchangeService.MediaNeeds(plan))
+    {
+        var media = new MediaAsset { FilePath = need.Path, DurationSeconds = need.RequiredSeconds,
+            HasVideo = need.OnVideo, HasAudio = need.OnAudio, AudioStreamCount = need.OnAudio ? 1 : 0,
+            AudioChannelCount = need.OnAudio ? 2 : 0 };
+        project.Media.Add(media);
+        resolved.Add(need.Path, media);
+    }
+    var sequence = TimelineInterchangeService.BuildSequences(project, plan, resolved,
+        SequenceSettings.Default, new List<string>());
+    Expect(sequence.Clips.Single(c => c.IsAudio).Start == 3 &&
+        sequence.Clips.Single(c => c.IsAudio).SourceIn == 2, "Native split edit build");
+});
+
+Check("FCPXML multi-stream sources never restore unsupported audio", () =>
+{
+    var xml = """
+        <fcpxml version="1.10"><resources><format id="f" frameDuration="1/25s"/>
+        <asset id="a" start="0s" duration="10s" hasVideo="1" hasAudio="1" audioSources="2" audioChannels="2">
+          <media-rep kind="original-media" src="multi.mov"/>
+        </asset></resources><event><project><sequence format="f"><spine>
+          <asset-clip ref="a" duration="3s"><audio-channel-source srcCh="1,2"/></asset-clip>
+        </spine></sequence></project></event></fcpxml>
+        """;
+    var plan = TimelineInterchangeService.ParseFcpxml(xml, Path.GetTempPath(), SequenceSettings.Default);
+    Expect(plan.Root.Video.Single().Items.Single().SuppressEmbeddedAudio == true &&
+        plan.Root.Audio.Count == 0 && plan.Warnings.Any(w => w.Contains("multi-source")),
+        "Declared multiple sources restored first-stream audio");
+    var single = TimelineInterchangeService.ParseFcpxml(xml.Replace("audioSources=\"2\"", "audioSources=\"1\""),
+        Path.GetTempPath(), SequenceSettings.Default);
+    var need = TimelineInterchangeService.MediaNeeds(single).Single();
+    Expect(single.Root.Audio.Single().Items.Single().SingleAudioStreamRequired &&
+        need.Requirements!.Any(r => r.SingleAudioStreamRequired),
+        "Single-stream constraint did not survive planning");
+    var project = new EditorProject();
+    var actual = new MediaAsset { FilePath = need.Path, HasVideo = true, HasAudio = true,
+        AudioStreamCount = 2, DurationSeconds = 10 };
+    project.Media.Add(actual);
+    var warnings = new List<string>();
+    var sequence = TimelineInterchangeService.BuildSequences(project, single,
+        new Dictionary<string, MediaAsset> { [need.Path] = actual }, SequenceSettings.Default, warnings);
+    Expect(sequence.Clips.Count == 1 && sequence.Clips[0].SuppressEmbeddedAudio &&
+        warnings.Any(w => w.Contains("verified single audio stream")), "Probe disagreed with XML but audio was restored");
+    var offline = new MediaAsset { FilePath = need.Path, HasVideo = true, HasAudio = true,
+        AudioStreamCount = 1, DurationSeconds = 10, InterchangeOffline = true };
+    project.Media.Add(offline);
+    var replacement = MediaLibraryService.WithRelinkedFile(offline, actual);
+    Expect(!MediaLibraryService.IsSuitableReplacement(offline, actual, 3) &&
+        MediaSourceTransaction.Problem(project, offline, replacement) is not null,
+        "Offline single-source constraint allowed a multiple-stream relink");
+});
+
+Check("FCPXML validates declared channels against the physical single audio stream", () =>
+{
+    var xml = """
+        <fcpxml version="1.10"><resources><format id="f" frameDuration="1/25s"/>
+          <asset id="a" duration="10s" hasVideo="1" hasAudio="1" audioSources="1" audioChannels="2" src="camera.mov"/>
+        </resources><event><project><sequence format="f"><spine>
+          <asset-clip ref="a" duration="3s"><audio-channel-source srcCh="1,2"/></asset-clip>
+        </spine></sequence></project></event></fcpxml>
+        """;
+    var plan = TimelineInterchangeService.ParseFcpxml(xml, Path.GetTempPath(), SequenceSettings.Default);
+    var need = TimelineInterchangeService.MediaNeeds(plan).Single();
+    Expect(need.Requirements!.Any(r => r.RequiredAudioChannels == 2), "Channel constraint lost during planning");
+    var reordered = TimelineInterchangeService.ParseFcpxml(xml.Replace("srcCh=\"1,2\"", "srcCh=\"2,1\""),
+        Path.GetTempPath(), SequenceSettings.Default);
+    Expect(reordered.Root.Audio.Count == 0 && reordered.Warnings.Any(w => w.Contains("muted")),
+        "Reordered stereo channels were treated as native order");
+    var components = TimelineInterchangeService.ParseFcpxml(xml.Replace("<audio-channel-source srcCh=\"1,2\"/>",
+        "<audio-channel-source srcCh=\"1\"/><audio-channel-source srcCh=\"2\"/>"),
+        Path.GetTempPath(), SequenceSettings.Default);
+    Expect(components.Root.Audio.Count == 0, "Independent channel components were treated as one source");
+    foreach (int? channels in new int?[] { 2, 6, null })
+    {
+        var project = new EditorProject();
+        var source = new MediaAsset { FilePath = need.Path, DurationSeconds = 10, HasAudio = true, HasVideo = true,
+            AudioStreamCount = 1, AudioChannelCount = channels };
+        project.Media.Add(source);
+        var warnings = new List<string>();
+        var sequence = TimelineInterchangeService.BuildSequences(project, plan,
+            new Dictionary<string, MediaAsset> { [need.Path] = source }, SequenceSettings.Default, warnings);
+        Expect(sequence.Clips.Count(c => c.IsAudio) == (channels == 2 ? 1 : 0) &&
+            sequence.Clips.Single(c => !c.IsAudio).SuppressEmbeddedAudio,
+            "Physical channel mismatch restored wrong audio");
+        if (channels != 2) Expect(warnings.Any(w => w.Contains("channel counts")), "Mismatch not reported");
+    }
+    var offline = new MediaAsset { FilePath = need.Path, DurationSeconds = 10, HasAudio = true, HasVideo = true,
+        InterchangeOffline = true, AudioStreamCount = 1, AudioChannelCount = 2 };
+    var wrong = new MediaAsset { FilePath = need.Path, DurationSeconds = 10, HasAudio = true, HasVideo = true,
+        AudioStreamCount = 1, AudioChannelCount = 6 };
+    var owner = new EditorProject();
+    owner.Media.Add(offline);
+    Expect(!MediaLibraryService.IsSuitableReplacement(offline, wrong, 3) &&
+        MediaSourceTransaction.Problem(owner, offline, MediaLibraryService.WithRelinkedFile(offline, wrong)) is not null,
+        "Channel requirement was lost on relink");
+    var path = Path.Combine(Path.GetTempPath(), "channel-count.cvproj");
+    var roundTrip = ProjectFileService.ToModel(ProjectFileService.Capture(owner, path, false, 310, 290), path);
+    Expect(roundTrip.Media.Single().AudioChannelCount == 2 &&
+        MediaLibraryService.Snapshot(offline).AudioChannelCount == 2, "Channel metadata was lost");
+    bool conflict = false;
+    try { offline.ExpandOfflineInterchange(10, true, true, true, 6); }
+    catch (InvalidDataException) { conflict = true; }
+    Expect(conflict, "Conflicting offline channel counts silently replaced prior requirements");
+});
+
+Check("Nested split audio ownership survives capture, preview and OTIO round trip", () =>
+{
+    var directory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(directory);
+    try
+    {
+        var path = Path.Combine(directory, "nested.mov");
+        File.WriteAllText(path, "capture fixture");
+        var asset = new MediaAsset { FilePath = path, HasVideo = true, HasAudio = true,
+            AudioStreamCount = 1, DurationSeconds = 10 };
+        var child = new TimelineInterchangeService.StackPlan { Key = "child-audio" };
+        var childVideo = new TimelineInterchangeService.TrackPlan { Duration = 6 };
+        childVideo.Items.Add(new("Source", 0, 6, 0, path, null, 1, false, 0, null));
+        child.Video.Add(childVideo);
+        var root = new TimelineInterchangeService.StackPlan();
+        var video = new TimelineInterchangeService.TrackPlan { Duration = 5 };
+        var audio = new TimelineInterchangeService.TrackPlan { Duration = 6 };
+        video.Items.Add(new("Picture", 1, 4, 1, null, child, 1, false, null, null));
+        audio.Items.Add(new("Split sound", 0, 6, 0, null, child, 1, false, null, null));
+        root.Video.Add(video); root.Audio.Add(audio);
+        var project = new EditorProject();
+        project.Media.Add(asset);
+        var resolved = new Dictionary<string, MediaAsset> { [path] = asset };
+        var output = TimelineInterchangeService.BuildSequences(project,
+            new TimelineInterchangeService.ImportPlan { Root = root }, resolved,
+            SequenceSettings.Default, new List<string>());
+        Expect(output.Clips.Single(c => !c.IsAudio).SuppressEmbeddedAudio &&
+            string.IsNullOrEmpty(output.Clips.Single(c => !c.IsAudio).LinkGroupId),
+            "Unpaired nested picture retained duplicate audio");
+        project.SelectSequence(output.Id);
+        var render = TimelineRenderService.Capture(project);
+        Expect(!render.Clips.Single(c => !c.IsAudio).HasAudio &&
+            TimelinePreviewGraph.ForAudio(render).Clips.Count == 1,
+            "Preview or render captured duplicate nested audio");
+        var exported = TimelineInterchangeService.ExportOtio(project, output);
+        var parsed = TimelineInterchangeService.ParseOtio(exported.Text, directory);
+        var reopened = new EditorProject();
+        reopened.Media.Add(asset);
+        var imported = TimelineInterchangeService.BuildSequences(reopened, parsed, resolved,
+            SequenceSettings.Default, new List<string>());
+        Expect(imported.Clips.Count == 2 && imported.Clips.Single(c => !c.IsAudio).SuppressEmbeddedAudio,
+            "Nested split audio ownership was lost on round trip");
+        output.Clips.Remove(output.Clips.Single(c => c.IsAudio));
+        output.Clips.Single().SuppressEmbeddedAudio = false;
+        var embedded = TimelineInterchangeService.ParseOtio(
+            TimelineInterchangeService.ExportOtio(project, output).Text, directory);
+        Expect(embedded.Root.Audio.SelectMany(t => t.Items).Count() == 1,
+            "Unlinked nested embedded soundtrack was not exported");
+        video.Items.Add(new("Unrelated later picture", 10, 3, 0, null, child, 1, false, null, null));
+        video.Duration = 13;
+        var separate = new EditorProject();
+        separate.Media.Add(asset);
+        var separateResult = TimelineInterchangeService.BuildSequences(separate,
+            new TimelineInterchangeService.ImportPlan { Root = root }, resolved,
+            SequenceSettings.Default, new List<string>());
+        Expect(separateResult.Clips.Single(c => c.Name == "Picture").SuppressEmbeddedAudio &&
+            !separateResult.Clips.Single(c => c.Name == "Unrelated later picture").SuppressEmbeddedAudio,
+            "Separate audio silenced a nonoverlapping instance of the same child");
+    }
+    finally { Directory.Delete(directory, recursive: true); }
+});
+
+Check("FCPXML implicit transition keeps the following edit at the overlap", () =>
+{
+    var xml = """
+        <fcpxml version="1.10"><resources><format id="f" frameDuration="1/25s"/>
+        <asset id="a" start="0s" duration="20s" hasVideo="1" src="a.mov"/></resources>
+        <event><project name="Overlap"><sequence format="f"><spine>
+        <asset-clip ref="a" duration="5s"/><transition duration="2s"/>
+        <asset-clip ref="a" start="5s" duration="5s"/>
+        <asset-clip ref="a" start="10s" duration="2s"/>
+        </spine></sequence></project></event></fcpxml>
+        """;
+    var plan = TimelineInterchangeService.ParseFcpxml(xml, Path.GetTempPath(), SequenceSettings.Default);
+    var items = plan.Root.Video.Single().Items;
+    Expect(items.Count == 3 && items[1].Start == 3 && items[2].Start == 8 &&
+        plan.Warnings.Any(w => w.Contains("transition")), "Implicit overlap changed record timing");
+});
+
+Check("EDL source timecode requirements are relative to resolved media", () =>
+{
+    var path = Path.Combine(Path.GetTempPath(), "tc.mov");
+    var edl = "TITLE: Source TC\nFCM: NON-DROP FRAME\n" +
+        "001 AX V C 01:00:01:00 01:00:03:00 00:00:00:00 00:00:02:00\n" +
+        "* SOURCE FILE: " + path + "\n";
+    var settings = SequenceSettings.Default with { FrameRate = SequenceFrameRate.Fps25 };
+    var plan = TimelineInterchangeService.ParseEdl(edl, Path.GetTempPath(), settings);
+    var need = TimelineInterchangeService.MediaNeeds(plan).Single();
+    var asset = new MediaAsset { FilePath = path, DurationSeconds = 10, HasVideo = true,
+        SourceTimecode = "01:00:00:00", NominalFramesPerSecond = 25 };
+    Expect(TimelineInterchangeService.CoversMediaNeed(asset, need, settings.FrameRate),
+        "Absolute EDL timecode incorrectly treated as required file duration");
+    var project = new EditorProject();
+    project.Media.Add(asset);
+    var seq = TimelineInterchangeService.BuildSequences(project, plan,
+        new Dictionary<string, MediaAsset> { [need.Path] = asset }, settings, new List<string>());
+    Expect(seq.Clips.Single().SourceIn == 1 && seq.Clips.Single().Duration == 2,
+        "EDL conform coverage disagrees with sequence builder");
+});
+
+Check("AAF collections preserve every composition and distinct offline sources", () =>
+{
+    var timeline = """
+        {"OTIO_SCHEMA":"Timeline.1","name":"Composition","tracks":{"OTIO_SCHEMA":"Stack.1","children":[
+          {"OTIO_SCHEMA":"Track.1","kind":"Video","children":[
+            {"OTIO_SCHEMA":"Clip.1","name":"Camera","source_range":{"start_time":{"value":25,"rate":25},"duration":{"value":50,"rate":25}},
+             "media_reference":{"OTIO_SCHEMA":"MissingReference.1","name":"Camera","metadata":{"AAF":{"MobID":"SOURCE-ID"}}}}
+          ]}
+        ]}}
+        """;
+    var json = "{\"OTIO_SCHEMA\":\"SerializableCollection.1\",\"children\":[" +
+        timeline.Replace("Composition", "First") + "," +
+        timeline.Replace("Composition", "Second").Replace("SOURCE-ID", "SOURCE-ID-2") + "]}";
+    var plans = TimelineInterchangeService.ParseOtioCompositions(json, Path.GetTempPath(),
+        preserveAafOffline: true, sourceDocument: "fixture.aaf");
+    Expect(plans.Count == 2 && plans[0].Name == "First" && plans[1].Name == "Second",
+        "AAF collection discarded a composition");
+    var needs = plans.SelectMany(TimelineInterchangeService.MediaNeeds).ToArray();
+    Expect(needs.Length == 2 && needs[0].Path != needs[1].Path &&
+        needs.All(n => n.RequiredSeconds == 3 && n.OfflineIdentity!.Contains("MobID")),
+        "AAF missing locator lost source identity or required range");
+    Expect(TimelineInterchangeService.ParseOtio(json, Path.GetTempPath()).Warnings.Any(w => w.Contains("compositions")),
+        "Legacy single-plan entry silently omitted compositions");
+});
+
+Check("Interchange placeholder persists after the source file reappears and resolves EDL origin on relink", () =>
+{
+    var directory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(directory);
+    try
+    {
+        var path = Path.Combine(directory, "camera.mov");
+        var projectPath = Path.Combine(directory, "project.cvproj");
+        var project = new EditorProject();
+        project.ActiveSequence.Settings = SequenceSettings.Default with { FrameRate = SequenceFrameRate.Fps25 };
+        var source = new MediaAsset
+        {
+            FilePath = path, HasVideo = true, DurationSeconds = 3603,
+            NominalFramesPerSecond = 25, InterchangeOffline = true,
+            InterchangeUnresolvedTimecode = true, InterchangeIdentity = "EDL camera"
+        };
+        project.Media.Add(source);
+        project.ActiveSequence.Clips.Add(new TimelineClip
+        {
+            Name = "Edit", MediaId = source.Id, TrackIndex = 2, Start = 4, Duration = 2,
+            SourceIn = 3601, SuppressEmbeddedAudio = true
+        });
+        File.WriteAllText(path, "source fixture");
+        Expect(source.IsMissing, "File existence promoted provisional metadata");
+        var snapshot = MediaLibraryService.Snapshot(source);
+        Expect(snapshot.IsMissing && snapshot.InterchangeUnresolvedTimecode &&
+            snapshot.InterchangeIdentity == source.InterchangeIdentity,
+            "Background snapshot promoted provisional media");
+        var reopened = ProjectFileService.ToModel(ProjectFileService.Capture(project, projectPath, false, 300, 300), projectPath);
+        var offline = reopened.Media.Single();
+        Expect(offline.IsMissing && offline.InterchangeUnresolvedTimecode &&
+            offline.InterchangeIdentity == "EDL camera", "Project round-trip lost placeholder state");
+        var probe = new MediaAsset
+        {
+            FilePath = path, HasVideo = true, HasAudio = true, DurationSeconds = 10,
+            NominalFramesPerSecond = 50, SourceTimecode = "01:00:00:00"
+        };
+        var target = MediaLibraryService.WithRelinkedFile(offline, probe);
+        Expect(!target.IsMissing && !target.InterchangeUnresolvedTimecode &&
+            target.Id == offline.Id && target.InterchangeIdentity == offline.InterchangeIdentity,
+            "Verified relink did not clear provisional state or preserve identity");
+        Expect(MediaLibraryService.IsSuitableReplacement(offline, probe, 3603, strictDuration: true) &&
+            TimelineInterchangeService.TryRelinkOrigin(offline, target, out var offset) && offset == 3600 &&
+            MediaSourceTransaction.Problem(reopened, offline, target) is null,
+            "Deferred source timecode rejected a valid short recording");
+        var clip = reopened.ActiveSequence.Clips.Single();
+        clip.SourceIn = 3599;
+        Expect(MediaSourceTransaction.Problem(reopened, offline, target) is not null,
+            "Relink accepted a source range before the actual timecode origin");
+        clip.SourceIn = 3601;
+        Expect(TimelineInterchangeService.UniquePathMatch(new[] { source }) == source,
+            "Unique direct path match rejected");
+        bool ambiguous = false;
+        try { TimelineInterchangeService.UniquePathMatch(new[] { source, target }); }
+        catch (InvalidDataException) { ambiguous = true; }
+        Expect(ambiguous, "Direct path ambiguity was silently resolved");
+    }
+    finally { Directory.Delete(directory, recursive: true); }
+});
+
+Check("Interchange source identity validation checks all declared origins", () =>
+{
+    var rate = SequenceFrameRate.Fps25;
+    var path = Path.Combine(Path.GetTempPath(), "tc.mov");
+    var need = new TimelineInterchangeService.MediaNeed(path, true, false, 10, 3600,
+        Requirements: new[] { new TimelineInterchangeService.SourceRequirement(3601, 2, 1, false, 3600, rate) });
+    var good = new MediaAsset { FilePath = path, HasVideo = true, DurationSeconds = 10,
+        NominalFramesPerSecond = 50, SourceTimecode = "01:00:00:00" };
+    var wrong = new MediaAsset { FilePath = path, HasVideo = true, DurationSeconds = 10,
+        NominalFramesPerSecond = 50, SourceTimecode = "02:00:00:00" };
+    var missingTag = new MediaAsset { FilePath = path, HasVideo = true, DurationSeconds = 10 };
+    Expect(TimelineInterchangeService.CoversMediaNeed(good, need, rate) &&
+        !TimelineInterchangeService.CoversMediaNeed(wrong, need, rate) &&
+        !TimelineInterchangeService.CoversMediaNeed(missingTag, need, rate),
+        "Same path and length bypassed source identity");
+    var conflicting = need with { SourceTimecodeSeconds = null, Requirements = new[] {
+        new TimelineInterchangeService.SourceRequirement(3601, 2, 1, false, 3600, rate),
+        new TimelineInterchangeService.SourceRequirement(7201, 2, 1, false, 7200, rate) } };
+    Expect(TimelineInterchangeService.HasConflictingDeclaredOrigins(conflicting, rate) &&
+        !TimelineInterchangeService.CoversMediaNeed(good, conflicting, rate),
+        "Aggregation hid conflicting source origins");
+    var fileRelative = need with { SourceTimecodeSeconds = 0, Requirements = new[] {
+        new TimelineInterchangeService.SourceRequirement(1, 2, 1, false, 0, rate) } };
+    Expect(TimelineInterchangeService.CoversMediaNeed(good, fileRelative, rate),
+        "File-relative source was mistaken for a physical zero timecode");
+});
+
+Check("Picture-only interchange intent survives discovery of embedded audio", () =>
+{
+    var settings = SequenceSettings.Default with { FrameRate = SequenceFrameRate.Fps25 };
+    var path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"), "take.mov");
+    var edl = "TITLE: Picture\nFCM: NON-DROP FRAME\n" +
+        "001 AX V C 00:00:01:00 00:00:03:00 00:00:00:00 00:00:02:00\n" +
+        "* SOURCE FILE: " + path + "\n";
+    var plan = TimelineInterchangeService.ParseEdl(edl, Path.GetTempPath(), settings);
+    var need = TimelineInterchangeService.MediaNeeds(plan).Single();
+    var offline = new MediaAsset { FilePath = need.Path, HasVideo = true, DurationSeconds = 10,
+        InterchangeOffline = true, InterchangeUnresolvedTimecode = true };
+    var online = new MediaAsset { Id = offline.Id, FilePath = need.Path, HasVideo = true,
+        HasAudio = true, DurationSeconds = 10 };
+    var project = new EditorProject();
+    project.Media.Add(offline);
+    var seq = TimelineInterchangeService.BuildSequences(project, plan,
+        new Dictionary<string, MediaAsset> { [need.Path] = offline }, settings, new List<string>());
+    var picture = seq.Clips.Single();
+    Expect(picture.SuppressEmbeddedAudio, "Picture-only EDL forgot its silence");
+    Expect(MediaSourceTransaction.RequiresEmbeddedAudioProtection(offline, online),
+        "Relink failed to identify new embedded audio");
+    Expect(!MediaSourceTransaction.NeedsEmbeddedAudioSuppression(picture, offline, online),
+        "Already protected clip must not need a mutation");
+    picture.SuppressEmbeddedAudio = false;
+    Expect(MediaSourceTransaction.NeedsEmbeddedAudioSuppression(picture, offline, online),
+        "Legacy unsuppressed picture clip not protected on relink");
+    seq.LockedTracks[picture.TrackIndex] = true;
+    Expect(MediaSourceTransaction.Problem(project, offline, online) is not null,
+        "Relink allowed a silent change to locked picture audio intent");
+});
+
+Check("Native source timecode and expanded offline media preserve identity", () =>
+{
+    var media = new MediaAsset
+    {
+        FilePath = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"), "take.mov"),
+        SourceTimecode = "01:00:00:40", NominalFramesPerSecond = 50, DurationSeconds = 10,
+        HasVideo = true, Notes = "Keep annotation"
+    };
+    var rate = SequenceFrameRate.Fps25;
+    Expect(TimelineInterchangeService.SourceTimecodeFrames(media,
+        SequenceSettings.Default with { FrameRate = rate }) == 90020,
+        "Source timecode interpreted in record rate");
+    var need = new TimelineInterchangeService.MediaNeed(media.FilePath, true, true, 30);
+    Expect(!TimelineInterchangeService.CoversMediaNeed(media, need, rate),
+        "Short offline asset accepted");
+    var copy = media.ExpandOfflineInterchange(30, true, true);
+    Expect(copy.Id == media.Id && copy.Notes == media.Notes && copy.SourceTimecode == media.SourceTimecode &&
+        copy.HasAudio && copy.DurationSeconds == 30 && media.DurationSeconds == 10 &&
+        TimelineInterchangeService.CoversMediaNeed(copy, need, rate),
+        "Offline expansion mutated original or lost identity");
+});
+
+Check("FCP7 mixed source and sequence frame rates", () =>
+{
+    var xml = """
+        <xmeml version="5"><sequence><rate><timebase>25</timebase><ntsc>FALSE</ntsc></rate>
+        <media><video><track><clipitem><name>50 fps source</name>
+        <start>25</start><end>75</end><in>100</in><out>200</out>
+        <rate><timebase>50</timebase><ntsc>FALSE</ntsc></rate>
+        <file><pathurl>camera.mov</pathurl></file>
+        </clipitem></track></video></media></sequence></xmeml>
+        """;
+    var plan = TimelineInterchangeService.ParseFcp7Xml(xml, Path.GetTempPath(), SequenceSettings.Default);
+    var item = plan.Root.Video.Single().Items.Single();
+    Expect(item.Start == 1 && item.Duration == 2 && item.SourceStart == 2 && item.Speed == 1,
+        "FCP7 mixed rate source range interpreted in record frames");
+});
+
+Check("Offline conform refuses ambiguous or insufficient media", () =>
+{
+    var root = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(root);
+    try
+    {
+        var path = Path.Combine(root, "cam.mov");
+        File.WriteAllText(path, "placeholder");
+        var asset = new MediaAsset { FilePath = path, HasVideo = true, HasAudio = true,
+            DurationSeconds = 30, SourceTimecode = "01:00:00:00" };
+        var need = new TimelineInterchangeService.MediaNeed("missing/cam.mov", true, true, 20, 3600);
+        var found = TimelineInterchangeService.FindConformCandidate(need, new[] { asset },
+            SequenceFrameRate.Fps25, out var ambiguous);
+        Expect(found == asset && !ambiguous, "Unique conform not found");
+        Expect(TimelineInterchangeService.FindConformCandidate(need, new[] { asset, asset },
+            SequenceFrameRate.Fps25, out ambiguous) is null && ambiguous, "Ambiguous conform accepted");
+        Expect(TimelineInterchangeService.FindConformCandidate(need with { RequiredSeconds = 40 },
+            new[] { asset }, SequenceFrameRate.Fps25, out _) is null, "Short media accepted");
+        Expect(!AafInterchangeBridge.IsAaf(path), "Text incorrectly recognized as binary AAF");
+    }
+    finally { Directory.Delete(root, recursive: true); }
+});
+
+Check("Portable cuts round-trip at every standard frame rate", () =>
+{
+    foreach (var rate in SequenceFrameRate.Standard)
+    {
+        var project = new EditorProject();
+        var sequence = project.ActiveSequence;
+        sequence.Settings = SequenceSettings.Default with { FrameRate = rate, DropFrame = rate.SupportsDropFrame };
+        var asset = new MediaAsset
+        {
+            FilePath = Path.Combine(Path.GetTempPath(), "portable camera #1.mov"),
+            DurationSeconds = 1000, HasVideo = true
+        };
+        project.Media.Add(asset);
+        sequence.Clips.Add(new TimelineClip
+        {
+            Name = "Cut", TrackIndex = sequence.VideoTrackCount - 1, MediaId = asset.Id,
+            Start = SequenceTimecode.SecondsAt(10003, rate),
+            Duration = SequenceTimecode.SecondsAt(101, rate),
+            SourceIn = SequenceTimecode.SecondsAt(7001, rate)
+        });
+        var xml = TimelineInterchangeService.ExportFcp7Xml(project, sequence);
+        var fcp = TimelineInterchangeService.ExportFcpxml(project, sequence);
+        var otio = TimelineInterchangeService.ExportOtio(project, sequence);
+        var edl = TimelineInterchangeService.ExportEdl(project, sequence);
+        var plans = new[] {
+            TimelineInterchangeService.ParseFcp7Xml(xml.Text, Path.GetTempPath(), SequenceSettings.Default),
+            TimelineInterchangeService.ParseFcpxml(fcp.Text, Path.GetTempPath(), SequenceSettings.Default),
+            TimelineInterchangeService.ParseOtio(otio.Text, Path.GetTempPath()),
+            TimelineInterchangeService.ParseEdl(edl.Text, Path.GetTempPath(), SequenceSettings.Default)
+        };
+        for (int i = 0; i < plans.Length; i++)
+        {
+            var plan = plans[i];
+            var clip = plan.Root.Video.SelectMany(t => t.Items).Single();
+            Expect(plan.FrameRate == rate, $"Format {i} lost frame rate {rate}");
+            // EDL deliberately rebases the first record event to zero.
+            Expect(SequenceTimecode.FrameAt(clip.Start, rate) == (i == 3 ? 0 : 10003) &&
+                SequenceTimecode.FrameAt(clip.Duration, rate) == 101 &&
+                SequenceTimecode.FrameAt(clip.SourceStart, rate) == 7001,
+                $"Format {i} drifted at {rate}");
+        }
+    }
+});
+
 Check("FCP7 XML round-trip retains rational fps, tracks and dissolves", () =>
 {
     var project = new EditorProject();
@@ -6387,6 +7225,54 @@ Check("external FCP7 xmeml DOCTYPE and file ID references are supported", () =>
         "external XML unsupported filter was not reported");
     Expect(plan.Root.Video.Single().Items.All(item => item.MediaPath == path),
         "external XML used the wrong media path");
+});
+
+Check("EDL paired dissolve validates outgoing source identity and handle range", () =>
+{
+    var settings = SequenceSettings.Default with { FrameRate = SequenceFrameRate.Fps25 };
+    var edl = """
+        TITLE: Explicit outgoing
+        FCM: NON-DROP FRAME
+        001 AX V C 00:00:00:00 00:00:04:00 00:00:00:00 00:00:04:00
+        * SOURCE FILE: prior.mov
+        002 BX V C 00:00:04:00 00:00:04:00 00:00:04:00 00:00:04:00
+        002 CX V D 025 00:00:01:00 00:00:05:00 00:00:04:00 00:00:08:00
+        * FROM FILE: outgoing.mov
+        * TO FILE: incoming.mov
+        """;
+    var plan = TimelineInterchangeService.ParseEdl(edl, Path.GetTempPath(), settings);
+    var items = plan.Root.Video.Single().Items;
+    Expect(items.Count == 3 && items[0].Duration == 4 &&
+        Path.GetFileName(items[1].MediaPath) == "outgoing.mov" && items[1].SourceStart == 4 &&
+        items[1].Start == 4 && items[1].Duration == 1 &&
+        Path.GetFileName(items[2].MediaPath) == "incoming.mov",
+        "Dissolve extended unrelated footage or confused FROM and TO paths");
+    var matching = TimelineInterchangeService.ParseEdl(edl.Replace("prior.mov", "outgoing.mov"),
+        Path.GetTempPath(), settings);
+    Expect(matching.Root.Video.Single().Items.Count == 2 &&
+        matching.Root.Video.Single().Items[0].Duration == 5, "Matching outgoing handle was not extended");
+    var discontinuous = TimelineInterchangeService.ParseEdl(edl.Replace("prior.mov", "outgoing.mov")
+        .Replace("002 BX V C 00:00:04:00 00:00:04:00", "002 BX V C 00:00:06:00 00:00:06:00"),
+        Path.GetTempPath(), settings);
+    Expect(discontinuous.Root.Video.Single().Items.Count == 3 &&
+        discontinuous.Root.Video.Single().Items[0].Duration == 4,
+        "Matching path but different source endpoint was extended");
+    var missing = TimelineInterchangeService.ParseEdl(edl.Replace("* FROM FILE: outgoing.mov", ""),
+        Path.GetTempPath(), settings);
+    Expect(missing.Root.Video.Single().Items.Count == 2 &&
+        missing.Root.Video.Single().Items[1].VideoTransition == VideoTransitionKind.None &&
+        missing.Warnings.Any(w => w.Contains("outgoing handle")), "Unknown outgoing source was guessed");
+    var need = TimelineInterchangeService.MediaNeeds(matching).Single(n => Path.GetFileName(n.Path) == "outgoing.mov");
+    var shortFile = new MediaAsset { FilePath = need.Path, DurationSeconds = 4, HasVideo = true };
+    Expect(!TimelineInterchangeService.CoversMediaNeed(shortFile, need, settings.FrameRate),
+        "Source coverage ignored the outgoing handle");
+    var project = new EditorProject();
+    var sources = TimelineInterchangeService.MediaNeeds(matching).ToDictionary(n => n.Path, n =>
+        new MediaAsset { FilePath = n.Path, DurationSeconds = Path.GetFileName(n.Path) == "outgoing.mov" ? 4 : 10, HasVideo = true });
+    bool rejected = false;
+    try { TimelineInterchangeService.BuildSequences(project, matching, sources, settings, new List<string>()); }
+    catch (InvalidDataException) { rejected = true; }
+    Expect(rejected && project.Sequences.Count == 1, "Builder shortened a required dissolve handle or leaked a partial sequence");
 });
 
 Check("CMX3600 dissolve EDL round-trip preserves media and record timing", () =>

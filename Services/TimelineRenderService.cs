@@ -226,7 +226,7 @@ internal static class TimelineRenderService
                             "Trim the reference clip or restore the source sequence duration.");
                     source = "";
                     still = false;
-                    hasAudio = HasAudio(nested);
+                    hasAudio = (clip.IsAudio || !clip.SuppressEmbeddedAudio) && HasAudio(nested);
                     if (clip.IsAudio && !hasAudio)
                         throw new InvalidOperationException(
                             $"Sequence '{child.Name}' contains no audio for '{clip.Name}'.");
@@ -258,7 +258,7 @@ internal static class TimelineRenderService
                     if (!assets.TryGetValue(clip.MediaId, out asset))
                         throw new InvalidOperationException(
                             $"'{clip.Name}' has no imported media source. Remove demo clips before exporting.");
-                    if (!File.Exists(asset.FilePath))
+                    if (asset.IsMissing)
                         throw new FileNotFoundException(
                             $"Source media '{asset.Name}' is offline. Relink it before exporting.",
                             asset.FilePath);

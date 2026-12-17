@@ -55,13 +55,23 @@ internal static partial class TimelineInterchangeService
     /// timebase, or 0 when the file carries no readable timecode.</summary>
     internal static long SourceTimecodeFrames(MediaAsset asset, SequenceSettings settings)
     {
+        return SourceTimecodeSeconds(asset, settings.FrameRate) is { } seconds
+            ? SequenceTimecode.FrameAt(seconds, settings.FrameRate) : 0;
+    }
+
+    internal static double? SourceTimecodeSeconds(MediaAsset asset, SequenceFrameRate fallback)
+    {
         var text = asset.SourceTimecode?.Trim() ?? "";
-        if (text.Length == 0) return 0;
-        var parse = settings with
+        if (text.Length == 0) return null;
+        var native = SequenceFrameRate.Nearest(asset.NominalFramesPerSecond) ??
+            SequenceFrameRate.Nearest(asset.FramesPerSecond) ?? fallback;
+        var parse = SequenceSettings.Default with
         {
-            DropFrame = text.Contains(';') && settings.FrameRate.SupportsDropFrame
+            FrameRate = native,
+            DropFrame = text.Contains(';') && native.SupportsDropFrame
         };
-        return SequenceTimecode.TryParseFrame(text, parse, out var frame) ? frame : 0;
+        return SequenceTimecode.TryParseFrame(text, parse, out var frame)
+            ? SequenceTimecode.SecondsAt(frame, native) : null;
     }
 
     /// <summary>
@@ -207,6 +217,7 @@ internal static partial class TimelineInterchangeService
 
     public static InterchangeExport ExportOtio(EditorProject project, EditorSequence sequence)
     {
+        ValidateExportSourceOrigins(project, sequence);
         var context = new OtioWriter(project, sequence.Settings);
         var stack = context.Stack(sequence, "tracks", null, 0,
             new HashSet<string>(StringComparer.Ordinal));
@@ -241,6 +252,7 @@ internal static partial class TimelineInterchangeService
         private readonly EditorProject _project;
         private readonly SequenceSettings _settings;
         private readonly Dictionary<string, MediaAsset> _media;
+        private readonly Dictionary<string, bool> _nestedAudio = new(StringComparer.Ordinal);
         public Warnings Warnings { get; } = new();
         public int Events { get; private set; }
 
@@ -303,11 +315,11 @@ internal static partial class TimelineInterchangeService
             {
                 var source = index;
                 if (!sequence.Clips.Any(c => c.TrackIndex == source &&
-                        PlaysEmbeddedAudio(sequence, c, Asset(c))))
+                        PlaysAudio(sequence, c)))
                     continue;
                 AddTrackLanes(children, sequence, index, "Audio",
                     tracks[index].Name + " · embedded audio", true,
-                    c => PlaysEmbeddedAudio(sequence, c, Asset(c)), depth, ancestors);
+                    c => PlaysAudio(sequence, c), depth, ancestors);
             }
             ancestors.Remove(sequence.Id);
 
@@ -327,6 +339,21 @@ internal static partial class TimelineInterchangeService
                     ["metadata"] = new JsonObject()
                 });
             return stack;
+        }
+
+        private bool PlaysAudio(EditorSequence sequence, TimelineClip clip)
+        {
+            if (string.IsNullOrEmpty(clip.SourceSequenceId))
+                return PlaysEmbeddedAudio(sequence, clip, Asset(clip));
+            if (clip.IsAudio || clip.SuppressEmbeddedAudio ||
+                (!string.IsNullOrEmpty(clip.LinkGroupId) && sequence.Clips.Any(c => c.IsAudio && c.LinkGroupId == clip.LinkGroupId)))
+                return false;
+            if (!_nestedAudio.TryGetValue(clip.SourceSequenceId, out var hasAudio))
+            {
+                var child = _project.Sequences.FirstOrDefault(s => s.Id == clip.SourceSequenceId);
+                _nestedAudio[clip.SourceSequenceId] = hasAudio = child is not null && _project.SequenceHasAudio(child);
+            }
+            return hasAudio;
         }
 
         private MediaAsset? Asset(TimelineClip clip) =>
@@ -431,9 +458,14 @@ internal static partial class TimelineInterchangeService
                 }
                 if (clip.TimeRemap.Enabled)
                     Warnings.Add("{0} speed change(s) on nested clips were not exported.");
-                return Stack(nested, clip.Name,
+                var instance = Stack(nested, clip.Name,
                     Range(SequenceTimecode.FrameAt(clip.SourceIn, Rate) + headTrim,
                         duration), depth + 1, ancestors);
+                // Audio is exported separately for both explicit and embedded
+                // nested sound. Mark the picture instance as picture-only.
+                ((JsonObject)((JsonObject)instance["metadata"]!)[MetadataKey]!)["suppress_embedded_audio"] =
+                    !clip.IsAudio && !embeddedAudio;
+                return instance;
             }
 
             if (clip.Title is not null || clip.IsAdjustmentLayer)
@@ -520,6 +552,7 @@ internal static partial class TimelineInterchangeService
     /// </summary>
     public static InterchangeExport ExportEdl(EditorProject project, EditorSequence sequence)
     {
+        ValidateExportSourceOrigins(project, sequence);
         var warnings = new Warnings();
         var settings = sequence.Settings;
         var rate = settings.FrameRate;
@@ -530,7 +563,8 @@ internal static partial class TimelineInterchangeService
         var title = new string(sequence.Name.Where(ch => !char.IsControl(ch)).ToArray());
         output.Append("TITLE: ").Append(title.Length == 0 ? "Sequence" : title).Append("\r\n");
         output.Append("FCM: ").Append(settings.UsesDropFrame ? "DROP FRAME" : "NON-DROP FRAME")
-            .Append("\r\n\r\n");
+            .Append("\r\n");
+        output.Append(CultureInfo.InvariantCulture, $"* CRYPTICVIDEO RATE: {rate.Numerator}/{rate.Denominator}\r\n\r\n");
 
         var lanes = primary < 0 ? new List<List<Placed>>() :
             Lanes(sequence.Clips.Where(c => c.TrackIndex == primary), rate,
@@ -540,6 +574,7 @@ internal static partial class TimelineInterchangeService
             warnings.Add($"{overlapping} overlapping clip(s) on V1 were left out.");
         var omitted = sequence.Clips.Count(c => c.TrackIndex != primary);
         var events = 0;
+        var reels = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         long previousEnd = 0;
         string Tc(long frame) => SequenceTimecode.FormatFrame(frame, settings);
 
@@ -589,10 +624,13 @@ internal static partial class TimelineInterchangeService
                 ? "D " + overlap.ToString("000", CultureInfo.InvariantCulture)
                 : "C";
             events++;
+            string reel = "AX";
+            if (file is not null && !reels.TryGetValue(file, out reel!))
+                reels.Add(file, reel = FormattableString.Invariant($"R{reels.Count + 1:0000000}"));
             var sourceIn = offset + timing.SourceStart;
             var sourceOut = sourceIn + (timing.Freeze ? 0 : timing.SourceFrames);
             output.Append(CultureInfo.InvariantCulture,
-                $"{events:000}  {"AX",-8} {channel,-5} {transition,-8} " +
+                $"{events:000}  {reel,-8} {channel,-5} {transition,-8} " +
                 $"{Tc(sourceIn)} {Tc(sourceOut)} " +
                 $"{Tc(placed.Start)} {Tc(placed.End)}\r\n");
             previousEnd = placed.End;
@@ -601,7 +639,7 @@ internal static partial class TimelineInterchangeService
                 // M2 lines carry the playback rate in source frames per second.
                 var fps = timing.Speed * rate.Value;
                 output.Append(CultureInfo.InvariantCulture,
-                    $"M2   {"AX",-8} {fps.ToString("000.0", CultureInfo.InvariantCulture)}" +
+                    $"M2   {reel,-8} {fps.ToString("000.0", CultureInfo.InvariantCulture)}" +
                     $"                {Tc(sourceIn)}\r\n");
             }
             output.Append("* FROM CLIP NAME: ").Append(Comment(name)).Append("\r\n");
@@ -662,12 +700,30 @@ internal static partial class TimelineInterchangeService
         VideoTransitionKind VideoTransition = VideoTransitionKind.None,
         double VideoFadeIn = 0,
         AudioTransitionKind AudioTransition = AudioTransitionKind.None,
-        double AudioFadeIn = 0);
+        double AudioFadeIn = 0, double Opacity = 1, double VolumeDb = 0,
+        bool? SuppressEmbeddedAudio = null, double Zoom = 1, double Rotation = 0,
+        double XHeightFraction = 0, double YHeightFraction = 0, string? OfflineIdentity = null,
+        bool UnresolvedTimecode = false, bool SingleAudioStreamRequired = false,
+        int? RequiredAudioChannels = null, bool RequireFullSourceRange = false);
+
+    internal sealed record SourceRequirement(double SourceStart, double Duration, double Speed,
+        bool Freeze, double? AvailableStart, SequenceFrameRate? FrameRate, bool UnresolvedTimecode = false,
+        bool SingleAudioStreamRequired = false, int? RequiredAudioChannels = null);
 
     internal sealed record MediaNeed(string Path, bool OnVideo, bool OnAudio,
-        double RequiredSeconds);
+        double RequiredSeconds, double? SourceTimecodeSeconds = null, string? OfflineIdentity = null,
+        IReadOnlyList<SourceRequirement>? Requirements = null);
 
     public static ImportPlan ParseOtio(string json, string? baseDirectory)
+    {
+        var plans = ParseOtioCompositions(json, baseDirectory);
+        if (plans.Count > 1)
+            plans[0].Warnings.Add($"OTIO contains {plans.Count} compositions; this single-plan caller selected the first.");
+        return plans[0];
+    }
+
+    public static IReadOnlyList<ImportPlan> ParseOtioCompositions(string json, string? baseDirectory,
+        bool preserveAafOffline = false, string? sourceDocument = null)
     {
         if (Encoding.UTF8.GetByteCount(json) > MaxImportBytes)
             throw new InvalidDataException("The OTIO file is larger than 64 MB.");
@@ -684,9 +740,21 @@ internal static partial class TimelineInterchangeService
         {
             throw new InvalidDataException("The file is not valid OTIO JSON: " + ex.Message);
         }
-        var timeline = FindTimeline(root as JsonObject) ??
-            throw new InvalidDataException("The file contains no OTIO timeline.");
-        var reader = new OtioReader(baseDirectory);
+        var timelines = FindTimelines(root as JsonObject).Take(129).ToArray();
+        if (timelines.Length == 0 || timelines.Length > 128)
+            throw new InvalidDataException("The file must contain between 1 and 128 OTIO compositions.");
+        var reader = new OtioReader(baseDirectory, preserveAafOffline, sourceDocument);
+        var plans = new List<ImportPlan>();
+        foreach (var timeline in timelines)
+        {
+            reader.BeginComposition();
+            plans.Add(ParseComposition(timeline, reader));
+        }
+        return plans;
+    }
+
+    private static ImportPlan ParseComposition(JsonObject timeline, OtioReader reader)
+    {
         JsonObject? tracks;
         string name;
         if (Schema(timeline) == "Stack")
@@ -728,15 +796,16 @@ internal static partial class TimelineInterchangeService
         return plan;
     }
 
-    private static JsonObject? FindTimeline(JsonObject? node)
+    private static IEnumerable<JsonObject> FindTimelines(JsonObject? node, int depth = 0)
     {
-        if (node is null) return null;
+        if (depth > MaxNestingDepth) throw new InvalidDataException("OTIO collection is nested too deeply.");
+        if (node is null) yield break;
         var schema = Schema(node);
-        if (schema is "Timeline" or "Stack") return node;
+        if (schema is "Timeline" or "Stack") { yield return node; yield break; }
         if (schema == "SerializableCollection" && node["children"] is JsonArray children)
             foreach (var child in children)
-                if (FindTimeline(child as JsonObject) is { } found) return found;
-        return null;
+                foreach (var timeline in FindTimelines(child as JsonObject, depth + 1))
+                    yield return timeline;
     }
 
     private static string Schema(JsonObject? node)
@@ -762,11 +831,53 @@ internal static partial class TimelineInterchangeService
     private sealed class OtioReader
     {
         private readonly string? _baseDirectory;
-        public Warnings Warnings { get; } = new();
+        public Warnings Warnings { get; private set; } = new();
         public double? FirstRate { get; private set; }
         private int _stacks;
+        private int _events;
 
-        public OtioReader(string? baseDirectory) => _baseDirectory = baseDirectory;
+        private readonly bool _preserveAafOffline;
+        private readonly string _sourceDocument;
+        private readonly string _offlineSession = Guid.NewGuid().ToString("N");
+        private int _offlineSerial;
+        private readonly Dictionary<string, string> _offlinePaths = new(StringComparer.Ordinal);
+        public OtioReader(string? baseDirectory, bool preserveAafOffline, string? sourceDocument)
+        {
+            _baseDirectory = baseDirectory;
+            _preserveAafOffline = preserveAafOffline;
+            _sourceDocument = sourceDocument ?? Guid.NewGuid().ToString("N");
+        }
+
+        public void BeginComposition()
+        {
+            Warnings = new Warnings();
+            FirstRate = null;
+        }
+
+        private (string Path, string Identity) OfflineReference(JsonObject clip, JsonObject? reference)
+        {
+            var metadata = (reference?["metadata"] as JsonObject)?["AAF"] as JsonObject;
+            var clipMetadata = (clip["metadata"] as JsonObject)?["AAF"] as JsonObject;
+            string Identity(JsonObject? m) => new[] { "MobID", "MobId", "SourceID", "SourceMobID" }
+                .Select(key => Text(m, key)).FirstOrDefault(v => !string.IsNullOrWhiteSpace(v)) ?? "";
+            var identity = Identity(metadata);
+            if (identity.Length == 0) identity = Identity(clipMetadata);
+            var name = Text(reference, "name");
+            if (name.Length == 0) name = Text(clip, "name");
+            var key = identity.Length > 0 ? identity : "unidentified-" + _offlineSession + "-" + (++_offlineSerial);
+            var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                Encoding.UTF8.GetBytes(_sourceDocument + "|" + key)));
+            var safeName = new string(name.Where(ch => !char.IsControl(ch) &&
+                !Path.GetInvalidFileNameChars().Contains(ch)).Take(100).ToArray()).Trim(' ', '.');
+            if (safeName.Length == 0) safeName = "AAF source";
+            if (!_offlinePaths.TryGetValue(key, out var path))
+            {
+                path = Path.Combine(_baseDirectory ?? Path.GetTempPath(), ".cryptic-aaf-offline",
+                    digest, safeName + ".offline");
+                _offlinePaths.Add(key, path);
+            }
+            return (path, "AAF source: " + name + "; MobID: " + key);
+        }
 
         private double? Seconds(JsonNode? time)
         {
@@ -774,7 +885,10 @@ internal static partial class TimelineInterchangeService
             var value = Number(time, "value");
             if (rate is not > 0 || value is null) return null;
             FirstRate ??= rate;
-            return value.Value / rate.Value;
+            var seconds = value.Value / rate.Value;
+            if (!double.IsFinite(seconds) || Math.Abs(seconds) > 172800)
+                throw new InvalidDataException("OTIO time is outside the supported range.");
+            return seconds;
         }
 
         private (double Start, double Duration)? Range(JsonNode? range)
@@ -832,6 +946,7 @@ internal static partial class TimelineInterchangeService
             foreach (var child in node["children"] as JsonArray ?? new JsonArray())
             {
                 if (child is not JsonObject item) continue;
+                if (++_events > 100000) throw new InvalidDataException("OTIO contains more than 100,000 events.");
                 var schema = Schema(item);
                 if (schema == "Transition")
                 {
@@ -899,12 +1014,16 @@ internal static partial class TimelineInterchangeService
                         {
                             var nestedStart = range?.Start ?? 0;
                             var lead = HeadHandle(nestedStart, 0, 1, false);
+                            var instanceMeta = (item["metadata"] as JsonObject)?[MetadataKey] as JsonObject;
+                            bool? suppress = instanceMeta?["suppress_embedded_audio"] is JsonValue flag &&
+                                flag.TryGetValue<bool>(out var value) ? value : null;
                             track.Items.Add(new ItemPlan(Name(item, "Nested sequence"),
                                 cursor - lead, duration + lead, nestedStart - lead, null,
                                 nested, 1, false, null, null,
                                 VideoTransition: pendingDissolve && pendingOverlap > 0
                                     ? VideoTransitionKind.Dissolve : VideoTransitionKind.None,
-                                VideoFadeIn: pendingDissolve ? pendingOverlap : 0));
+                                VideoFadeIn: pendingDissolve ? pendingOverlap : 0,
+                                SuppressEmbeddedAudio: suppress));
                         }
                         break;
                     }
@@ -916,6 +1035,12 @@ internal static partial class TimelineInterchangeService
                             break;
                         }
                         var path = ReferencePath(reference);
+                        string? offlineIdentity = null;
+                        if (path is null && _preserveAafOffline && Schema(reference) != "GeneratorReference")
+                        {
+                            (path, offlineIdentity) = OfflineReference(item, reference);
+                            Warnings.Add("{0} AAF clip(s) without usable media locators retained as offline edits.");
+                        }
                         if (path is null)
                         {
                             Warnings.Add(Schema(reference) == "GeneratorReference"
@@ -936,7 +1061,7 @@ internal static partial class TimelineInterchangeService
                             VideoFadeIn: pendingDissolve ? pendingOverlap : 0,
                             AudioTransition: pendingDissolve && pendingOverlap > 0
                                 ? AudioTransitionKind.Crossfade : AudioTransitionKind.None,
-                            AudioFadeIn: pendingDissolve ? pendingOverlap : 0));
+                            AudioFadeIn: pendingDissolve ? pendingOverlap : 0, OfflineIdentity: offlineIdentity));
                         break;
                     }
                     default:
@@ -945,6 +1070,8 @@ internal static partial class TimelineInterchangeService
                 }
                 lastAdjacent = track.Items.Count > countBefore ? track.Items.Count - 1 : -1;
                 cursor += Math.Max(0, duration);
+                if (!double.IsFinite(cursor) || cursor > 86400)
+                    throw new InvalidDataException("OTIO track exceeds 24 hours.");
                 pendingHead = 0;
                 pendingOverlap = 0;
                 pendingDissolve = false;
@@ -995,10 +1122,21 @@ internal static partial class TimelineInterchangeService
         {
             if (clip["media_references"] is JsonObject references)
             {
-                var key = Text(clip, "active_media_reference_key");
-                if (key.Length == 0) key = "DEFAULT_MEDIA";
-                return references[key] as JsonObject ??
-                    references.Select(p => p.Value).OfType<JsonObject>().FirstOrDefault();
+                // Explicit identity is authoritative, including when it is
+                // malformed. Never substitute a proxy or another recording.
+                if (clip.ContainsKey("active_media_reference_key"))
+                {
+                    var key = Text(clip, "active_media_reference_key");
+                    if (key.Length == 0 || references[key] is not JsonObject selected)
+                        throw new InvalidDataException("OTIO clip '" + Name(clip, "Unnamed") +
+                            "' has an invalid active media reference key.");
+                    return selected;
+                }
+                if (references["DEFAULT_MEDIA"] is JsonObject standard) return standard;
+                if (references.Count == 1 && references.First().Value is JsonObject only) return only;
+                if (references.Count == 0) return null;
+                throw new InvalidDataException("OTIO clip '" + Name(clip, "Unnamed") +
+                    "' has multiple media references but no unambiguous active reference.");
             }
             return clip["media_reference"] as JsonObject;
         }
@@ -1020,6 +1158,8 @@ internal static partial class TimelineInterchangeService
                     speed *= scalar;
                 else Warnings.Add("{0} clip effect(s) other than speed changes were ignored.");
             }
+            if (!double.IsFinite(speed) || Math.Abs(speed) > 1000)
+                throw new InvalidDataException("Invalid OTIO speed multiplier.");
             if (Math.Abs(speed) < 1e-9) return (0, true);
             return (speed, false);
         }
@@ -1029,9 +1169,14 @@ internal static partial class TimelineInterchangeService
     /// and minimum length a placeholder needs if the file is offline.</summary>
     public static IReadOnlyList<MediaNeed> MediaNeeds(ImportPlan plan)
     {
+        ValidateStackGraph(plan.Root);
+        var visited = new HashSet<StackPlan>(ReferenceEqualityComparer.Instance);
+        var keys = new HashSet<string>(StringComparer.Ordinal);
         var needs = new Dictionary<string, MediaNeed>(StringComparer.OrdinalIgnoreCase);
+        var ranges = new Dictionary<string, List<SourceRequirement>>(StringComparer.OrdinalIgnoreCase);
         void Visit(StackPlan stack)
         {
+            if (!visited.Add(stack) || (stack.Key.Length > 0 && !keys.Add(stack.Key))) return;
             foreach (var (track, video) in stack.Video.Select(t => (t, true))
                 .Concat(stack.Audio.Select(t => (t, false))))
                 foreach (var item in track.Items)
@@ -1042,21 +1187,27 @@ internal static partial class TimelineInterchangeService
                         continue;
                     }
                     if (item.MediaPath is null) continue;
+                    if (!ranges.TryGetValue(item.MediaPath, out var sourceRanges))
+                        ranges.Add(item.MediaPath, sourceRanges = new List<SourceRequirement>());
+                    sourceRanges.Add(new SourceRequirement(item.SourceStart, item.Duration, item.Speed,
+                        item.Freeze, item.AvailableStart, plan.FrameRate, item.UnresolvedTimecode, item.SingleAudioStreamRequired, item.RequiredAudioChannels));
                     var end = item.SourceStart - (item.AvailableStart ?? 0) +
-                        (item.Freeze ? 0 : item.Duration * Math.Abs(item.Speed));
+                        (item.Freeze ? 1 / (plan.FrameRate ?? SequenceFrameRate.Fps25).Value : item.Duration * Math.Abs(item.Speed));
                     var required = Math.Max(end, item.AvailableDuration ?? 0);
                     needs[item.MediaPath] = needs.TryGetValue(item.MediaPath, out var old)
                         ? old with
                         {
                             OnVideo = old.OnVideo || video,
                             OnAudio = old.OnAudio || !video,
-                            RequiredSeconds = Math.Max(old.RequiredSeconds, required)
+                            RequiredSeconds = Math.Max(old.RequiredSeconds, required),
+                            SourceTimecodeSeconds = old.SourceTimecodeSeconds == item.AvailableStart
+                                ? old.SourceTimecodeSeconds : null
                         }
-                        : new MediaNeed(item.MediaPath, video, !video, required);
+                        : new MediaNeed(item.MediaPath, video, !video, required, item.AvailableStart, item.OfflineIdentity);
                 }
         }
         Visit(plan.Root);
-        return needs.Values.ToArray();
+        return needs.Values.Select(n => n with { Requirements = ranges[n.Path] }).ToArray();
     }
 
     /// <summary>
@@ -1069,7 +1220,7 @@ internal static partial class TimelineInterchangeService
         IReadOnlyDictionary<string, MediaAsset> media, SequenceSettings fallback,
         List<string> warnings)
     {
-        var stacks = CountStacks(plan.Root, new HashSet<string>(StringComparer.Ordinal));
+        var stacks = ValidateStackGraph(plan.Root);
         if (project.Sequences.Count + stacks > 128)
             throw new InvalidOperationException(
                 $"Importing needs {stacks} new sequence(s); a project supports at most 128.");
@@ -1084,19 +1235,114 @@ internal static partial class TimelineInterchangeService
             settings = fallback with { FrameRate = settings.FrameRate, DropFrame = settings.DropFrame };
         if (!SequenceSettings.IsValid(settings)) settings = fallback;
         var builder = new SequenceBuilder(project, media, settings);
-        var root = builder.Build(plan.Root, SequenceName(plan.Name, "Imported timeline"));
-        warnings.AddRange(builder.Warnings.ToList());
-        return root;
+        try
+        {
+            var root = builder.Build(plan.Root, SequenceName(plan.Name, "Imported timeline"));
+            warnings.AddRange(builder.Warnings.ToList());
+            return root;
+        }
+        catch
+        {
+            // Direct service callers also get transaction semantics.
+            foreach (var created in builder.Created.AsEnumerable().Reverse())
+                project.Sequences.Remove(created);
+            throw;
+        }
     }
 
-    private static int CountStacks(StackPlan stack, HashSet<string> keys)
+    // Validate all occurrences, not just the first use of a sequence_id.
+    // A stack's own display name/source_range describe its instance, not
+    // its definition. The parent ItemPlan carries that instance geometry.
+    internal static int ValidateStackGraph(StackPlan root)
     {
-        var total = 1;
-        foreach (var item in stack.Video.Concat(stack.Audio).SelectMany(t => t.Items))
-            if (item.Nested is { } nested &&
-                (nested.Key.Length == 0 || keys.Add(nested.Key)))
-                total += CountStacks(nested, keys);
-        return total;
+        var active = new HashSet<StackPlan>(ReferenceEqualityComparer.Instance);
+        var activeKeys = new HashSet<string>(StringComparer.Ordinal);
+        var fingerprints = new Dictionary<StackPlan, (string Hash, int Height)>(ReferenceEqualityComparer.Instance);
+        var definitions = new Dictionary<string, string>(StringComparer.Ordinal);
+        int count = 0, events = 0;
+        string Visit(StackPlan stack, int depth)
+        {
+            if (depth > MaxNestingDepth || active.Contains(stack) ||
+                (stack.Key.Length > 0 && activeKeys.Contains(stack.Key)))
+                throw new InvalidDataException("Imported nested sequences contain a cycle or exceed the nesting limit.");
+            if (fingerprints.TryGetValue(stack, out var cached))
+            {
+                if (depth + cached.Height > MaxNestingDepth)
+                    throw new InvalidDataException("Imported nested sequences exceed the nesting limit.");
+                return cached.Hash;
+            }
+            int height = 0;
+            active.Add(stack);
+            if (stack.Key.Length > 0) activeKeys.Add(stack.Key);
+            object TrackDefinition(TrackPlan track)
+            {
+                var items = new List<object>(track.Items.Count);
+                foreach (var item in track.Items)
+                {
+                    if (++events > 100000)
+                        throw new InvalidDataException("Import contains more than 100,000 timeline edits.");
+                    var child = item.Nested is null ? null : Visit(item.Nested, depth + 1);
+                    if (item.Nested is not null)
+                        height = Math.Max(height, 1 + fingerprints[item.Nested].Height);
+                    items.Add(new { Edit = item with { Nested = null },
+                        ChildKey = item.Nested?.Key, Child = child });
+                }
+                return new { track.Name, track.Enabled, track.Duration, Items = items };
+            }
+            // Hash local normalized definitions and child hashes, not the
+            // full recursive subtrees at every level.
+            var definition = new {
+                Video = stack.Video.Select(TrackDefinition).ToArray(),
+                Audio = stack.Audio.Select(TrackDefinition).ToArray(),
+                Markers = stack.Markers.Select(m => new { m.Time, m.Name }).ToArray()
+            };
+            var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                JsonSerializer.SerializeToUtf8Bytes(definition)));
+            active.Remove(stack);
+            if (stack.Key.Length > 0)
+            {
+                activeKeys.Remove(stack.Key);
+                if (definitions.TryGetValue(stack.Key, out var existing))
+                {
+                    if (existing != hash)
+                        throw new InvalidDataException("Conflicting definitions of imported nested sequence: " + stack.Key);
+                }
+                else { definitions.Add(stack.Key, hash); count++; }
+            }
+            else count++;
+            if (count > 128) throw new InvalidDataException("Import exceeds the 128-sequence limit.");
+            fingerprints.Add(stack, (hash, height));
+            return hash;
+        }
+        Visit(root, 0);
+        return count;
+    }
+
+    // Absolute source coordinates from unresolved EDL placeholders cannot
+    // be passed as file-relative positions (or synthetic media durations).
+    // Conservatively require relink before any interchange export, including
+    // AAF via OTIO and sources reached through nested sequences.
+    internal static void ValidateExportSourceOrigins(EditorProject project, EditorSequence sequence)
+    {
+        var unresolved = project.Media.Where(m => m.InterchangeUnresolvedTimecode)
+            .ToDictionary(m => m.Id, m => m.Name, StringComparer.Ordinal);
+        if (unresolved.Count == 0) return;
+        var sequences = project.Sequences.ToDictionary(s => s.Id, StringComparer.Ordinal);
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        var pending = new Stack<EditorSequence>();
+        pending.Push(sequence);
+        while (pending.TryPop(out var current))
+        {
+            if (!visited.Add(current.Id)) continue;
+            foreach (var clip in current.Clips)
+            {
+                if (unresolved.TryGetValue(clip.MediaId, out var name))
+                    throw new InvalidDataException("Relink media with unresolved source timecode before exporting: " + name);
+                if (!string.IsNullOrEmpty(clip.SourceSequenceId) &&
+                    sequences.TryGetValue(clip.SourceSequenceId, out var child))
+                    pending.Push(child);
+            }
+        }
     }
 
     private static string SequenceName(string name, string fallback)
@@ -1112,6 +1358,12 @@ internal static partial class TimelineInterchangeService
         private readonly IReadOnlyDictionary<string, MediaAsset> _media;
         private readonly SequenceSettings _settings;
         private readonly Dictionary<string, EditorSequence> _byKey = new(StringComparer.Ordinal);
+        private readonly Dictionary<StackPlan, EditorSequence> _byStack = new(ReferenceEqualityComparer.Instance);
+        public List<EditorSequence> Created { get; } = new();
+        private readonly Dictionary<string, double> _sequenceDurations = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, bool> _sequenceAudio = new(StringComparer.Ordinal);
+        private readonly HashSet<TimelineClip> _implicitNestedOwnership = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<string, MediaAsset> _assetsById;
         public Warnings Warnings { get; } = new();
 
         public SequenceBuilder(EditorProject project, IReadOnlyDictionary<string, MediaAsset> media,
@@ -1120,6 +1372,8 @@ internal static partial class TimelineInterchangeService
             _project = project;
             _media = media;
             _settings = settings;
+            _assetsById = media.Values.GroupBy(a => a.Id, StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
         }
 
         private SequenceFrameRate Rate => _settings.FrameRate;
@@ -1127,21 +1381,24 @@ internal static partial class TimelineInterchangeService
 
         public EditorSequence Build(StackPlan stack, string name)
         {
+            if (_byStack.TryGetValue(stack, out var same)) return same;
             if (stack.Key.Length > 0 && _byKey.TryGetValue(stack.Key, out var existing))
                 return existing;
             var sequence = _project.CreateSequence(name, _settings);
+            Created.Add(sequence);
+            _byStack.Add(stack, sequence);
             if (stack.Key.Length > 0) _byKey[stack.Key] = sequence;
 
             var video = stack.Video.ToList();
             var audio = stack.Audio.ToList();
+            if (video.Count == 0) video.Add(new TrackPlan { Name = "V1" });
+            if (audio.Count == 0) audio.Add(new TrackPlan { Name = "A1" });
             while (video.Count + audio.Count > EditorProject.MaxTracks)
             {
                 if (audio.Count > 1 && audio.Count >= video.Count) audio.RemoveAt(audio.Count - 1);
                 else video.RemoveAt(video.Count - 1);
                 Warnings.Add($"{{0}} track(s) beyond the {EditorProject.MaxTracks}-track limit were left out.");
             }
-            if (video.Count == 0) video.Add(new TrackPlan { Name = "V1" });
-            if (audio.Count == 0) audio.Add(new TrackPlan { Name = "A1" });
 
             // Editor order: video top-first (Vn…V1), then audio An…A1.
             var ordered = Enumerable.Range(0, video.Count).Reverse()
@@ -1161,7 +1418,53 @@ internal static partial class TimelineInterchangeService
                 foreach (var item in ordered[index].Plan.Items)
                     AddClip(sequence, item, index,
                         ordered[index].Kind == TimelineTrackKind.Audio, hasAudioClips);
+            // Separate audio owns an overlapping use of the same nested
+            // soundtrack, including J/L cuts. Unrelated later uses remain
+            // audible. Explicit per-instance metadata takes precedence.
+            var audioChildren = sequence.Clips.Where(c => c.IsAudio && !string.IsNullOrEmpty(c.SourceSequenceId))
+                .GroupBy(c => c.SourceSequenceId!, StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g =>
+                {
+                    var intervals = new List<(double Start, double End)>();
+                    foreach (var clip in g.OrderBy(c => c.Start))
+                    {
+                        var end = clip.Start + clip.Duration;
+                        if (intervals.Count > 0 && clip.Start <= intervals[^1].End)
+                            intervals[^1] = (intervals[^1].Start, Math.Max(intervals[^1].End, end));
+                        else intervals.Add((clip.Start, end));
+                    }
+                    return intervals;
+                }, StringComparer.Ordinal);
+            foreach (var picture in sequence.Clips.Where(c => !c.IsAudio && _implicitNestedOwnership.Contains(c)))
+            {
+                if (!audioChildren.TryGetValue(picture.SourceSequenceId!, out var intervals)) continue;
+                int lo = 0, hi = intervals.Count;
+                while (lo < hi)
+                {
+                    int mid = lo + (hi - lo) / 2;
+                    if (intervals[mid].End <= picture.Start + 1e-7) lo = mid + 1;
+                    else hi = mid;
+                }
+                picture.SuppressEmbeddedAudio = lo < intervals.Count &&
+                    intervals[lo].Start < picture.Start + picture.Duration - 1e-7;
+            }
             LinkPairs(sequence);
+            _sequenceDurations.Add(sequence.Id, sequence.DurationSeconds);
+            // Match the renderer's stream capability test, including audio
+            // supplied by a nested child or by an unlinked picture clip.
+            // Mute state does not remove the underlying audio stream.
+            var linkedAudio = sequence.Clips.Where(c => c.IsAudio && !string.IsNullOrEmpty(c.LinkGroupId))
+                .Select(c => c.LinkGroupId).ToHashSet(StringComparer.Ordinal);
+            _sequenceAudio.Add(sequence.Id, sequence.Clips.Any(c =>
+            {
+                if (!c.IsAudio && (c.SuppressEmbeddedAudio ||
+                    (!string.IsNullOrEmpty(c.LinkGroupId) && linkedAudio.Contains(c.LinkGroupId))))
+                    return false;
+                if (!string.IsNullOrEmpty(c.SourceSequenceId))
+                    return _sequenceAudio.TryGetValue(c.SourceSequenceId, out var childAudio) && childAudio;
+                return (c.IsAudio || !c.SuppressEmbeddedAudio) &&
+                    _assetsById.TryGetValue(c.MediaId, out var asset) && asset.HasAudio;
+            }));
 
             foreach (var (time, markerName) in stack.Markers.Take(10000))
             {
@@ -1196,11 +1499,21 @@ internal static partial class TimelineInterchangeService
             {
                 var nested = Build(item.Nested, SequenceName(
                     item.Nested.Name.Length > 0 ? item.Nested.Name : item.Name, "Nested sequence"));
-                sequence.Clips.Add(new TimelineClip
+                if (audioTrack && !_sequenceAudio[nested.Id])
+                {
+                    Warnings.Add("{0} nested audio edit(s) referenced silent sequences and were left as gaps.");
+                    return;
+                }
+                var sourceStart = Math.Max(0, item.SourceStart);
+                if (!_sequenceDurations.TryGetValue(nested.Id, out var childDuration) ||
+                    childDuration <= 0 || sourceStart + duration > childDuration + .05)
+                    throw new InvalidDataException($"Nested edit '{item.Name}' exceeds the representable duration of '{nested.Name}'. Trailing gaps or unsupported edits need manual conform before import.");
+                var nestedClip = new TimelineClip
                 {
                     Name = ClipName(item.Name), SourceSequenceId = nested.Id,
                     TrackIndex = track, Start = start, Duration = duration,
-                    SourceIn = Math.Max(0, item.SourceStart), IsAudio = audioTrack,
+                    SourceIn = sourceStart, IsAudio = audioTrack,
+                    SuppressEmbeddedAudio = !audioTrack && item.SuppressEmbeddedAudio == true,
                     VideoTransition = audioTrack ? VideoTransitionKind.None :
                         item.VideoTransition,
                     VideoFadeIn = audioTrack ? 0 :
@@ -1209,7 +1522,9 @@ internal static partial class TimelineInterchangeService
                         AudioTransitionKind.None,
                     AudioFadeIn = audioTrack ?
                         Math.Clamp(item.AudioFadeIn, 0, duration) : 0
-                });
+                };
+                if (!audioTrack && item.SuppressEmbeddedAudio is null) _implicitNestedOwnership.Add(nestedClip);
+                sequence.Clips.Add(nestedClip);
                 return;
             }
 
@@ -1225,14 +1540,23 @@ internal static partial class TimelineInterchangeService
                 return;
             }
 
+            if (audioTrack && item.SingleAudioStreamRequired && asset.AudioStreamCount != 1)
+            {
+                Warnings.Add("{0} FCPXML audio edit(s) require a verified single audio stream; left muted for manual conform.");
+                return;
+            }
+            if (audioTrack && item.RequiredAudioChannels is { } expected && asset.AudioChannelCount != expected)
+            {
+                Warnings.Add("{0} FCPXML audio edit(s) have incompatible or unverified channel counts; left muted for manual conform.");
+                return;
+            }
             var remap = new ClipTimeRemap();
             double sourceIn = 0;
             if (!asset.IsStillImage)
             {
-                var timecode = TimelineInterchangeService.SourceTimecodeFrames(asset, _settings) /
-                    Rate.Value;
-                var offset = item.AvailableStart ??
-                    (timecode > 0 && item.SourceStart >= timecode - .5 ? timecode : 0);
+                var offset = ResolveSourceOffset(asset, Rate, item.SourceStart, item.AvailableStart, item.UnresolvedTimecode);
+                if (!double.IsFinite(offset))
+                    throw new InvalidDataException("Could not resolve source timecode for " + item.Name);
                 var first = Math.Max(0, item.SourceStart - offset);
                 var speed = Math.Abs(item.Speed);
                 if (item.Freeze)
@@ -1256,6 +1580,9 @@ internal static partial class TimelineInterchangeService
                     }
                     // Keep the source range inside the file so the clip renders.
                     var available = asset.DurationSeconds - first;
+                    if (item.RequireFullSourceRange && (item.SourceStart - offset < -.5 / Rate.Value ||
+                        duration * speed > available + .5 / Rate.Value))
+                        throw new InvalidDataException("Insufficient source handles for EDL dissolve: " + item.Name);
                     if (duration * speed > available + .05)
                     {
                         duration = Snap(Math.Max(0, available) / speed);
@@ -1270,6 +1597,7 @@ internal static partial class TimelineInterchangeService
                 }
             }
 
+            var space = _settings.FitWithin(FfmpegMediaService.PreviewWidth, FfmpegMediaService.PreviewHeight);
             var clip = new TimelineClip
             {
                 Name = ClipName(item.Name), MediaId = asset.Id, TrackIndex = track,
@@ -1281,32 +1609,94 @@ internal static partial class TimelineInterchangeService
                 AudioFadeIn = audioTrack ? Math.Clamp(item.AudioFadeIn, 0, duration) : 0,
                 // Explicit audio tracks carry the sound in OTIO; a video
                 // clip's own soundtrack would otherwise play twice.
-                SuppressEmbeddedAudio = !audioTrack && hasAudioClips,
+                SuppressEmbeddedAudio = !audioTrack && ((item.SuppressEmbeddedAudio ?? hasAudioClips) ||
+                    (asset.InterchangeOffline && !asset.HasAudio)),
+                Opacity = audioTrack ? 1 : item.Opacity,
+                Zoom = audioTrack ? 1 : item.Zoom,
+                RotationDegrees = audioTrack ? 0 : item.Rotation,
+                PositionX = audioTrack ? 0 : item.XHeightFraction * space.Height,
+                PositionY = audioTrack ? 0 : item.YHeightFraction * space.Height,
+                VolumeDb = audioTrack ? item.VolumeDb : 0,
                 Fit = audioTrack ? CanvasFit.Fit : EditorProject.DefaultCanvasFit(asset, _settings)
             };
             sequence.Clips.Add(clip);
         }
 
-        /// <summary>Link each video clip to an audio clip of the same source
-        /// with identical timing, matching how the editor pairs media.</summary>
+        /// <summary>Ordered source positions with a successor index for consumed
+        /// candidates. Each search is O(log n); consumed runs are skipped by
+        /// path compression rather than repeatedly scanning matching clips.</summary>
+        private sealed class PairCandidates
+        {
+            public List<(double Source, int Index)> Items { get; } = new();
+            private int[] _next = Array.Empty<int>();
+
+            public void Prepare()
+            {
+                Items.Sort();
+                _next = Enumerable.Range(0, Items.Count + 1).ToArray();
+            }
+
+            private int Next(int i)
+            {
+                int root = i;
+                while (_next[root] != root) root = _next[root];
+                while (_next[i] != i)
+                {
+                    int previous = _next[i];
+                    _next[i] = root;
+                    i = previous;
+                }
+                return root;
+            }
+
+            public int Take(double source, double tolerance)
+            {
+                int lo = 0, hi = Items.Count;
+                while (lo < hi)
+                {
+                    int mid = lo + (hi - lo) / 2;
+                    if (Items[mid].Source - source <= -tolerance) lo = mid + 1;
+                    else hi = mid;
+                }
+                int index = Next(lo);
+                if (index == Items.Count || Math.Abs(Items[index].Source - source) >= tolerance)
+                    return -1;
+                _next[index] = Next(index + 1);
+                return Items[index].Index;
+            }
+        }
+
         private void LinkPairs(EditorSequence sequence)
         {
             var tolerance = .5 / Rate.Value;
-            var audio = sequence.Clips.Where(c => c.IsAudio).ToList();
-            foreach (var picture in sequence.Clips.Where(c => !c.IsAudio).ToArray())
+            // Start/duration were snapped by AddClip. Partition on exact
+            // frames, source identity and retime mode; then search by source
+            // position, retaining distinct audio clips at identical times.
+            (string Media, string? Nested, long Start, long Duration, bool Reverse, double Speed) Key(TimelineClip c) =>
+                (c.MediaId, c.SourceSequenceId, SequenceTimecode.FrameAt(c.Start, Rate),
+                    SequenceTimecode.FrameAt(c.Duration, Rate),
+                    c.TimeRemap.Enabled && c.TimeRemap.Reverse, c.TimeRemap.SpeedAt(0));
+            var audio = new Dictionary<(string, string?, long, long, bool, double), PairCandidates>();
+            var clips = sequence.Clips;
+            for (int i = 0; i < clips.Count; i++)
             {
-                var partner = audio.FirstOrDefault(a =>
-                    string.IsNullOrEmpty(a.LinkGroupId) &&
-                    a.MediaId == picture.MediaId &&
-                    a.SourceSequenceId == picture.SourceSequenceId &&
-                    Math.Abs(a.Start - picture.Start) < tolerance &&
-                    Math.Abs(a.Duration - picture.Duration) < tolerance &&
-                    Math.Abs(a.SourceIn - picture.SourceIn) < tolerance);
-                if (partner is null) continue;
+                var clip = clips[i];
+                if (!clip.IsAudio || !string.IsNullOrEmpty(clip.LinkGroupId)) continue;
+                var key = Key(clip);
+                if (!audio.TryGetValue(key, out var candidates))
+                    audio.Add(key, candidates = new PairCandidates());
+                candidates.Items.Add((clip.SourceIn, i));
+            }
+            foreach (var candidates in audio.Values) candidates.Prepare();
+            foreach (var picture in clips)
+            {
+                if (picture.IsAudio || !string.IsNullOrEmpty(picture.LinkGroupId) ||
+                    !audio.TryGetValue(Key(picture), out var candidates)) continue;
+                int index = candidates.Take(picture.SourceIn, tolerance);
+                if (index < 0) continue;
                 var group = Guid.NewGuid().ToString("N");
                 picture.LinkGroupId = group;
-                partner.LinkGroupId = group;
-                audio.Remove(partner);
+                clips[index].LinkGroupId = group;
             }
         }
     }

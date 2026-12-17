@@ -70,8 +70,13 @@ internal static partial class ProjectFileService
                 VideoCodec = m.VideoCodec, AudioCodec = m.AudioCodec,
                 PixelFormat = m.PixelFormat, AudioSampleRate = m.AudioSampleRate,
                 AudioChannelLayout = m.AudioChannelLayout,
+                AudioStreamCount = m.AudioStreamCount,
+                AudioChannelCount = m.AudioChannelCount,
                 RotationDegrees = m.RotationDegrees,
                 SourceTimecode = m.SourceTimecode,
+                InterchangeOffline = m.InterchangeOffline,
+                InterchangeUnresolvedTimecode = m.InterchangeUnresolvedTimecode,
+                InterchangeIdentity = m.InterchangeIdentity,
                 SourceSettings = m.SourceSettings, Camera = m.Camera, SourceGeneration = m.SourceGeneration,
                 ColourInfo = m.ColourInfo,
                 BinId = m.BinId, Tags = m.Tags, Rating = m.Rating,
@@ -102,6 +107,47 @@ internal static partial class ProjectFileService
                 Clips = seq.Clips.Select(clip => CaptureClip(clip, directory,includeMasks)).ToList()
             }).ToList()
         };
+    }
+
+    /// <summary>Validate the exact proposed document before publishing an
+    /// interchange transaction. Both arguments are detached save snapshots.
+    /// No file or live model is modified.</summary>
+    internal static void ValidateInterchangeAdmission(ProjectFile current, ProjectFile imported,
+        IReadOnlySet<string> addedMediaIds, IReadOnlySet<string> expandedMediaIds)
+    {
+        var byId = current.Media.ToDictionary(m => m.Id, StringComparer.Ordinal);
+        foreach (var asset in imported.Media)
+        {
+            if (addedMediaIds.Contains(asset.Id))
+                current.Media.Add(asset);
+            else if (expandedMediaIds.Contains(asset.Id))
+            {
+                var old = byId[asset.Id];
+                old.DurationSeconds = Math.Max(old.DurationSeconds, asset.DurationSeconds);
+                old.HasVideo |= asset.HasVideo;
+                old.HasAudio |= asset.HasAudio;
+                old.AudioStreamCount = asset.AudioStreamCount;
+                old.AudioChannelCount = asset.AudioChannelCount;
+            }
+        }
+        current.Sequences.AddRange(imported.Sequences);
+        current.ActiveSequenceId = imported.ActiveSequenceId;
+        current.PlayheadSeconds = imported.PlayheadSeconds;
+        current.ZoomPixelsPerSecond = imported.ZoomPixelsPerSecond;
+        current.Tracks = imported.Tracks;
+        current.AudioTracks = imported.AudioTracks;
+        current.MasterAudio = imported.MasterAudio;
+        current.LockedTracks = imported.LockedTracks;
+        current.Markers = imported.Markers;
+        Validate(current);
+        using var counter = new BoundedProjectWriteStream(Stream.Null, MaximumProjectBytes);
+        JsonSerializer.Serialize(counter, current, JsonOptions);
+    }
+
+    internal static void ValidateInterchangeCounts(int sequences, int media, long clips)
+    {
+        if (sequences > MaxSequences || media > MaxMedia || clips > MaxClips)
+            throw new InvalidDataException($"Interchange would exceed the project limits ({MaxSequences} sequences, {MaxMedia} media files, {MaxClips} clips).");
     }
 
     // Exact serialized size of the rest of the document (no large
@@ -369,8 +415,13 @@ internal static partial class ProjectFileService
                 PixelFormat = item.PixelFormat ?? "",
                 AudioSampleRate = item.AudioSampleRate,
                 AudioChannelLayout = item.AudioChannelLayout ?? "",
+                AudioStreamCount = item.AudioStreamCount,
+                AudioChannelCount = item.AudioChannelCount,
                 RotationDegrees = item.RotationDegrees,
                 SourceTimecode = item.SourceTimecode ?? "",
+                InterchangeOffline = item.InterchangeOffline,
+                InterchangeUnresolvedTimecode = item.InterchangeOffline && item.InterchangeUnresolvedTimecode,
+                InterchangeIdentity = item.InterchangeIdentity ?? "",
                 SourceSettings = item.SourceSettings ?? new(), Camera = item.Camera ?? new(),
                 SourceGeneration = item.SourceGeneration ?? "",
                 ColourInfo = item.ColourInfo ?? new MediaColourInfo(),
@@ -562,8 +613,13 @@ internal sealed class MediaEntry
     public string PixelFormat { get; set; } = "";
     public int AudioSampleRate { get; set; }
     public string AudioChannelLayout { get; set; } = "";
+    public int? AudioStreamCount { get; set; }
+    public int? AudioChannelCount { get; set; }
     public int RotationDegrees { get; set; }
     public string SourceTimecode { get; set; } = "";
+    public bool InterchangeOffline { get; set; }
+    public bool InterchangeUnresolvedTimecode { get; set; }
+    public string InterchangeIdentity { get; set; } = "";
     public SourceMediaSettings? SourceSettings { get; set; } = new();
     public string? SourceGeneration { get; set; } = "";
     public CameraMetadata? Camera { get; set; } = new();

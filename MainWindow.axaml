@@ -31,8 +31,8 @@
               <MenuItem Header="Export Diagnostics…" Click="ExportDiagnostics_Click"/>
               <Separator/>
               <MenuItem Header="Export Video…" Click="Export_Click"/>
-              <MenuItem Header="Export Timeline (OTIO / FCP7 XML / EDL)…" Click="ExportTimelineInterchange_Click"/>
-              <MenuItem Header="Import Timeline (OTIO / FCP7 XML / EDL)…" Click="ImportTimelineInterchange_Click"/>
+              <MenuItem Header="Export Timeline (OTIO / FCP7 XML / FCPXML / AAF / EDL)…" Click="ExportTimelineInterchange_Click"/>
+              <MenuItem Header="Import Timeline (OTIO / FCP7 XML / FCPXML / AAF / EDL)…" Click="ImportTimelineInterchange_Click"/>
             </MenuItem>
           </Menu>
           <Menu Background="Transparent" VerticalAlignment="Center">

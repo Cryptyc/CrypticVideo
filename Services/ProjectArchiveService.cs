@@ -208,6 +208,8 @@ internal static class ProjectArchiveService
                     entry.PixelFormat = info.PixelFormat;
                     entry.AudioSampleRate = info.AudioSampleRate;
                     entry.AudioChannelLayout = info.AudioChannelLayout;
+                    entry.AudioStreamCount = info.AudioStreamCount;
+                    entry.AudioChannelCount = info.AudioChannelCount;
                     entry.RotationDegrees = info.RotationDegrees;
                     entry.SourceTimecode = info.SourceTimecode;
                     // Preserve the original verified Rec.709 source

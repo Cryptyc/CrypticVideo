@@ -17,6 +17,7 @@ internal static partial class TimelineInterchangeService
     public static InterchangeExport ExportFcp7Xml(
         EditorProject project, EditorSequence sequence)
     {
+        ValidateExportSourceOrigins(project, sequence);
         var warnings = new Warnings();
         var rate = sequence.Settings.FrameRate;
         var media = project.Media.GroupBy(m => m.Id, StringComparer.Ordinal)
@@ -210,6 +211,15 @@ internal static partial class TimelineInterchangeService
     public static ImportPlan ParseFcp7Xml(string xml, string? baseDirectory,
         SequenceSettings fallback)
     {
+        var plans = ParseFcp7Compositions(xml, baseDirectory, fallback);
+        if (plans.Count > 1)
+            plans[0].Warnings.Add($"FCP7 XML contains {plans.Count} compositions; this single-plan caller selected only the first.");
+        return plans[0];
+    }
+
+    public static IReadOnlyList<ImportPlan> ParseFcp7Compositions(string xml, string? baseDirectory,
+        SequenceSettings fallback)
+    {
         if (Encoding.UTF8.GetByteCount(xml) > MaxImportBytes)
             throw new InvalidDataException("XML timeline is larger than 64 MB.");
         XDocument document;
@@ -235,9 +245,31 @@ internal static partial class TimelineInterchangeService
             version is < 1 or > 5)
             throw new InvalidDataException(
                 "Expected Final Cut Pro 7 xmeml version 1–5, not FCPXML or another XML format.");
-        var sequence = document.Root.Element("sequence") ??
-            document.Root.Descendants("sequence").FirstOrDefault() ??
-            throw new InvalidDataException("FCP7 XML contains no sequence.");
+        // Nested clip definitions are not independent compositions. Import
+        // top-level sequences (including project/bin children) in document order.
+        var sequences = document.Root.Descendants("sequence")
+            .Where(s => !s.Ancestors("sequence").Any() && s.Element("media") is not null)
+            .Take(129).ToArray();
+        if (sequences.Length == 0 || sequences.Length > 128)
+            throw new InvalidDataException("FCP7 XML must contain between 1 and 128 readable top-level sequences.");
+        if (document.Descendants().Where(e => e.Name.LocalName is "clipitem" or "transitionitem").Take(100001).Count() > 100000)
+            throw new InvalidDataException("FCP7 XML contains more than 100,000 clip/transition events across compositions.");
+        var filesById = document.Descendants("file")
+            .Where(f => f.Attribute("id") is not null && f.Element("pathurl") is not null)
+            .GroupBy(f => (string)f.Attribute("id")!, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g =>
+            {
+                var first = g.First();
+                if (g.Any(f => !string.Equals(XmlText(first, "pathurl"), XmlText(f, "pathurl"), StringComparison.Ordinal)))
+                    throw new InvalidDataException("Conflicting FCP7 XML file definitions for " + g.Key);
+                return first;
+            }, StringComparer.Ordinal);
+        return sequences.Select(sequence => ParseFcp7Composition(sequence, filesById, baseDirectory, fallback)).ToArray();
+    }
+
+    private static ImportPlan ParseFcp7Composition(XElement sequence,
+        IReadOnlyDictionary<string, XElement> filesById, string? baseDirectory, SequenceSettings fallback)
+    {
         var settingsNode = sequence.Element("rate");
         var baseRate = ParseXmlInt(settingsNode, "timebase", fallback.FrameRate.TimecodeBase);
         var ntsc = string.Equals(XmlText(settingsNode, "ntsc"), "TRUE",
@@ -249,11 +281,6 @@ internal static partial class TimelineInterchangeService
         var properties = video?.Element("format")?.Element("samplecharacteristics");
         var root = new StackPlan { Name = XmlText(sequence, "name") };
         var warnings = new List<string>();
-        var filePaths = document.Descendants("file")
-            .Where(f => f.Attribute("id") is not null && f.Element("pathurl") is not null)
-            .GroupBy(f => (string)f.Attribute("id")!, StringComparer.Ordinal)
-            .ToDictionary(g => g.Key, g => XmlText(g.First(), "pathurl"),
-                StringComparer.Ordinal);
         var dropped = 0;
         var unlinked = 0;
         var unsupported = 0;
@@ -318,11 +345,10 @@ internal static partial class TimelineInterchangeService
                         continue;
                     }
                     var file = child.Element("file");
-                    var pathUrl = XmlText(file, "pathurl");
-                    if (pathUrl.Length == 0 &&
-                        (string?)file?.Attribute("id") is { } fileId)
-                        filePaths.TryGetValue(fileId, out pathUrl);
-                    var path = LocalPathFromUrl(pathUrl ?? "", baseDirectory);
+                    if (XmlText(file, "pathurl").Length == 0 &&
+                        (string?)file?.Attribute("id") is { } fileId && filesById.TryGetValue(fileId, out var definition))
+                        file = definition;
+                    var path = LocalPathFromUrl(XmlText(file, "pathurl"), baseDirectory);
                     if (path is null)
                     {
                         unlinked++;
@@ -332,17 +358,26 @@ internal static partial class TimelineInterchangeService
                         child.Elements("filter").Any())
                         unsupported++;
                     var sourceIn = ParseXmlLong(child, "in", 0);
-                    var sourceOut = ParseXmlLong(child, "out",
-                        sourceIn + endFrame - startFrame);
                     var frames = endFrame - startFrame;
+                    // Source in/out use the clipitem timebase, not necessarily
+                    // the record timebase (e.g. 50 fps source in a 25 fps edit).
+                    var sourceRateNode = child.Element("rate") ?? file?.Element("rate");
+                    var sourceBase = ParseXmlInt(sourceRateNode, "timebase", rate.TimecodeBase);
+                    var sourceNtsc = string.Equals(XmlText(sourceRateNode, "ntsc"), "TRUE", StringComparison.OrdinalIgnoreCase);
+                    var sourceRate = sourceRateNode is null ? rate :
+                        SequenceFrameRate.Nearest(sourceNtsc ? sourceBase * 1000.0 / 1001.0 : sourceBase) ?? rate;
+                    // Infer a unity-speed source out in SOURCE frames only
+                    // when it is absent, never when explicitly malformed.
+                    var sourceOut = child.Element("out") is null
+                        ? sourceIn + SequenceTimecode.FrameAt(frames / rate.Value, sourceRate)
+                        : ParseXmlLong(child, "out", -1);
                     if (sourceIn < 0 || sourceOut < 0 ||
-                        sourceIn > 24L * 3600 * 60 ||
-                        sourceOut > 24L * 3600 * 60)
+                        sourceIn > 24L * 3600 * 60 || sourceOut > 24L * 3600 * 60)
                     {
                         dropped++;
                         continue;
                     }
-                    var speed = (sourceOut - sourceIn) / (double)frames;
+                    var speed = ((sourceOut - sourceIn) / sourceRate.Value) / (frames / rate.Value);
                     var freeze = Math.Abs(speed) < 1e-9;
                     // The shared builder's reverse contract expects the
                     // lower source boundary plus a negative rate, not the
@@ -352,18 +387,29 @@ internal static partial class TimelineInterchangeService
                         XmlText(child, "name") is { Length: > 0 } name
                             ? name : Path.GetFileName(path),
                         startFrame / rate.Value, frames / rate.Value,
-                        lowerSource / rate.Value, path, null, speed, freeze,
+                        lowerSource / sourceRate.Value, path, null, speed, freeze,
                         // xmeml <in>/<out> already count from the first
                         // frame of the file, never from its start timecode.
                         AvailableStart: 0, AvailableDuration: null));
                 }
+                // Sort once, then locate each transition's incoming edit
+                // with a binary search. Do not rescan the complete track.
+                var byStart = plan.Items.Select((item, index) =>
+                    (Frame: SequenceTimecode.FrameAt(item.Start, rate), Index: index))
+                    .OrderBy(p => p.Frame).ThenBy(p => p.Index).ToArray();
                 foreach (var (start, end, kind) in transitions)
                 {
-                    var incoming = plan.Items.FindIndex(item =>
-                        Math.Abs(item.Start - start / rate.Value) <= 1 / rate.Value ||
-                        item.Start > start / rate.Value &&
-                        item.Start < end / rate.Value + 1 / rate.Value);
-                    if (incoming < 0) { unknownTransitions++; continue; }
+                    int lo = 0, hi = byStart.Length;
+                    long minimum = Math.Max(0, start - 1);
+                    while (lo < hi)
+                    {
+                        int mid = lo + (hi - lo) / 2;
+                        if (byStart[mid].Frame < minimum) lo = mid + 1;
+                        else hi = mid;
+                    }
+                    if (lo >= byStart.Length || byStart[lo].Frame > end)
+                    { unknownTransitions++; continue; }
+                    var incoming = byStart[lo].Index;
                     var clip = plan.Items[incoming];
                     var fade = Math.Min(clip.Duration, (end - start) / rate.Value);
                     var dissolve = kind.Contains("Dissolve",
