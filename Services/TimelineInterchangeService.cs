@@ -675,8 +675,12 @@ internal static partial class TimelineInterchangeService
         bool? SuppressEmbeddedAudio = null, double Zoom = 1, double Rotation = 0,
         double XHeightFraction = 0, double YHeightFraction = 0, string? OfflineIdentity = null);
 
+    internal sealed record SourceRequirement(double SourceStart, double Duration, double Speed,
+        bool Freeze, double? AvailableStart, SequenceFrameRate? FrameRate);
+
     internal sealed record MediaNeed(string Path, bool OnVideo, bool OnAudio,
-        double RequiredSeconds, double? SourceTimecodeSeconds = null, string? OfflineIdentity = null);
+        double RequiredSeconds, double? SourceTimecodeSeconds = null, string? OfflineIdentity = null,
+        IReadOnlyList<SourceRequirement>? Requirements = null);
 
     public static ImportPlan ParseOtio(string json, string? baseDirectory)
     {
@@ -1119,6 +1123,7 @@ internal static partial class TimelineInterchangeService
     public static IReadOnlyList<MediaNeed> MediaNeeds(ImportPlan plan)
     {
         var needs = new Dictionary<string, MediaNeed>(StringComparer.OrdinalIgnoreCase);
+        var ranges = new Dictionary<string, List<SourceRequirement>>(StringComparer.OrdinalIgnoreCase);
         void Visit(StackPlan stack)
         {
             foreach (var (track, video) in stack.Video.Select(t => (t, true))
@@ -1131,6 +1136,10 @@ internal static partial class TimelineInterchangeService
                         continue;
                     }
                     if (item.MediaPath is null) continue;
+                    if (!ranges.TryGetValue(item.MediaPath, out var sourceRanges))
+                        ranges.Add(item.MediaPath, sourceRanges = new List<SourceRequirement>());
+                    sourceRanges.Add(new SourceRequirement(item.SourceStart, item.Duration, item.Speed,
+                        item.Freeze, item.AvailableStart, plan.FrameRate));
                     var end = item.SourceStart - (item.AvailableStart ?? 0) +
                         (item.Freeze ? 1 / (plan.FrameRate ?? SequenceFrameRate.Fps25).Value : item.Duration * Math.Abs(item.Speed));
                     var required = Math.Max(end, item.AvailableDuration ?? 0);
@@ -1147,7 +1156,7 @@ internal static partial class TimelineInterchangeService
                 }
         }
         Visit(plan.Root);
-        return needs.Values.ToArray();
+        return needs.Values.Select(n => n with { Requirements = ranges[n.Path] }).ToArray();
     }
 
     /// <summary>
@@ -1320,10 +1329,7 @@ internal static partial class TimelineInterchangeService
             double sourceIn = 0;
             if (!asset.IsStillImage)
             {
-                var timecode = TimelineInterchangeService.SourceTimecodeFrames(asset, _settings) /
-                    Rate.Value;
-                var offset = item.AvailableStart ??
-                    (timecode > 0 && item.SourceStart >= timecode - .5 ? timecode : 0);
+                var offset = ResolveSourceOffset(asset, Rate, item.SourceStart, item.AvailableStart);
                 var first = Math.Max(0, item.SourceStart - offset);
                 var speed = Math.Abs(item.Speed);
                 if (item.Freeze)

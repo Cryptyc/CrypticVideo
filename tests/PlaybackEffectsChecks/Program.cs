@@ -6450,6 +6450,44 @@ Check("FCPXML split edits, gap timing, default asset duration and channel safety
         sequence.Clips.Single(c => c.IsAudio).SourceIn == 2, "Native split edit build");
 });
 
+Check("FCPXML implicit transition keeps the following edit at the overlap", () =>
+{
+    var xml = """
+        <fcpxml version="1.10"><resources><format id="f" frameDuration="1/25s"/>
+        <asset id="a" start="0s" duration="20s" hasVideo="1" src="a.mov"/></resources>
+        <event><project name="Overlap"><sequence format="f"><spine>
+        <asset-clip ref="a" duration="5s"/><transition duration="2s"/>
+        <asset-clip ref="a" start="5s" duration="5s"/>
+        <asset-clip ref="a" start="10s" duration="2s"/>
+        </spine></sequence></project></event></fcpxml>
+        """;
+    var plan = TimelineInterchangeService.ParseFcpxml(xml, Path.GetTempPath(), SequenceSettings.Default);
+    var items = plan.Root.Video.Single().Items;
+    Expect(items.Count == 3 && items[1].Start == 3 && items[2].Start == 8 &&
+        plan.Warnings.Any(w => w.Contains("transition")), "Implicit overlap changed record timing");
+});
+
+Check("EDL source timecode requirements are relative to resolved media", () =>
+{
+    var path = Path.Combine(Path.GetTempPath(), "tc.mov");
+    var edl = "TITLE: Source TC\nFCM: NON-DROP FRAME\n" +
+        "001 AX V C 01:00:01:00 01:00:03:00 00:00:00:00 00:00:02:00\n" +
+        "* SOURCE FILE: " + path + "\n";
+    var settings = SequenceSettings.Default with { FrameRate = SequenceFrameRate.Fps25 };
+    var plan = TimelineInterchangeService.ParseEdl(edl, Path.GetTempPath(), settings);
+    var need = TimelineInterchangeService.MediaNeeds(plan).Single();
+    var asset = new MediaAsset { FilePath = path, DurationSeconds = 10, HasVideo = true,
+        SourceTimecode = "01:00:00:00", NominalFramesPerSecond = 25 };
+    Expect(TimelineInterchangeService.CoversMediaNeed(asset, need, settings.FrameRate),
+        "Absolute EDL timecode incorrectly treated as required file duration");
+    var project = new EditorProject();
+    project.Media.Add(asset);
+    var seq = TimelineInterchangeService.BuildSequences(project, plan,
+        new Dictionary<string, MediaAsset> { [need.Path] = asset }, settings, new List<string>());
+    Expect(seq.Clips.Single().SourceIn == 1 && seq.Clips.Single().Duration == 2,
+        "EDL conform coverage disagrees with sequence builder");
+});
+
 Check("AAF collections preserve every composition and distinct offline sources", () =>
 {
     var timeline = """

@@ -261,6 +261,8 @@ internal static partial class TimelineInterchangeService
                 if (duration is null && node.Attribute("duration") is null &&
                     availableDuration.HasValue)
                     duration = availableDuration.Value - Math.Max(0, source - assetStart);
+                if (transition && node.Attribute("offset") is null && duration is > 0)
+                    offset = cursor - duration.Value;
                 var position = parentPosition + offset - parentSource;
                 if (!duration.HasValue || duration.Value <= 0 ||
                     position < -1e-6 || position + duration.Value > 86400 ||
@@ -274,8 +276,8 @@ internal static partial class TimelineInterchangeService
                 {
                     if (transition)
                     {
-                        if (node.Attribute("offset") is null)
-                            throw new InvalidDataException("FCPXML transition without explicit offset cannot be conformed safely.");
+                        // DTD: an implicit transition overlaps the final duration
+                        // of the previous clip and the first duration of the next.
                         cursor = offset;
                     }
                     else cursor = Math.Max(cursor, offset + duration.Value);
@@ -346,12 +348,15 @@ internal static partial class TimelineInterchangeService
                                 var audioDuration = FcpSeconds((string?)node.Attribute("audioDuration")) ?? duration.Value;
                                 var audioPosition = position + audioStart - source;
                                 var trim = Math.Max(0, -audioPosition);
+                                if (trim > 1e-6) warnings.Add("{0} split audio edit(s) crossed sequence zero and were trimmed.");
                                 audioPosition += trim;
                                 audioStart += trim;
                                 audioDuration -= trim;
                                 var (audioSource, audioSpeed, audioFreeze) = ReadFcpTimeMap(
                                     node.Element("timeMap"), audioStart, audioDuration, assetStart, warnings,
                                     allowFallback: audioStart == source && audioDuration == duration.Value);
+                                if (audioFreeze || audioSpeed < 0)
+                                    warnings.Add("{0} reverse or freeze audio edit(s) will be muted by native playback.");
                                 if (double.IsFinite(audioSource) && audioDuration > 0 && audioPosition + audioDuration <= 86400 &&
                                     audioSource >= assetStart - 1e-6 &&
                                     (availableDuration is null || audioSource - assetStart +

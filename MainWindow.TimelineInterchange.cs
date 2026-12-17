@@ -206,7 +206,8 @@ public partial class MainWindow
                     g.Any(n => n.OnVideo), g.Any(n => n.OnAudio), g.Max(n => n.RequiredSeconds),
                     g.Select(n => n.SourceTimecodeSeconds).Distinct().Count() == 1
                         ? g.First().SourceTimecodeSeconds : null,
-                    g.Select(n => n.OfflineIdentity).FirstOrDefault(i => i is not null)))
+                    g.Select(n => n.OfflineIdentity).FirstOrDefault(i => i is not null),
+                    g.SelectMany(n => n.Requirements ?? Array.Empty<TimelineInterchangeService.SourceRequirement>()).ToArray()))
                 .ToArray();
             var rate = plans[0].FrameRate ?? fallback.FrameRate;
             int probed = 0, offline = 0;
