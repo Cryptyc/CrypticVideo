@@ -20,7 +20,8 @@ public partial class MainWindow
         try
         {
             CommitEdit();
-            var sequence = _project.ActiveSequence;
+            var exportProject = _project;
+            var sequence = exportProject.ActiveSequence;
             if (sequence.Clips.Count == 0)
             {
                 SetStatus("The active sequence has no clips to export.");
@@ -58,6 +59,10 @@ public partial class MainWindow
             });
             var path = file?.TryGetLocalPath();
             if (string.IsNullOrWhiteSpace(path)) return;
+            if (_closing || !ReferenceEquals(_project, exportProject) ||
+                !exportProject.Sequences.Contains(sequence))
+                throw new InvalidOperationException("Project or sequence changed while choosing the export destination.");
+            CommitEdit();
             if (Path.GetExtension(path).Length == 0) path += ".otio";
             var extension = Path.GetExtension(path).ToLowerInvariant();
             var format = extension switch
@@ -73,10 +78,10 @@ public partial class MainWindow
             var result = extension switch
             {
                 ".xml" or ".xmeml" =>
-                    TimelineInterchangeService.ExportFcp7Xml(_project, sequence),
-                ".edl" => TimelineInterchangeService.ExportEdl(_project, sequence),
-                ".fcpxml" => TimelineInterchangeService.ExportFcpxml(_project, sequence),
-                _ => TimelineInterchangeService.ExportOtio(_project, sequence)
+                    TimelineInterchangeService.ExportFcp7Xml(exportProject, sequence),
+                ".edl" => TimelineInterchangeService.ExportEdl(exportProject, sequence),
+                ".fcpxml" => TimelineInterchangeService.ExportFcpxml(exportProject, sequence),
+                _ => TimelineInterchangeService.ExportOtio(exportProject, sequence)
             };
             if (extension == ".aaf")
             {
@@ -188,34 +193,50 @@ public partial class MainWindow
                 await File.ReadAllTextAsync(path);
             if (_closing || !ReferenceEquals(_project, project)) return;
             var directory = Path.GetDirectoryName(Path.GetFullPath(path));
-            IReadOnlyList<TimelineInterchangeService.ImportPlan> plans = extension switch
+            // Parsing, graph validation and media-needs aggregation are pure
+            // preparation. Keep the dispatcher free while these run.
+            var sourceDocument = Path.GetFullPath(path);
+            var prepared = await Task.Run(() =>
             {
-                ".otio" or ".aaf" => TimelineInterchangeService.ParseOtioCompositions(content, directory,
-                    preserveAafOffline: extension == ".aaf", sourceDocument: Path.GetFullPath(path)),
-                ".xml" or ".xmeml" => new[] { TimelineInterchangeService.ParseFcp7Xml(content, directory, fallback) },
-                ".fcpxml" => new[] { TimelineInterchangeService.ParseFcpxml(content, directory, fallback) },
-                ".edl" => new[] { TimelineInterchangeService.ParseEdl(content, directory, fallback) },
-                _ => throw new InvalidDataException("Unsupported timeline format.")
-            };
+                IReadOnlyList<TimelineInterchangeService.ImportPlan> parsed = extension switch
+                {
+                    ".otio" or ".aaf" => TimelineInterchangeService.ParseOtioCompositions(content, directory,
+                        preserveAafOffline: extension == ".aaf", sourceDocument: sourceDocument),
+                    ".xml" or ".xmeml" => new[] { TimelineInterchangeService.ParseFcp7Xml(content, directory, fallback) },
+                    ".fcpxml" => new[] { TimelineInterchangeService.ParseFcpxml(content, directory, fallback) },
+                    ".edl" => new[] { TimelineInterchangeService.ParseEdl(content, directory, fallback) },
+                    _ => throw new InvalidDataException("Unsupported timeline format.")
+                };
+                var requirements = parsed.SelectMany(TimelineInterchangeService.MediaNeeds)
+                    .GroupBy(n => n.Path, StringComparer.OrdinalIgnoreCase)
+                    .Select(g => new TimelineInterchangeService.MediaNeed(g.Key,
+                        g.Any(n => n.OnVideo), g.Any(n => n.OnAudio), g.Max(n => n.RequiredSeconds),
+                        g.Select(n => n.SourceTimecodeSeconds).Distinct().Count() == 1
+                            ? g.First().SourceTimecodeSeconds : null,
+                        g.Select(n => n.OfflineIdentity).FirstOrDefault(i => i is not null),
+                        g.SelectMany(n => n.Requirements ?? Array.Empty<TimelineInterchangeService.SourceRequirement>()).ToArray()))
+                    .ToArray();
+                return (Plans: parsed, Needs: requirements);
+            });
+            if (_closing || !ReferenceEquals(_project, project)) return;
+            var plans = prepared.Plans;
+            var needs = prepared.Needs;
             var warnings = plans.SelectMany(p => p.Warnings).ToList();
             if (extension == ".aaf") warnings.Add("AAF was converted through OTIO. Verify media, source ranges and omitted effects.");
             var media = new Dictionary<string, MediaAsset>(StringComparer.OrdinalIgnoreCase);
-            var needs = plans.SelectMany(TimelineInterchangeService.MediaNeeds)
-                .GroupBy(n => n.Path, StringComparer.OrdinalIgnoreCase)
-                .Select(g => new TimelineInterchangeService.MediaNeed(g.Key,
-                    g.Any(n => n.OnVideo), g.Any(n => n.OnAudio), g.Max(n => n.RequiredSeconds),
-                    g.Select(n => n.SourceTimecodeSeconds).Distinct().Count() == 1
-                        ? g.First().SourceTimecodeSeconds : null,
-                    g.Select(n => n.OfflineIdentity).FirstOrDefault(i => i is not null),
-                    g.SelectMany(n => n.Requirements ?? Array.Empty<TimelineInterchangeService.SourceRequirement>()).ToArray()))
-                .ToArray();
+            // Index existing media aliases once instead of scanning all
+            // project media for every imported path.
+            var paths = IndexPaths(project.Media);
+            var byName = project.Media.SelectMany(a => new[] { a.FilePath, a.OriginalFilePath }
+                    .Where(p => !string.IsNullOrWhiteSpace(p))
+                    .Select(p => (Name: Path.GetFileName(p), Asset: a)))
+                .ToLookup(x => x.Name, x => x.Asset, StringComparer.OrdinalIgnoreCase);
             var rate = plans[0].FrameRate ?? fallback.FrameRate;
             int probed = 0, offline = 0;
             foreach (var need in needs)
             {
                 if (_closing || !ReferenceEquals(_project, project)) return;
-                var existing = TimelineInterchangeService.UniquePathMatch(project.Media.Where(a =>
-                    SameFile(a.FilePath, need.Path) || SameFile(a.OriginalFilePath, need.Path)));
+                var existing = TimelineInterchangeService.UniquePathMatch(paths[PathKey(need.Path)].Distinct());
                 if (TimelineInterchangeService.HasConflictingDeclaredOrigins(need, rate))
                     throw new InvalidDataException($"Conflicting source timecode origins for {need.Path}. Resolve the source references before importing.");
                 var unresolved = need.Requirements?.Any(r => r.UnresolvedTimecode) == true;
@@ -280,7 +301,7 @@ public partial class MainWindow
                 }
                 bool ambiguous = false;
                 var conform = need.OfflineIdentity is null
-                    ? TimelineInterchangeService.FindConformCandidate(need, project.Media, rate, out ambiguous)
+                    ? TimelineInterchangeService.FindConformCandidate(need, byName[Path.GetFileName(need.Path)].Distinct(), rate, out ambiguous)
                     : null;
                 if (conform is not null)
                 {
@@ -307,25 +328,52 @@ public partial class MainWindow
                 offline++;
             }
             if (_closing || !ReferenceEquals(_project, project)) return;
-            // After the last await, verify that reused references are still
-            // current. Build into an isolated project, never the live project.
-            if (reused.Any(a => !project.Media.Any(m => ReferenceEquals(m, a))))
+            // Detach every resolved asset before sending sequence building
+            // to a worker. The worker never touches the live project.
+            var snapshots = media.Values.Distinct().ToDictionary(a => a, MediaLibraryService.Snapshot);
+            var detachedMedia = media.ToDictionary(p => p.Key, p => snapshots[p.Value], StringComparer.OrdinalIgnoreCase);
+            SetStatus("Building imported sequences…");
+            var built = await Task.Run(() =>
+            {
+                var staging = new EditorProject();
+                var initial = staging.ActiveSequence;
+                var roots = new List<EditorSequence>();
+                foreach (var plan in plans)
+                    roots.Add(TimelineInterchangeService.BuildSequences(staging, plan, detachedMedia, fallback, warnings));
+                return (Roots: roots, Sequences: staging.Sequences.Where(s => !ReferenceEquals(s, initial)).ToArray());
+            });
+            if (_closing || !ReferenceEquals(_project, project)) return;
+            var roots = built.Roots;
+            var newSequences = built.Sequences;
+            // Revalidate after the final await. A newly added alias, replaced
+            // source or newly ambiguous fallback must not publish stale edits.
+            var currentAssets = project.Media.ToHashSet();
+            if (reused.Any(a => !currentAssets.Contains(a)))
                 throw new InvalidOperationException("Media changed during import; retry against the current project.");
-            // Revalidate aliases after asynchronous probes; a newly imported
-            // duplicate must not make a formerly unique path ambiguous.
+            var currentPaths = IndexPaths(project.Media);
+            var currentNames = project.Media.SelectMany(a => new[] { a.FilePath, a.OriginalFilePath }
+                    .Where(p => !string.IsNullOrWhiteSpace(p))
+                    .Select(p => (Name: Path.GetFileName(p), Asset: a)))
+                .ToLookup(x => x.Name, x => x.Asset, StringComparer.OrdinalIgnoreCase);
+            var pendingSet = pendingMedia.ToHashSet();
             foreach (var need in needs)
-                TimelineInterchangeService.UniquePathMatch(project.Media.Where(a =>
-                    SameFile(a.FilePath, need.Path) || SameFile(a.OriginalFilePath, need.Path)));
-            var staging = new EditorProject();
-            var initial = staging.ActiveSequence;
-            var roots = new List<EditorSequence>();
-            foreach (var plan in plans)
-                roots.Add(TimelineInterchangeService.BuildSequences(staging, plan, media, fallback, warnings));
-            var newSequences = staging.Sequences.Where(s => !ReferenceEquals(s, initial)).ToArray();
+            {
+                var selected = media[need.Path];
+                var match = TimelineInterchangeService.UniquePathMatch(currentPaths[PathKey(need.Path)].Distinct());
+                if (match is not null && match.Id != selected.Id)
+                    throw new InvalidOperationException("Media path changed during import; retry against the current project.");
+                if (pendingSet.Contains(selected) && match is not null)
+                    throw new InvalidOperationException("Media was added during import; retry against the current project.");
+                if (match is null && !pendingSet.Contains(selected))
+                {
+                    var candidate = TimelineInterchangeService.FindConformCandidate(need,
+                        currentNames[Path.GetFileName(need.Path)].Distinct(), rate, out _);
+                    if (candidate?.Id != selected.Id)
+                        throw new InvalidOperationException("Automatic conform changed during import; retry.");
+                }
+            }
             if (project.Sequences.Count + newSequences.Length > 128)
                 throw new InvalidOperationException("Import would exceed the project's 128-sequence limit.");
-            if (pendingMedia.Any(a => project.Media.Any(m => SameFile(m.FilePath, a.FilePath))))
-                throw new InvalidOperationException("Media was added during import; retry against the current project.");
             restoreActive = project.ActiveSequenceId;
             // No awaits during publication/rollback. Track actual mutations,
             // not IDs of every object in the project before import started.
@@ -394,19 +442,17 @@ public partial class MainWindow
             need.SourceTimecodeSeconds is > 0 ? need.SourceTimecodeSeconds :
             need.Requirements?.Select(r => r.AvailableStart).FirstOrDefault(t => t is > 0);
 
-        static bool SameFile(string a, string b)
+        static string PathKey(string path)
         {
-            if (a.Length == 0 || b.Length == 0) return false;
-            try
-            {
-                return string.Equals(Path.GetFullPath(a), Path.GetFullPath(b),
-                    StringComparison.OrdinalIgnoreCase);
-            }
-            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or
-                PathTooLongException)
-            {
-                return string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
-            }
+            try { return Path.GetFullPath(path); }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            { return path; }
         }
+
+        static ILookup<string, MediaAsset> IndexPaths(IEnumerable<MediaAsset> assets) =>
+            assets.SelectMany(a => new[] { a.FilePath, a.OriginalFilePath }
+                    .Where(p => !string.IsNullOrWhiteSpace(p))
+                    .Select(p => (Path: PathKey(p), Asset: a)))
+                .ToLookup(x => x.Path, x => x.Asset, StringComparer.OrdinalIgnoreCase);
     }
 }
