@@ -222,7 +222,7 @@ internal static partial class TimelineInterchangeService
         // Index exact unity-speed source endpoints and audio event geometry.
         // A record cut alone is not evidence of the outgoing recording.
         var endpoints = new Dictionary<(TrackPlan Track, string Path, long RecordEnd, long SourceEnd), HashSet<int>>();
-        var audioEvents = new HashSet<(string Path, long Start, long Source, long Duration)>();
+        var audioEvents = new Dictionary<(string Path, long Start, long Source, long Duration), int>();
         string Identity(string path) => path.ToUpperInvariant();
         long Frame(double seconds) => SequenceTimecode.FrameAt(seconds, rate);
         (string Path, long Start, long Source, long Duration) AudioKey(ItemPlan item) =>
@@ -233,7 +233,11 @@ internal static partial class TimelineInterchangeService
         void Index(TrackPlan track, int index)
         {
             var item = track.Items[index];
-            if (ReferenceEquals(track, audio)) audioEvents.Add(AudioKey(item));
+            if (ReferenceEquals(track, audio))
+            {
+                var key = AudioKey(item);
+                audioEvents[key] = audioEvents.GetValueOrDefault(key) + 1;
+            }
             if (!Indexable(item)) return;
             var key = Endpoint(track, item);
             if (!endpoints.TryGetValue(key, out var indices)) endpoints.Add(key, indices = new());
@@ -283,7 +287,7 @@ internal static partial class TimelineInterchangeService
             var audioTrack = entry.Channel == "A2" ? audio2 : audio;
             // A separate A2 event that repeats an A1 event exactly is the
             // second channel of the same source; one clip already plays it.
-            if (audioEvent && entry.Channel == "A2" && audioEvents.Contains(AudioKey(baseItem)))
+            if (audioEvent && entry.Channel == "A2" && audioEvents.ContainsKey(AudioKey(baseItem)))
                 audioEvent = false;
             if (videoEvent)
                 AddWithOutgoing(video, baseItem with
@@ -322,7 +326,12 @@ internal static partial class TimelineInterchangeService
                             int previous = indices.Single();
                             indices.Remove(previous);
                             if (indices.Count == 0) endpoints.Remove(key);
-                            if (ReferenceEquals(track, audio)) audioEvents.Remove(AudioKey(track.Items[previous]));
+                            if (ReferenceEquals(track, audio))
+                            {
+                                var oldKey = AudioKey(track.Items[previous]);
+                                if (audioEvents[oldKey] == 1) audioEvents.Remove(oldKey);
+                                else audioEvents[oldKey]--;
+                            }
                             track.Items[previous] = track.Items[previous] with
                             {
                                 Duration = track.Items[previous].Duration + fade,

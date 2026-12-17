@@ -6764,6 +6764,14 @@ Check("FCPXML validates declared channels against the physical single audio stre
     var plan = TimelineInterchangeService.ParseFcpxml(xml, Path.GetTempPath(), SequenceSettings.Default);
     var need = TimelineInterchangeService.MediaNeeds(plan).Single();
     Expect(need.Requirements!.Any(r => r.RequiredAudioChannels == 2), "Channel constraint lost during planning");
+    var reordered = TimelineInterchangeService.ParseFcpxml(xml.Replace("srcCh=\"1,2\"", "srcCh=\"2,1\""),
+        Path.GetTempPath(), SequenceSettings.Default);
+    Expect(reordered.Root.Audio.Count == 0 && reordered.Warnings.Any(w => w.Contains("muted")),
+        "Reordered stereo channels were treated as native order");
+    var components = TimelineInterchangeService.ParseFcpxml(xml.Replace("<audio-channel-source srcCh=\"1,2\"/>",
+        "<audio-channel-source srcCh=\"1\"/><audio-channel-source srcCh=\"2\"/>"),
+        Path.GetTempPath(), SequenceSettings.Default);
+    Expect(components.Root.Audio.Count == 0, "Independent channel components were treated as one source");
     foreach (int? channels in new int?[] { 2, 6, null })
     {
         var project = new EditorProject();

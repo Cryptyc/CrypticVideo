@@ -367,9 +367,11 @@ internal static partial class TimelineInterchangeService
                                 var selected = channels.SelectMany(ch => ((string?)ch.Attribute("srcCh") ?? "")
                                     .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                                     .Select(s => int.TryParse(s, out var n) ? n : 0).ToArray();
-                                bool wholeSource = channelCount is > 0 and <= 128 &&
+                                // Reordered channels or separately routed components
+                                // are not equivalent to the native first stream.
+                                bool wholeSource = channels.Length == 1 && channelCount is > 0 and <= 128 &&
                                     selected.Length == channelCount &&
-                                    selected.OrderBy(n => n).SequenceEqual(Enumerable.Range(1, channelCount));
+                                    selected.SequenceEqual(Enumerable.Range(1, channelCount));
                                 bool custom = !wholeSource || channels.Any(ch =>
                                     ch.Attribute("outCh") is not null || ch.Attribute("srcID") is not null || ch.Attribute("start") is not null ||
                                     ch.Attribute("duration") is not null || ch.HasElements);
