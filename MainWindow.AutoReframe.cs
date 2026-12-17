@@ -181,7 +181,7 @@ public partial class MainWindow
 
             var prepared = clip.Copy(clip.Start, clip.Duration, clip.SourceIn);
             var keys = WriteReframeKeys(prepared, subjectAt, sourceWidth * fillScale,
-                sourceHeight * fillScale, spaceWidth, spaceHeight, _project.FrameRate);
+                sourceHeight * fillScale, spaceWidth, spaceHeight, cancellation.Token);
             BeginEdit();
             clip.Fit = CanvasFit.Fill;
             clip.PositionX = prepared.PositionX;
@@ -321,22 +321,24 @@ public partial class MainWindow
 
     /// <summary>
     /// Sample the subject, smooth it like a camera operator would, and convert
-    /// it to Position keys that keep the subject centred without exposing the
-    /// canvas edges. Axes without pan room are left untouched.
+    /// it to linear Position keys certified against the animated zoom envelope.
+    /// Existing rotation is not compensated.
     /// </summary>
     private static int WriteReframeKeys(TimelineClip clip, Func<double, (double X, double Y)> subjectAt,
-        double fillWidth, double fillHeight, double spaceWidth, double spaceHeight, double frameRate)
+        double fillWidth, double fillHeight, double spaceWidth, double spaceHeight, CancellationToken token)
     {
         var duration = clip.Duration;
         var count = Math.Max(2, (int)Math.Ceiling(duration / ReframeSampleSeconds) + 1);
         var times = Enumerable.Range(0, count)
             .Select(i => Math.Min(duration, i * ReframeSampleSeconds)).Distinct().ToArray();
-        var raw = times.Select(subjectAt).ToArray();
+        var raw = times.Select(time => { token.ThrowIfCancellationRequested(); return subjectAt(time); }).ToArray();
+        var zoomKeys = clip.Keyframes.Where(k => k.Property == ClipKeyframeProperty.Zoom).OrderBy(k => k.Time).ToArray();
         var radius = (int)Math.Round(ReframeSmoothingSeconds / ReframeSampleSeconds);
 
         var samples = new List<MaskTrackPoint>();
         for (var i = 0; i < times.Length; i++)
         {
+            token.ThrowIfCancellationRequested();
             var lo = Math.Max(0, i - radius);
             var hi = Math.Min(times.Length - 1, i + radius);
             var sx = 0.0;
@@ -344,7 +346,7 @@ public partial class MainWindow
             for (var j = lo; j <= hi; j++) { sx += raw[j].X; sy += raw[j].Y; }
             sx /= hi - lo + 1;
             sy /= hi - lo + 1;
-            var zoom = clip.EffectValue(ClipKeyframeProperty.Zoom, times[i]);
+            var zoom = ClipKeyframeMath.EvaluateSorted(clip.Zoom, zoomKeys, times[i]);
             var width = fillWidth * zoom;
             var height = fillHeight * zoom;
             var roomX = Math.Max(0, (width - spaceWidth) / 2);
@@ -355,24 +357,25 @@ public partial class MainWindow
                 Math.Clamp(-(sy - .5) * height, -roomY, roomY) / spaceHeight));
         }
 
-        // Clear stale position animation even for a centred subject: retaining an
-        // old pan would defeat the newly computed framing and could expose edges.
-        var panX = true;
-        var panY = true;
-        clip.Keyframes.RemoveAll(k =>
-            (panX && k.Property == ClipKeyframeProperty.PositionX) ||
-            (panY && k.Property == ClipKeyframeProperty.PositionY));
-        var keys = MaskMotionTracker.Simplify(samples, ReframeKeyLimit)
-            .DistinctBy(p => (long)Math.Round(p.Time * frameRate)).ToArray();
-        if (panX) clip.PositionX = keys[0].X * spaceWidth;
-        if (panY) clip.PositionY = keys[0].Y * spaceHeight;
+        // Preserve every non-position channel and its easing. Construct the
+        // entire new linear position plan before mutating the prepared clip.
+        var retained = clip.Keyframes.Where(k =>
+            k.Property != ClipKeyframeProperty.PositionX &&
+            k.Property != ClipKeyframeProperty.PositionY).ToList();
+        var keys = AutomaticReframePlanning.SafePanKeys(samples, duration, clip.Zoom, zoomKeys,
+            fillWidth, fillHeight, spaceWidth, spaceHeight, ReframeKeyLimit,
+            (2048 - retained.Count) / 2, token);
         foreach (var key in keys)
         {
-            if (panX) clip.SetKeyframe(ClipKeyframeProperty.PositionX, key.Time,
-                key.X * spaceWidth);
-            if (panY) clip.SetKeyframe(ClipKeyframeProperty.PositionY, key.Time,
-                key.Y * spaceHeight);
+            retained.Add(new ClipKeyframe(ClipKeyframeProperty.PositionX, key.Time, key.X, KeyframeEasing.Linear));
+            retained.Add(new ClipKeyframe(ClipKeyframeProperty.PositionY, key.Time, key.Y, KeyframeEasing.Linear));
         }
-        return (panX || panY) ? keys.Length : 0;
+        if (!ClipKeyframeMath.ValidKeys(clip, retained))
+            throw new InvalidOperationException("Reframe keyframe validation failed; no changes applied.");
+        token.ThrowIfCancellationRequested();
+        clip.PositionX = keys[0].X;
+        clip.PositionY = keys[0].Y;
+        ClipKeyframeMath.ApplyKeyPlan(clip, retained.OrderBy(k => k.Time).ToArray());
+        return keys.Length;
     }
 }
