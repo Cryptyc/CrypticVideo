@@ -181,6 +181,7 @@ public partial class MainWindow
         var addedSequences = new List<EditorSequence>();
         string? restoreActive = null;
         bool committed = false;
+        bool mediaEventsDetached = false;
         try
         {
             CommitEdit();
@@ -330,6 +331,7 @@ public partial class MainWindow
             if (_closing || !ReferenceEquals(_project, project)) return;
             // Detach every resolved asset before sending sequence building
             // to a worker. The worker never touches the live project.
+            var savePath = _projectPath ?? ProjectFileService.UntitledAutosavePath;
             var snapshots = media.Values.Distinct().ToDictionary(a => a, MediaLibraryService.Snapshot);
             var detachedMedia = media.ToDictionary(p => p.Key, p => snapshots[p.Value], StringComparer.OrdinalIgnoreCase);
             SetStatus("Building imported sequences…");
@@ -340,7 +342,15 @@ public partial class MainWindow
                 var roots = new List<EditorSequence>();
                 foreach (var plan in plans)
                     roots.Add(TimelineInterchangeService.BuildSequences(staging, plan, detachedMedia, fallback, warnings));
-                return (Roots: roots, Sequences: staging.Sequences.Where(s => !ReferenceEquals(s, initial)).ToArray());
+                staging.SelectSequence(roots[0].Id);
+                staging.Sequences.Remove(initial);
+                foreach (var asset in detachedMedia.Values.GroupBy(a => a.Id).Select(g => g.First()))
+                    staging.Media.Add(asset);
+                var sequences = staging.Sequences.ToArray();
+                ProjectFileService.ValidateInterchangeCounts(sequences.Length, staging.Media.Count,
+                    sequences.Sum(s => (long)s.Clips.Count));
+                var importedDocument = ProjectFileService.Capture(staging, savePath, false, 310, 290);
+                return (Roots: roots, Sequences: sequences, Document: importedDocument);
             });
             if (_closing || !ReferenceEquals(_project, project)) return;
             var roots = built.Roots;
@@ -372,9 +382,29 @@ public partial class MainWindow
                         throw new InvalidOperationException("Automatic conform changed during import; retry.");
                 }
             }
-            if (project.Sequences.Count + newSequences.Length > 128)
-                throw new InvalidOperationException("Import would exceed the project's 128-sequence limit.");
+            ProjectFileService.ValidateInterchangeCounts(project.Sequences.Count + newSequences.Length,
+                project.Media.Count + pendingMedia.Count,
+                project.Sequences.Sum(s => (long)s.Clips.Count) + newSequences.Sum(s => (long)s.Clips.Count));
+            if (_pendingEdit is not null)
+                throw new InvalidOperationException("Finish the active timeline edit before publishing the import.");
+            if (savePath != (_projectPath ?? ProjectFileService.UntitledAutosavePath))
+                throw new InvalidOperationException("Project save location changed during import; retry.");
+            var revision = _documentRevision;
+            var prospective = ProjectFileService.Capture(project, savePath, _swapped,
+                WorkspaceGrid.ColumnDefinitions[0].Width.Value, WorkspaceGrid.ColumnDefinitions[4].Width.Value);
+            var addedIds = pendingMedia.Select(a => a.Id).ToHashSet(StringComparer.Ordinal);
+            var expandedIds = replacements.Keys.Select(a => a.Id).ToHashSet(StringComparer.Ordinal);
+            await Task.Run(() => ProjectFileService.ValidateInterchangeAdmission(prospective,
+                built.Document, addedIds, expandedIds));
+            if (_closing || !ReferenceEquals(_project, project)) return;
+            if (_pendingEdit is not null || revision != _documentRevision ||
+                savePath != (_projectPath ?? ProjectFileService.UntitledAutosavePath))
+                throw new InvalidOperationException("Project changed during import validation; retry.");
             restoreActive = project.ActiveSequenceId;
+            // The ordinary media-change handler refreshes every view for
+            // every individual item. Publish this batch with one refresh.
+            project.Media.CollectionChanged -= ProjectMediaChanged;
+            mediaEventsDetached = true;
             // No awaits during publication/rollback. Track actual mutations,
             // not IDs of every object in the project before import started.
             foreach (var pair in replacements)
@@ -398,10 +428,11 @@ public partial class MainWindow
                 addedSequences.Add(sequence);
                 project.Sequences.Add(sequence);
             }
-            MarkDirty();
             RefreshSequencePicker();
             SwitchToSequence(roots[0].Id);
             committed = true;
+            foreach (var pair in appliedReplacements) _sourceHistory.ForgetAsset(pair.Old.Id);
+            MarkDirty();
             if (offline > 0) warnings.Add($"{offline} referenced file(s) are offline; relink them in the Media panel.");
             var summary = $"Imported {roots.Count} composition(s), {newSequences.Sum(s => s.Clips.Count)} clip(s), {probed} new media file(s).";
             SetStatus(summary + (warnings.Count > 0 ? $" {warnings.Count} note(s)." : ""));
@@ -435,7 +466,25 @@ public partial class MainWindow
                     }
                 }
             }
-            finally { _importGate.Release(); }
+            finally
+            {
+                try
+                {
+                    if (mediaEventsDetached)
+                    {
+                        project.Media.CollectionChanged += ProjectMediaChanged;
+                        if (ReferenceEquals(_project, project))
+                        {
+                            RefreshMediaBin();
+                            _sourceWindow?.RefreshMediaSources();
+                            Timeline.Refresh();
+                            _proxies.Queue(project.Media);
+                            if (committed && addedMedia.Count > 0) QueueAutomaticMediaSearch(addedMedia);
+                        }
+                    }
+                }
+                finally { _importGate.Release(); }
+            }
         }
 
         static double? DeclaredOrigin(TimelineInterchangeService.MediaNeed need) =>

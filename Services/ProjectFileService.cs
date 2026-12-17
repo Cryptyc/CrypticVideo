@@ -107,6 +107,38 @@ internal static partial class ProjectFileService
         };
     }
 
+    /// <summary>Validate the exact proposed document before publishing an
+    /// interchange transaction. Both arguments are detached save snapshots.
+    /// No file or live model is modified.</summary>
+    internal static void ValidateInterchangeAdmission(ProjectFile current, ProjectFile imported,
+        IReadOnlySet<string> addedMediaIds, IReadOnlySet<string> expandedMediaIds)
+    {
+        var byId = current.Media.ToDictionary(m => m.Id, StringComparer.Ordinal);
+        foreach (var asset in imported.Media)
+        {
+            if (addedMediaIds.Contains(asset.Id))
+                current.Media.Add(asset);
+            else if (expandedMediaIds.Contains(asset.Id))
+            {
+                var old = byId[asset.Id];
+                old.DurationSeconds = Math.Max(old.DurationSeconds, asset.DurationSeconds);
+                old.HasVideo |= asset.HasVideo;
+                old.HasAudio |= asset.HasAudio;
+            }
+        }
+        current.Sequences.AddRange(imported.Sequences);
+        current.ActiveSequenceId = imported.ActiveSequenceId;
+        Validate(current);
+        using var counter = new BoundedProjectWriteStream(Stream.Null, MaximumProjectBytes);
+        JsonSerializer.Serialize(counter, current, JsonOptions);
+    }
+
+    internal static void ValidateInterchangeCounts(int sequences, int media, long clips)
+    {
+        if (sequences > MaxSequences || media > MaxMedia || clips > MaxClips)
+            throw new InvalidDataException($"Interchange would exceed the project limits ({MaxSequences} sequences, {MaxMedia} media files, {MaxClips} clips).");
+    }
+
     // Exact serialized size of the rest of the document (no large
     // contour copies or full JSON buffer). A conservative mask admission
     // leaves room for paths/dock values that can differ at the next save.

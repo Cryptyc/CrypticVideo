@@ -1197,9 +1197,19 @@ internal static partial class TimelineInterchangeService
             settings = fallback with { FrameRate = settings.FrameRate, DropFrame = settings.DropFrame };
         if (!SequenceSettings.IsValid(settings)) settings = fallback;
         var builder = new SequenceBuilder(project, media, settings);
-        var root = builder.Build(plan.Root, SequenceName(plan.Name, "Imported timeline"));
-        warnings.AddRange(builder.Warnings.ToList());
-        return root;
+        try
+        {
+            var root = builder.Build(plan.Root, SequenceName(plan.Name, "Imported timeline"));
+            warnings.AddRange(builder.Warnings.ToList());
+            return root;
+        }
+        catch
+        {
+            // Direct service callers also get transaction semantics.
+            foreach (var created in builder.Created.AsEnumerable().Reverse())
+                project.Sequences.Remove(created);
+            throw;
+        }
     }
 
     // Validate all occurrences, not just the first use of a sequence_id.
@@ -1311,6 +1321,8 @@ internal static partial class TimelineInterchangeService
         private readonly SequenceSettings _settings;
         private readonly Dictionary<string, EditorSequence> _byKey = new(StringComparer.Ordinal);
         private readonly Dictionary<StackPlan, EditorSequence> _byStack = new(ReferenceEqualityComparer.Instance);
+        public List<EditorSequence> Created { get; } = new();
+        private readonly Dictionary<string, double> _sequenceDurations = new(StringComparer.Ordinal);
         public Warnings Warnings { get; } = new();
 
         public SequenceBuilder(EditorProject project, IReadOnlyDictionary<string, MediaAsset> media,
@@ -1330,6 +1342,7 @@ internal static partial class TimelineInterchangeService
             if (stack.Key.Length > 0 && _byKey.TryGetValue(stack.Key, out var existing))
                 return existing;
             var sequence = _project.CreateSequence(name, _settings);
+            Created.Add(sequence);
             _byStack.Add(stack, sequence);
             if (stack.Key.Length > 0) _byKey[stack.Key] = sequence;
 
@@ -1363,6 +1376,7 @@ internal static partial class TimelineInterchangeService
                     AddClip(sequence, item, index,
                         ordered[index].Kind == TimelineTrackKind.Audio, hasAudioClips);
             LinkPairs(sequence);
+            _sequenceDurations.Add(sequence.Id, sequence.DurationSeconds);
 
             foreach (var (time, markerName) in stack.Markers.Take(10000))
             {
@@ -1397,11 +1411,15 @@ internal static partial class TimelineInterchangeService
             {
                 var nested = Build(item.Nested, SequenceName(
                     item.Nested.Name.Length > 0 ? item.Nested.Name : item.Name, "Nested sequence"));
+                var sourceStart = Math.Max(0, item.SourceStart);
+                if (!_sequenceDurations.TryGetValue(nested.Id, out var childDuration) ||
+                    childDuration <= 0 || sourceStart + duration > childDuration + .05)
+                    throw new InvalidDataException($"Nested edit '{item.Name}' exceeds the representable duration of '{nested.Name}'. Trailing gaps or unsupported edits need manual conform before import.");
                 sequence.Clips.Add(new TimelineClip
                 {
                     Name = ClipName(item.Name), SourceSequenceId = nested.Id,
                     TrackIndex = track, Start = start, Duration = duration,
-                    SourceIn = Math.Max(0, item.SourceStart), IsAudio = audioTrack,
+                    SourceIn = sourceStart, IsAudio = audioTrack,
                     VideoTransition = audioTrack ? VideoTransitionKind.None :
                         item.VideoTransition,
                     VideoFadeIn = audioTrack ? 0 :
