@@ -392,21 +392,13 @@ Regex.Matches(query ?? "", "(?:[^\\s\"]+:\"[^\"]*\"|\"[^\"]*\"|\\S+)")
         requestedId is null ? sources.FirstOrDefault(m => !m.IsMissing) ?? sources.FirstOrDefault()
             : sources.FirstOrDefault(m => m.Id == requestedId);
 
-    // Preserve the known first-stream topology throughout the source
-    // lifecycle, including after a placeholder has been promoted. Legacy
-    // unknown counts are not asserted; multi-stream sources may still be
-    // conformed to their first stream, which is the native playback source.
-    internal static bool PreservesAudioTopology(MediaAsset original, MediaAsset target) =>
-        !original.HasAudio ||
-        ((original.AudioStreamCount != 1 || target.AudioStreamCount == 1) &&
-         (!original.AudioChannelCount.HasValue || original.AudioChannelCount == target.AudioChannelCount));
-
     public static bool IsSuitableReplacement(MediaAsset original, MediaAsset probe,
         double requiredEnd, bool strictDuration = false)
     {
-        if (!PreservesAudioTopology(original, probe)) return false;
         if (original.InterchangeOffline)
         {
+            if (original.AudioStreamCount == 1 && probe.AudioStreamCount != 1 ||
+                original.AudioChannelCount.HasValue && original.AudioChannelCount != probe.AudioChannelCount) return false;
             if (!TimelineInterchangeService.TryRelinkOrigin(original, probe, out var offset))
                 return false;
             if (original.HasVideo && !probe.HasVideo || original.HasAudio && !probe.HasAudio ||

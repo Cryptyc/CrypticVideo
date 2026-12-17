@@ -382,8 +382,7 @@ internal static class MediaIngestService
     {
         problem="";
         if(old.HasVideo!=candidate.HasVideo || old.HasAudio!=candidate.HasAudio ||
-           old.Width!=candidate.Width || old.Height!=candidate.Height ||
-           !MediaLibraryService.PreservesAudioTopology(old,candidate))
+           old.Width!=candidate.Width || old.Height!=candidate.Height)
         {
             problem="Streams or dimensions aren't compatible with existing clips.";
             return false;
