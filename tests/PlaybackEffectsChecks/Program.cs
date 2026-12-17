@@ -6537,6 +6537,10 @@ Check("Interchange placeholder persists after the source file reappears and reso
         });
         File.WriteAllText(path, "source fixture");
         Expect(source.IsMissing, "File existence promoted provisional metadata");
+        var snapshot = MediaLibraryService.Snapshot(source);
+        Expect(snapshot.IsMissing && snapshot.InterchangeUnresolvedTimecode &&
+            snapshot.InterchangeIdentity == source.InterchangeIdentity,
+            "Background snapshot promoted provisional media");
         var reopened = ProjectFileService.ToModel(ProjectFileService.Capture(project, projectPath, false, 300, 300), projectPath);
         var offline = reopened.Media.Single();
         Expect(offline.IsMissing && offline.InterchangeUnresolvedTimecode &&

@@ -52,6 +52,8 @@ Regex.Matches(query ?? "", "(?:[^\\s\"]+:\"[^\"]*\"|\"[^\"]*\"|\\S+)")
         VideoCodec = a.VideoCodec, AudioCodec = a.AudioCodec, PixelFormat = a.PixelFormat,
         AudioSampleRate = a.AudioSampleRate, AudioChannelLayout = a.AudioChannelLayout,
         RotationDegrees = a.RotationDegrees, SourceTimecode = a.SourceTimecode,
+        InterchangeOffline = a.InterchangeOffline, InterchangeUnresolvedTimecode = a.InterchangeUnresolvedTimecode,
+        InterchangeIdentity = a.InterchangeIdentity,
         SourceSettings = a.SourceSettings, SourceGeneration = a.SourceGeneration, Camera = a.Camera,
         ColourInfo = a.ColourInfo, BinId = a.BinId, Tags = a.Tags, Rating = a.Rating, Notes = a.Notes,
         ContentSha256 = a.ContentSha256, FingerprintSize = a.FingerprintSize, FingerprintWriteTicks = a.FingerprintWriteTicks
