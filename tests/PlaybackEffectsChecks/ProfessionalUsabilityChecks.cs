@@ -38,6 +38,13 @@ internal static class ProfessionalUsabilityChecks
             fit.Timeline >= 200 && fit.Timeline <= 312, "small display layout fit");
         var normal = WorkspaceLayouts.Fit(310, 360, 390, 1510, 920);
         Check(normal == (310d, 360d, 390d), "normal layout unchanged");
+        var projectIdentity = new object();
+        var clipIdentity = new object();
+        var binding = new CrypticVideo.Inspector.NumericEditTarget(projectIdentity, "sequence", clipIdentity);
+        Check(binding.Matches(new(projectIdentity, "sequence", clipIdentity)), "same numeric target");
+        Check(!binding.Matches(new(projectIdentity, "sequence", new object())), "same numeric value does not imply same clip");
+        Check(!binding.Matches(new(projectIdentity, "other", clipIdentity)), "sequence switch invalidates numeric target");
+        Check(!binding.Matches(new(new object(), "sequence", clipIdentity)), "project switch invalidates numeric target");
         Console.WriteLine("PASS professional usability contracts");
     }
 }

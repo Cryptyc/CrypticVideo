@@ -92,7 +92,7 @@ internal sealed class TimeRemapPanel : UserControl
             Maximum = ClipTimeRemap.MaximumSpeed, Value = 1,
             HorizontalAlignment = HorizontalAlignment.Stretch
         };
-        _speedValue = InspectorNumericEntry.ForSlider(_speed, "Constant speed", "×");
+        _speedValue = InspectorNumericEntry.ForSlider(_speed, "Constant speed", "×", target: () => InspectorNumericEntry.ClipTarget(_host), canWrite: () => !_host.IsSyncing);
         ToolTip.SetTip(_speedValue, "Enter sets the speed field; use Apply constant speed to edit the clip.");
         speedBar.Children.Add(_speed);
         Grid.SetColumn(_speedValue, 1);
@@ -275,6 +275,7 @@ internal sealed class TimeRemapPanel : UserControl
         _enabled.IsChecked = config.Enabled;
         _reverse.IsChecked = config.Enabled && config.Reverse;
         _speed.Value = config.SpeedAt(0) <= 0 ? 1 : config.SpeedAt(0);
+        InspectorNumericEntry.Refresh(_speed);
         _easing.SelectedIndex = (int)config.Interpolation;
         _audio.SelectedIndex = (int)config.AudioMode;
         _frames.SelectedIndex = (int)config.FrameInterpolation;

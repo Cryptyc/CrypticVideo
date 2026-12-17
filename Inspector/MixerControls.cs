@@ -104,15 +104,14 @@ internal sealed class MixerControls
             SmallChange = max - min <= 2 ? .05 : .5, LargeChange = max - min <= 2 ? .2 : 2,
             VerticalAlignment = VerticalAlignment.Center
         };
-        var valueText = InspectorNumericEntry.ForSlider(slider, label, unit, 68);
-        slider.ValueChanged += (_, _) =>
-        {
-            if (!_localSync && !_host.IsSyncing) write(slider.Value);
-        };
+        var valueText = InspectorNumericEntry.ForSlider(slider, label, unit, 68,
+            target: () => InspectorNumericEntry.ProjectTarget(_host), read: read, write: write,
+            canWrite: () => !_localSync && !_host.IsSyncing, fixedTarget: true);
         _sync.Add(() =>
         {
             if (read() is not { } value) return;
             slider.Value = value;
+            InspectorNumericEntry.Refresh(slider);
         });
         Grid.SetColumn(slider, 1);
         Grid.SetColumn(valueText, 2);

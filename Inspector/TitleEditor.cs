@@ -83,23 +83,23 @@ internal sealed class TitleEditor : UserControl
         panel.Children.Add(fontRow);
 
         panel.Children.Add(Number("Font size (1080p px)", 18, 240, 92,
-            (t, n) => t with { FontSize = n }, out _size));
+            (t, n) => t with { FontSize = n }, out _size, t => t.FontSize));
         panel.Children.Add(Color("Text colour", "#FFFFFFFF",
             (t, c) => t with { Color = c }, out _color));
         panel.Children.Add(Color("Outline colour", "#D9000000",
             (t, c) => t with { OutlineColor = c }, out _outlineColor));
         panel.Children.Add(Number("Outline width", 0, 24, 4,
-            (t, n) => t with { OutlineWidth = n }, out _outline));
+            (t, n) => t with { OutlineWidth = n }, out _outline, t => t.OutlineWidth));
 
         panel.Children.Add(InspectorUi.SectionTitle("SHADOW AND PANEL"));
         panel.Children.Add(Color("Shadow colour", "#99000000",
             (t, c) => t with { ShadowColor = c }, out _shadowColor));
         panel.Children.Add(Number("Shadow X", -32, 32, 5,
-            (t, n) => t with { ShadowX = n }, out _shadowX));
+            (t, n) => t with { ShadowX = n }, out _shadowX, t => t.ShadowX));
         panel.Children.Add(Number("Shadow Y", -32, 32, 6,
-            (t, n) => t with { ShadowY = n }, out _shadowY));
+            (t, n) => t with { ShadowY = n }, out _shadowY, t => t.ShadowY));
         panel.Children.Add(Number("Shadow blur", 0, 24, 3,
-            (t, n) => t with { ShadowBlur = n }, out _shadowBlur));
+            (t, n) => t with { ShadowBlur = n }, out _shadowBlur, t => t.ShadowBlur));
         panel.Children.Add(Color("Lower-third panel", "#AA101726",
             (t, c) => t with { PanelColor = c }, out _panelColor));
 
@@ -140,6 +140,7 @@ internal sealed class TitleEditor : UserControl
         _shadowX.Value = title?.ShadowX ?? 5;
         _shadowY.Value = title?.ShadowY ?? 6;
         _shadowBlur.Value = title?.ShadowBlur ?? 3;
+        foreach (var slider in new[] { _size, _outline, _shadowX, _shadowY, _shadowBlur }) InspectorNumericEntry.Refresh(slider);
         _motion.Sync(title);
     }
 
@@ -182,7 +183,7 @@ internal sealed class TitleEditor : UserControl
 
     /// <summary>A labelled slider for a numeric title property, rounded to 0.1.</summary>
     internal Control Number(string label, double min, double max, double initial,
-        Func<TitleGraphic, double, TitleGraphic> transform, out Slider slider)
+        Func<TitleGraphic, double, TitleGraphic> transform, out Slider slider, Func<TitleGraphic, double> read)
     {
         var field = new StackPanel { Spacing = 3 };
         field.Children.Add(new TextBlock
@@ -194,11 +195,12 @@ internal sealed class TitleEditor : UserControl
             Minimum = min, Maximum = max, Value = initial,
             SmallChange = 1, LargeChange = 5
         };
-        control.ValueChanged += (_, _) =>
-            Edit(t => transform(t, Math.Round(control.Value, 1)));
         var numberRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 6 };
         numberRow.Children.Add(control);
-        var numberEntry = InspectorNumericEntry.ForSlider(control, label, "");
+        var numberEntry = InspectorNumericEntry.ForSlider(control, label, "",
+            target: () => InspectorNumericEntry.ClipTarget(_host),
+            read: () => _host.SelectedClip?.Title is { } title ? read(title) : null,
+            write: value => Edit(t => transform(t, Math.Round(value, 1))), canWrite: () => !_host.IsSyncing);
         Grid.SetColumn(numberEntry, 1);
         numberRow.Children.Add(numberEntry);
         field.Children.Add(numberRow);

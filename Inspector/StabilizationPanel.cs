@@ -47,11 +47,11 @@ internal sealed class StabilizationPanel : UserControl
 
         // Sliders apply on release, not on every step: each change makes
         // the prepared footage obsolete.
-        _smoothing = AddSlider(panel, "Camera smoothing", 0, 120, 30, "frames", () => Change(s => s with
-            { SmoothingFrames = (int)Math.Round(_smoothing.Value) }));
+        _smoothing = AddSlider(panel, "Camera smoothing", 0, 120, 30, "frames", value => Change(s => s with
+            { SmoothingFrames = (int)Math.Round(value) }), s => s.SmoothingFrames);
 
-        _shakiness = AddSlider(panel, "Motion sensitivity", 1, 10, 5, "", () => Change(s => s with
-            { Shakiness = (int)Math.Round(_shakiness.Value) }));
+        _shakiness = AddSlider(panel, "Motion sensitivity", 1, 10, 5, "", value => Change(s => s with
+            { Shakiness = (int)Math.Round(value) }), s => s.Shakiness);
 
         panel.Children.Add(new TextBlock
         {
@@ -75,8 +75,8 @@ internal sealed class StabilizationPanel : UserControl
         };
         panel.Children.Add(_crop);
 
-        _zoom = AddSlider(panel, "Extra edge zoom", 0, 20, 2, "%", () => Change(s => s with
-            { ExtraZoomPercent = Math.Round(_zoom.Value, 1) }));
+        _zoom = AddSlider(panel, "Extra edge zoom", 0, 20, 2, "%", value => Change(s => s with
+            { ExtraZoomPercent = Math.Round(value, 1) }), s => s.ExtraZoomPercent);
 
         _state = new TextBlock
         {
@@ -121,8 +121,8 @@ internal sealed class StabilizationPanel : UserControl
         Content = panel;
     }
 
-    private static Slider AddSlider(StackPanel parent, string label,
-        double min, double max, double initial, string unit, Action apply)
+    private Slider AddSlider(StackPanel parent, string label,
+        double min, double max, double initial, string unit, Action<double> apply, Func<VideoStabilizationSettings, double> read)
     {
         var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
         var name = new TextBlock
@@ -135,13 +135,16 @@ internal sealed class StabilizationPanel : UserControl
             Minimum = min, Maximum = max, Value = initial,
             HorizontalAlignment = HorizontalAlignment.Stretch
         };
-        var value = InspectorNumericEntry.ForSlider(slider, label, unit, commit: apply);
+        var value = InspectorNumericEntry.ForSlider(slider, label, unit,
+            target: () => InspectorNumericEntry.ClipTarget(_host),
+            read: () => _host.SelectedClip is { } clip ? read(clip.Stabilization) : null,
+            write: apply, canWrite: () => !_host.IsSyncing && _host.StabilizingClipId is null, applyOnChange: false);
         Grid.SetColumn(value, 1);
         row.Children.Add(name);
         row.Children.Add(value);
         parent.Children.Add(row);
         parent.Children.Add(slider);
-        OnRelease(slider, apply);
+        OnRelease(slider, () => InspectorNumericEntry.Apply(slider));
         return slider;
     }
 
@@ -186,6 +189,7 @@ internal sealed class StabilizationPanel : UserControl
         foreach (var control in new Control[] { _enabled, _smoothing, _shakiness, _zoom, _crop })
             control.IsEnabled = editable;
 
+        foreach (var slider in new[] { _smoothing, _shakiness, _zoom }) InspectorNumericEntry.Refresh(slider);
         _state.Text = !settings.Enabled
             ? "Off — original media is used."
             : active ? "Analysing / preparing stabilised source…"

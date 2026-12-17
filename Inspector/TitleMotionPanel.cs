@@ -52,7 +52,7 @@ internal sealed class TitleMotionPanel : UserControl
         };
         panel.Children.Add(_alignment);
         panel.Children.Add(editor.Number("Letter spacing (px)", -5, 30, 0,
-            (t, v) => t with { Tracking = v }, out _tracking));
+            (t, v) => t with { Tracking = v }, out _tracking, t => t.Tracking));
 
         panel.Children.Add(InspectorUi.SectionTitle("DESIGN TEMPLATES"));
         var browse = new Button
@@ -162,6 +162,7 @@ internal sealed class TitleMotionPanel : UserControl
         _italic.IsChecked = title?.Italic ?? false;
         _alignment.SelectedIndex = (int)(title?.Alignment ?? TitleTextAlignment.Center);
         _tracking.Value = title?.Tracking ?? 0;
+        InspectorNumericEntry.Refresh(_tracking);
         RefreshShapeEditors(title);
         RefreshCompositionEditors(title);
         RefreshSavedStyles();
@@ -246,7 +247,7 @@ internal sealed class TitleMotionPanel : UserControl
         position.ValueChanged += (_, _) => Draw();
         _compositionEditors.Children.Add(image);
         _compositionEditors.Children.Add(position);
-        _compositionEditors.Children.Add(InspectorNumericEntry.ForSlider(position, "Composition preview position", "s"));
+        _compositionEditors.Children.Add(InspectorNumericEntry.ForSlider(position, "Composition preview position", "s", target: () => InspectorNumericEntry.ClipTarget(_host), fixedTarget: true));
         Draw();
         void Update(Func<LayeredMotionSettings, LayeredMotionSettings> edit) =>
             BoundEdit(t => t.Composition is { } c ? t with { Composition = c with { Settings = edit(c.Settings) } } : t);
