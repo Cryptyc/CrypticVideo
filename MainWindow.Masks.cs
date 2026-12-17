@@ -19,7 +19,7 @@ public partial class MainWindow
     private CancellationTokenSource? _maskTrackingCancellation;
 
     MaskSelection IClipEditHost.MaskSelection => _maskSelection;
-    bool IClipEditHost.IsTrackingMask => _maskTrackingCancellation is not null;
+    bool IClipEditHost.IsTrackingMask => (_maskTrackingCancellation is not null || _reframeCancellation is not null);
     Task IClipEditHost.TrackMaskAsync(bool backwards) => TrackMaskAsync(backwards);
     Task IClipEditHost.IsolateSubjectAsync() => IsolateSubjectAsync();
     Task IClipEditHost.RotoscopeSubjectAsync() => IsolateSubjectAsync(temporal:true);
@@ -167,7 +167,7 @@ public partial class MainWindow
 
     private async Task ConfigureSubjectModelAsync()
     {
-        if(_maskTrackingCancellation is not null)return;
+        if((_maskTrackingCancellation is not null || _reframeCancellation is not null))return;
         using var cancellation=new CancellationTokenSource();
         _maskTrackingCancellation=cancellation;
         UpdateInspector();
@@ -188,7 +188,7 @@ public partial class MainWindow
         if(clip is null || clip.IsAudio || clip.IsAdjustmentLayer ||
             clip.Title is not null || !string.IsNullOrEmpty(clip.SourceSequenceId) ||
             clip.TimeRemap.Enabled || clip.Stabilization.Enabled || project.LockedTracks[clip.TrackIndex] ||
-            clip.Masks.Count>=ClipMask.MaxPerClip || _maskTrackingCancellation is not null)
+            clip.Masks.Count>=ClipMask.MaxPerClip || (_maskTrackingCancellation is not null || _reframeCancellation is not null))
         {
             SetStatus("Select an unlocked source clip with a free mask slot and no time remapping or stabilization.");
             return;
@@ -205,7 +205,7 @@ public partial class MainWindow
         try
         {
             bool Current()=>request.Current(_project) && clip.Masks.Count<ClipMask.MaxPerClip;
-            if(!Current() || _maskTrackingCancellation is not null) return;
+            if(!Current() || (_maskTrackingCancellation is not null || _reframeCancellation is not null)) return;
             PausePlayback();
             using var cancellation=new CancellationTokenSource();
             _maskTrackingCancellation=cancellation;
@@ -262,7 +262,7 @@ public partial class MainWindow
         var mask = SelectedMask(clip);
         if (clip is null || mask is null || (mask.Application==MaskApplication.CornerPin || mask.DenseMatte is not null) || clip.IsAudio ||
             _project.LockedTracks[clip.TrackIndex] ||
-            _maskTrackingCancellation is not null) return;
+            (_maskTrackingCancellation is not null || _reframeCancellation is not null)) return;
         var asset = _project.Media.FirstOrDefault(a => a.Id == clip.MediaId);
         if (asset is null || asset.IsStillImage || !asset.HasVideo) return;
         if (clip.TimeRemap.Enabled || clip.Stabilization.Enabled)
