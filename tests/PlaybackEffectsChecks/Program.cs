@@ -266,6 +266,75 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("assisted rough-cut frame plans are idempotent at fractional rates", () =>
+{
+    foreach (var fps in new[] { 24d, 25d, 30000d / 1001, 60000d / 1001, 60d })
+    {
+        var duration = 100.5 / fps;
+        var input = new[] { new SmartEditRange(3 / fps, 17 / fps, "first"),
+            new SmartEditRange(23 / fps, duration, "last") };
+        var frames = SmartEditingService.PlanFrames(input, duration, fps);
+        Expect(frames.Length == 2 && frames[0].First == 3 && frames[0].End == 17 &&
+            frames[1].First == 23 && frames[1].End == 100, "frame rounding or tail bounds");
+        var roundTrip = SmartEditingService.Merge(input, duration, fps);
+        Expect(SmartEditingService.PlanFrames(roundTrip, duration, fps).SequenceEqual(frames), "repeated rounding drift");
+    }
+});
+
+Check("assisted source snapshots reject changed linked media and offsets", () =>
+{
+    string path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".mp4");
+    string audioPath = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".wav");
+    try
+    {
+        File.WriteAllBytes(path, new byte[] { 1, 2, 3 });
+        File.WriteAllBytes(audioPath, new byte[] { 4, 5, 6 });
+        var project = new EditorProject();
+        var video = new MediaAsset { FilePath = path, HasVideo = true, DurationSeconds = 20 };
+        var audio = new MediaAsset { FilePath = audioPath, HasAudio = true, DurationSeconds = 20 };
+        project.Media.Add(video); project.Media.Add(audio);
+        var first = project.AddToTimeline(video, 2, 0);
+        var second = project.AddToTimeline(audio, 4, 0);
+        first.LinkGroupId = second.LinkGroupId = "linked";
+        first.Duration = second.Duration = 5;
+        var snapshot = new AssistedSourceGuard.Snapshot(project, project.ActiveSequence, first);
+        Expect(snapshot.Current(project), "valid group rejected");
+        second.SourceIn = .5;
+        Expect(!snapshot.Current(project), "changed linked offset accepted");
+        second.SourceIn = 0;
+        var frames = SmartEditingService.PlanFrames(new[] { new SmartEditRange(1, 2, "cut") }, 5, project.FrameRate);
+        var result = SmartEditingService.AssembleFrames(project, project.ActiveSequenceId, first.Id, frames, "Cut");
+        Expect(result.Clips.Count == 2 && result.Clips.All(c => Math.Abs(c.Duration - 1) < 1e-7), "linked assembly");
+        File.AppendAllText(audioPath, "changed");
+        Expect(!snapshot.Current(project), "changed linked recording accepted");
+    }
+    finally { File.Delete(path); File.Delete(audioPath); }
+});
+
+Check("visual candidate caps preserve separated shots and source windows", () =>
+{
+    var asset = new MediaAsset { DurationSeconds = 100, HasVideo = true };
+    var hits = Enumerable.Range(0, 20).Select(i =>
+        new IntelligentMediaSearch.Hit(asset, 5 + i * .01, "visual", "duplicate", 1 - i * .01))
+        .Append(new IntelligentMediaSearch.Hit(asset, 30, "visual", "separate", .5))
+        .Append(new IntelligentMediaSearch.Hit(asset, 80, "visual", "separate", .4)).ToArray();
+    var all = IntelligentMediaSearch.DiverseVisualCandidates(hits, 3, 3);
+    Expect(all.Length == 3, "nearby samples exhausted candidate limit");
+    var trimmed = IntelligentMediaSearch.DiverseVisualCandidates(hits, 3, 2, (25, 90));
+    Expect(trimmed.Length == 2 && trimmed.All(h => h.Time >= 25), "out-of-window samples retained");
+});
+
+Check("tracking coverage excludes gaps, double-counting and out-of-bounds spans", () =>
+{
+    Near(AutomaticReframePlanning.Coverage(new[] { (-1d, 2d), (1d, 3d), (6d, 8d), (9d, 12d) }, 10),
+        .6, "tracked coverage");
+    foreach (var rate in new[] { new SequenceFrameRate(25, 1), new SequenceFrameRate(60000, 1001) })
+    {
+        var window = MaskMotionTracker.Window(60, 10, false, rate, MaskTrackingSampling.EveryFrame);
+        Expect(window.Count <= MaskMotionTracker.MaxAnalysisFrames && window.Rate == rate, "tracking clock");
+    }
+});
+
 Check("project montage diversifies sources, obeys frame budget and preserves original sequence", () =>
 {
     var pathA = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".mp4");
@@ -367,7 +436,7 @@ Check("assisted editing projects speaker and VAD evidence into trimmed clips", (
     Expect(speaker.Length == 2, "mixed speaker or estimated word handling");
     Near(speaker[1].End, 6, "estimated word included");
     var speech = SmartEditingService.Merge(AssistedEditPlanning.Speech(transcript, 2, 6), 6, 25);
-    Expect(speech.Length == 3, "VAD must preserve transcript evidence");
+    Expect(speech.Count == 3, "VAD must preserve transcript evidence");
     bool rejected = false;
     try { AssistedEditPlanning.Speech(transcript with { AnalyzedThroughSeconds = 5 }, 2, 6); }
     catch (InvalidOperationException) { rejected = true; }
