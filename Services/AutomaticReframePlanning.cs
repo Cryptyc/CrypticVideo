@@ -4,6 +4,21 @@ namespace CrypticVideo.Services;
 
 internal static class AutomaticReframePlanning
 {
+    internal static double Coverage(IEnumerable<(double Start, double End)> intervals, double duration)
+    {
+        if (!double.IsFinite(duration) || duration <= 0) return 0;
+        double end = 0, total = 0;
+        foreach (var interval in intervals.Where(x => double.IsFinite(x.Start) && double.IsFinite(x.End))
+            .OrderBy(x => x.Start))
+        {
+            double lo = Math.Clamp(interval.Start, 0, duration);
+            double hi = Math.Clamp(interval.End, lo, duration);
+            total += Math.Max(0, hi - Math.Max(lo, end));
+            end = Math.Max(end, hi);
+        }
+        return Math.Clamp(total / duration, 0, 1);
+    }
+
     internal static (double X, double Y) Anchor(SubjectIsolationService.SubjectContour contour)
     {
         if (contour.RingCounts.Length == 0 || contour.RingCounts.Any(n => n < 3) ||
