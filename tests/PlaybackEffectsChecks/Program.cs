@@ -6361,6 +6361,62 @@ Check("OTIO nested definitions share only identical sequences and reject cycles"
     Expect(Rejected(() => TimelineInterchangeService.MediaNeeds(plan)), "Identifier cycle accepted");
 });
 
+Check("Interchange admission rejects unrepresentable nested intervals without publishing", () =>
+{
+    var project = new EditorProject();
+    var media = new MediaAsset { FilePath = Path.Combine(Path.GetTempPath(), "nested-gap.mov"),
+        HasVideo = true, DurationSeconds = 10 };
+    project.Media.Add(media);
+    var child = new TimelineInterchangeService.StackPlan { Name = "Child with tail gap" };
+    var childTrack = new TimelineInterchangeService.TrackPlan { Duration = 5 };
+    childTrack.Items.Add(new("Media", 0, 2, 0, media.FilePath, null, 1, false, 0, null));
+    child.Video.Add(childTrack);
+    var parent = new TimelineInterchangeService.StackPlan();
+    var parentTrack = new TimelineInterchangeService.TrackPlan { Duration = 5 };
+    parentTrack.Items.Add(new("Child", 0, 5, 0, null, child, 1, false, null, null));
+    parent.Video.Add(parentTrack);
+    bool rejected = false;
+    try
+    {
+        TimelineInterchangeService.BuildSequences(project, new TimelineInterchangeService.ImportPlan { Root = parent },
+            new Dictionary<string, MediaAsset> { [media.FilePath] = media }, SequenceSettings.Default, new List<string>());
+    }
+    catch (InvalidDataException ex) { rejected = ex.Message.Contains("representable duration"); }
+    Expect(rejected && project.Sequences.Count == 1 && project.Media.Single() == media,
+        "Invalid nested source range was published or left partial sequences");
+});
+
+Check("Interchange admission checks native project counts and combined save document", () =>
+{
+    bool Rejected(Action action)
+    {
+        try { action(); return false; }
+        catch (InvalidDataException) { return true; }
+    }
+    ProjectFileService.ValidateInterchangeCounts(128, 20000, 100000);
+    Expect(Rejected(() => ProjectFileService.ValidateInterchangeCounts(129, 1, 1)) &&
+        Rejected(() => ProjectFileService.ValidateInterchangeCounts(1, 20001, 1)) &&
+        Rejected(() => ProjectFileService.ValidateInterchangeCounts(1, 1, 100001)),
+        "Import exceeded native project limits");
+    var path = Path.Combine(Path.GetTempPath(), "admission.crypticvideo");
+    var project = new EditorProject();
+    var staging = new EditorProject();
+    var source = new MediaAsset { FilePath = Path.Combine(Path.GetTempPath(), "admission.mov"),
+        HasVideo = true, DurationSeconds = 5, InterchangeOffline = true };
+    staging.Media.Add(source);
+    staging.ActiveSequence.Clips.Add(new TimelineClip { Name = "Edit", MediaId = source.Id,
+        TrackIndex = 2, Duration = 2, SuppressEmbeddedAudio = true });
+    var imported = ProjectFileService.Capture(staging, path, false, 310, 290);
+    var ids = new HashSet<string> { source.Id };
+    var current = ProjectFileService.Capture(project, path, false, 310, 290);
+    ProjectFileService.ValidateInterchangeAdmission(current, imported, ids, new HashSet<string>());
+    Expect(current.Media.Count == 1 && current.Sequences.Count == 2 && project.Sequences.Count == 1,
+        "Admission modified the live project");
+    var missing = ProjectFileService.Capture(project, path, false, 310, 290);
+    Expect(Rejected(() => ProjectFileService.ValidateInterchangeAdmission(missing, imported,
+        new HashSet<string>(), new HashSet<string>())), "Admission accepted dangling media references");
+});
+
 Check("Indexed link pairing handles repeated and mismatched source ranges", () =>
 {
     var asset = new MediaAsset { FilePath = Path.Combine(Path.GetTempPath(), "pair.mov"),

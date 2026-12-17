@@ -176,6 +176,7 @@ public partial class MainWindow
         var pendingMedia = new List<MediaAsset>();
         var replacements = new Dictionary<MediaAsset, MediaAsset>();
         var reused = new HashSet<MediaAsset>();
+        var probedStamps = new Dictionary<string, MediaSourceFileStamp>(StringComparer.OrdinalIgnoreCase);
         var addedMedia = new List<MediaAsset>();
         var appliedReplacements = new List<(MediaAsset Old, MediaAsset New)>();
         var addedSequences = new List<EditorSequence>();
@@ -266,7 +267,11 @@ public partial class MainWindow
                     if (!AcceptedMediaExtensions.Contains(Path.GetExtension(need.Path)))
                         throw new InvalidDataException($"Unsupported media type: {need.Path}");
                     SetStatus($"Importing {Path.GetFileName(need.Path)}…");
+                    var stamp = MediaSourceFileStamp.Capture(need.Path);
                     var asset = await FfmpegMediaService.ProbeAsync(need.Path);
+                    if (!stamp.Matches(asset.FilePath))
+                        throw new InvalidDataException("Media changed while being probed: " + need.Path);
+                    probedStamps.Add(asset.FilePath, stamp);
                     if (_closing || !ReferenceEquals(_project, project)) return;
                     if (!TimelineInterchangeService.CoversMediaNeed(asset, need, rate))
                         throw new InvalidDataException($"Media has incompatible streams, source timecode or range: {need.Path}");
@@ -400,6 +405,8 @@ public partial class MainWindow
             if (_pendingEdit is not null || revision != _documentRevision ||
                 savePath != (_projectPath ?? ProjectFileService.UntitledAutosavePath))
                 throw new InvalidOperationException("Project changed during import validation; retry.");
+            if (probedStamps.Any(pair => !pair.Value.Matches(pair.Key)))
+                throw new InvalidOperationException("A probed media file changed before import publication; retry.");
             restoreActive = project.ActiveSequenceId;
             // The ordinary media-change handler refreshes every view for
             // every individual item. Publish this batch with one refresh.
@@ -431,8 +438,10 @@ public partial class MainWindow
             RefreshSequencePicker();
             SwitchToSequence(roots[0].Id);
             committed = true;
+            if (appliedReplacements.Count > 0) _dialogueAnalysisCancellation?.Cancel();
             foreach (var pair in appliedReplacements) _sourceHistory.ForgetAsset(pair.Old.Id);
             MarkDirty();
+            ResumeMediaEvents();
             if (offline > 0) warnings.Add($"{offline} referenced file(s) are offline; relink them in the Media panel.");
             var summary = $"Imported {roots.Count} composition(s), {newSequences.Sum(s => s.Clips.Count)} clip(s), {probed} new media file(s).";
             SetStatus(summary + (warnings.Count > 0 ? $" {warnings.Count} note(s)." : ""));
@@ -470,21 +479,23 @@ public partial class MainWindow
             {
                 try
                 {
-                    if (mediaEventsDetached)
-                    {
-                        project.Media.CollectionChanged += ProjectMediaChanged;
-                        if (ReferenceEquals(_project, project))
-                        {
-                            RefreshMediaBin();
-                            _sourceWindow?.RefreshMediaSources();
-                            Timeline.Refresh();
-                            _proxies.Queue(project.Media);
-                            if (committed && addedMedia.Count > 0) QueueAutomaticMediaSearch(addedMedia);
-                        }
-                    }
+                    ResumeMediaEvents();
                 }
                 finally { _importGate.Release(); }
             }
+        }
+
+        void ResumeMediaEvents()
+        {
+            if (!mediaEventsDetached) return;
+            mediaEventsDetached = false;
+            project.Media.CollectionChanged += ProjectMediaChanged;
+            if (!ReferenceEquals(_project, project)) return;
+            RefreshMediaBin();
+            _sourceWindow?.RefreshMediaSources();
+            Timeline.Refresh();
+            _proxies.Queue(project.Media);
+            if (committed && addedMedia.Count > 0) QueueAutomaticMediaSearch(addedMedia);
         }
 
         static double? DeclaredOrigin(TimelineInterchangeService.MediaNeed need) =>

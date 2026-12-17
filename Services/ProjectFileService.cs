@@ -128,6 +128,13 @@ internal static partial class ProjectFileService
         }
         current.Sequences.AddRange(imported.Sequences);
         current.ActiveSequenceId = imported.ActiveSequenceId;
+        current.PlayheadSeconds = imported.PlayheadSeconds;
+        current.ZoomPixelsPerSecond = imported.ZoomPixelsPerSecond;
+        current.Tracks = imported.Tracks;
+        current.AudioTracks = imported.AudioTracks;
+        current.MasterAudio = imported.MasterAudio;
+        current.LockedTracks = imported.LockedTracks;
+        current.Markers = imported.Markers;
         Validate(current);
         using var counter = new BoundedProjectWriteStream(Stream.Null, MaximumProjectBytes);
         JsonSerializer.Serialize(counter, current, JsonOptions);
