@@ -235,8 +235,8 @@ internal static partial class TimelineInterchangeService
             var item = track.Items[index];
             if (ReferenceEquals(track, audio))
             {
-                var key = AudioKey(item);
-                audioEvents[key] = audioEvents.GetValueOrDefault(key) + 1;
+                var audioKey = AudioKey(item);
+                audioEvents[audioKey] = audioEvents.GetValueOrDefault(audioKey) + 1;
             }
             if (!Indexable(item)) return;
             var key = Endpoint(track, item);
