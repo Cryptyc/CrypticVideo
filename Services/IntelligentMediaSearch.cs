@@ -286,7 +286,7 @@ internal static class IntelligentMediaSearch
     }
 
     internal static async Task<Hit[]> SearchAsync(IReadOnlyList<MediaAsset> assets, string query,
-        string kind, (string Key, float[] Vector)? semantic, CancellationToken token)
+        string kind, (string Key, float[] Vector)? semantic, CancellationToken token, int perAssetLimit = 0)
     {
         query = query.Trim();
         if (query.Length is < 1 or > 512) return Array.Empty<Hit>();
@@ -294,15 +294,24 @@ internal static class IntelligentMediaSearch
             1, 1, token, "Search media index").ConfigureAwait(false);
         token = lease.Token;
         var hits = new List<Hit>();
+        var perAsset = new List<Hit>();
         void Add(Hit hit)
         {
             if (hit.Score <= 0) return;
+            if (perAssetLimit > 0)
+            {
+                perAsset.Add(hit);
+                if (perAsset.Count > perAssetLimit * 2)
+                    perAsset = perAsset.OrderByDescending(h => h.Score).ThenBy(h => h.Time).Take(perAssetLimit).ToList();
+                return;
+            }
             hits.Add(hit);
             if (hits.Count >= 2000) hits = hits.OrderByDescending(h => h.Score).Take(500).ToList();
         }
         foreach (var asset in assets)
         {
             token.ThrowIfCancellationRequested();
+            perAsset.Clear();
             if (kind is "all" or "metadata")
             {
                 var metadata = string.Join(" ", asset.Name, asset.Tags, asset.Notes, asset.Kind);
@@ -345,6 +354,11 @@ internal static class IntelligentMediaSearch
                     }
                     Add(new Hit(asset, item.Time, item.Kind, item.Text, score, stamp));
                 }
+            }
+            if (perAssetLimit > 0)
+            {
+                hits.AddRange(perAsset.OrderByDescending(h => h.Score).ThenBy(h => h.Time).Take(perAssetLimit));
+                if (hits.Count >= 2000) hits = hits.OrderByDescending(h => h.Score).Take(500).ToList();
             }
         }
         return hits.OrderByDescending(h => h.Score).ThenBy(h => h.Asset.Name, StringComparer.OrdinalIgnoreCase)
