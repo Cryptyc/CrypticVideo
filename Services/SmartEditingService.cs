@@ -102,7 +102,7 @@ internal static class SmartEditingService
             padding is < 0 or > 1)
             throw new ArgumentException("Invalid silence detection parameters.");
         var stderr = await RunAnalysisAsync(media.FilePath, clip,
-            new[] { "-vn", "-af",
+            new[] { "-map", "0:a:0", "-vn", "-af",
                 $"asetpts=PTS-STARTPTS,silencedetect=noise={N(noiseDb)}dB:d={N(minimumSilence)}",
                 "-f", "null", "-" }, token);
         var silence = new List<(double Start,double End)>();
@@ -145,7 +145,7 @@ internal static class SmartEditingService
         if (!double.IsFinite(threshold) || threshold is < .1 or > .9)
             throw new ArgumentException("Scene threshold must be 0.10–0.90.");
         var output = await RunAnalysisAsync(media.FilePath, clip,
-            new[] { "-an", "-vf",
+            new[] { "-map", "0:v:0", "-an", "-vf",
                 $"setpts=PTS-STARTPTS,select='gt(scene,{N(threshold)})',showinfo",
                 "-f", "null", "-" }, token);
         var cuts = new SortedSet<double> { 0,clip.Duration };
