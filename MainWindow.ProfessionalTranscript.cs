@@ -29,7 +29,7 @@ public partial class MainWindow
         _professionalTranscriptWindow = window;
         var root = new DockPanel { Margin = new Thickness(16), LastChildFill = true };
         var toolbar = new StackPanel { Spacing = 8 };
-        DockPanel.SetDock(toolbar, Dock.Top);
+        Avalonia.Controls.DockPanel.SetDock(toolbar, Dock.Top);
         root.Children.Add(toolbar);
         var status = new TextBlock { TextWrapping = TextWrapping.Wrap };
         var active = new TextBlock { TextWrapping = TextWrapping.Wrap, FontWeight = FontWeight.Bold };
@@ -367,7 +367,7 @@ public partial class MainWindow
             var all = new Button { Content = "Select first 500" };
             var dismiss = new Button { Content = "Cancel" };
             buttons.Children.Add(apply); buttons.Children.Add(all); buttons.Children.Add(dismiss);
-            DockPanel.SetDock(buttons, Dock.Bottom); panel.Children.Add(buttons);
+            Avalonia.Controls.DockPanel.SetDock(buttons, Dock.Bottom); panel.Children.Add(buttons);
             var choices = new ListBox { SelectionMode = SelectionMode.Multiple, ItemsSource = gaps };
             panel.Children.Add(choices); review.Content = panel;
             apply.Click += (_, _) => review.Close(choices.SelectedItems?.OfType<TranscriptGapChoice>().ToArray() ?? Array.Empty<TranscriptGapChoice>());
