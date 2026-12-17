@@ -3,7 +3,7 @@ using CrypticVideo.Models;
 
 namespace CrypticVideo.Services;
 
-/// <summary>Bounded stereo routing DAG with independent sends and topologically ordered submixes.</summary>
+/// <summary>Bounded stereo/5.1 routing DAG with independent sends and topologically ordered submixes.</summary>
 internal static class AudioRoutingGraph
 {
     internal static bool ActiveHere(RenderSequence sequence) =>
@@ -54,8 +54,15 @@ internal static class AudioRoutingGraph
 
     // 5.1 uses FFmpeg's FL FR FC LFE BL BR order. Mono destinations
     // sum at unity for identical stereo channels; no synthesized LFE.
-    internal static string SpeakerFilter(MixerSpeakerPosition speaker)
+    internal static string SpeakerFilter(MixerSpeakerPosition speaker, SurroundPanSettings? pan = null)
     {
+        if (speaker == MixerSpeakerPosition.Source51) return "aformat=channel_layouts=5.1";
+        if (speaker == MixerSpeakerPosition.Pan51)
+        {
+            var gains = SurroundGains(pan ?? new SurroundPanSettings());
+            string Mono(double gain) => ClipEffectFilterBuilder.Number(gain * .5) + "*c0+" + ClipEffectFilterBuilder.Number(gain * .5) + "*c1";
+            return "pan=5.1|" + string.Join("|", new[] { "FL", "FR", "FC", "LFE", "BL", "BR" }.Select((name, i) => name + "=" + Mono(gains[i])));
+        }
         var (fl, fr, fc, lfe, bl, br) = speaker switch
         {
             MixerSpeakerPosition.Center => ("0*c0","0*c0","0.5*c0+0.5*c1","0*c0","0*c0","0*c0"),
@@ -68,6 +75,21 @@ internal static class AudioRoutingGraph
             _ => ("c0","c1","0*c0","0*c0","0*c0","0*c0")
         };
         return $"pan=5.1|FL={fl}|FR={fr}|FC={fc}|LFE={lfe}|BL={bl}|BR={br}";
+    }
+
+    // Equal-power front/rear and left/right interpolation. Front centre
+    // takes a fraction of front energy; LFE remains independent.
+    internal static double[] SurroundGains(SurroundPanSettings pan)
+    {
+        if (!SurroundPanSettings.Valid(pan)) throw new ArgumentException("Invalid surround pan.");
+        var left = Math.Cos((pan.X + 1) * Math.PI / 4);
+        var right = Math.Sin((pan.X + 1) * Math.PI / 4);
+        var front = Math.Cos((pan.Y + 1) * Math.PI / 4);
+        var rear = Math.Sin((pan.Y + 1) * Math.PI / 4);
+        var center = pan.CenterFocus * (1 - Math.Abs(pan.X));
+        var frontSides = front * Math.Sqrt(1 - center);
+        return new[] { frontSides * left, frontSides * right, front * Math.Sqrt(center),
+            pan.LfeSend, rear * left, rear * right };
     }
 
     private static string Gain(double db) =>
@@ -101,13 +123,17 @@ internal static class AudioRoutingGraph
         var tapping = sequence.RoutingTap is not null || sequence.RoutingTrackTap.HasValue;
         bool wetTap = sequence.RoutingTap is { } tapId && sequence.RoutingTapPostFader &&
             sequence.PreparedBusTracks?.ContainsKey(tapId) == true;
-        void Deliver(string destination, string signal, MixerSpeakerPosition speaker, string label)
+        var bed = surround ? NativeSurroundRouting.BedBuses(sequence) : new HashSet<string>();
+        bool BedDestination(string destination) => surround && (destination == "Master" || bed.Contains(destination));
+        void Deliver(string destination, string signal, MixerSpeakerPosition speaker, string label, SurroundPanSettings? pan, bool native)
         {
-            if (surround && !tapping && destination == "Master")
+            if (BedDestination(destination) && !native)
             {
-                output.Append(signal + SpeakerFilter(speaker) + label + ";");
+                output.Append(signal + SpeakerFilter(speaker == MixerSpeakerPosition.Source51 ? MixerSpeakerPosition.FrontStereo : speaker, pan) + label + ";");
                 signal = label;
             }
+            if (native && !BedDestination(destination))
+                throw new InvalidOperationException("Native bed routed into a stereo destination.");
             destinations[destination].Add(signal);
         }
         string SplitSends(int track, string signal, bool pre)
@@ -123,7 +149,8 @@ internal static class AudioRoutingGraph
             {
                 var label = $"[routeSend{track}_{(pre ? 0 : 1)}_{i}]";
                 output.Append($"[{prefix}{track}_{i}]" + Gain(sends[i].GainDb) + label + ";");
-                destinations[sends[i].DestinationId].Add(label);
+                Deliver(sends[i].DestinationId, label, Route(track).MasterSpeaker, label.Insert(label.Length - 1, "_0"), Route(track).SurroundPan,
+                    surround && NativeSurroundRouting.IsTrack(sequence, track));
             }
             return main;
         }
@@ -131,14 +158,15 @@ internal static class AudioRoutingGraph
         foreach (var (track, raw) in rawTracks.OrderBy(x => x.Key))
         {
             var route = Route(track);
+            var native = surround && NativeSurroundRouting.IsTrack(sequence, track);
             var pre = $"[routePre{track}]";
             output.Append(raw + $"apad=pad_dur={seconds},atrim=duration={seconds},asetpts=PTS-STARTPTS," +
-                ChannelFilter(route.ChannelMapping) + "," +
+                (native ? "aformat=channel_layouts=5.1" : ChannelFilter(route.ChannelMapping)) + "," +
                 AudioMixerFilterBuilder.TrackInserts(Strip(track)) + pre + ";");
             pre = SplitSends(track, pre, true);
             var post = $"[routePost{track}]";
             output.Append(pre + AudioMixerFilterBuilder.TrackFader(Strip(track),
-                sequence.AudioAutomationStart) + post + ";");
+                sequence.AudioAutomationStart, native ? 6 : 2) + post + ";");
             programme[track] = post;
         }
 
@@ -155,7 +183,7 @@ internal static class AudioRoutingGraph
                 output.Append(programme[detector] +
                     $"asplit=2[routeDetectorProgramme{detector}][routeDetectorTap{detector}];");
                 output.Append($"[routeDetectorTap{detector}]apad=pad_dur={seconds}," +
-                    $"atrim=duration={seconds},asetpts=PTS-STARTPTS[routeDetector{detector}];");
+                    $"atrim=duration={seconds},asetpts=PTS-STARTPTS,aformat=channel_layouts=stereo[routeDetector{detector}];");
                 output.Append(programme[target] + $"[routeDetector{detector}]" +
                     AudioMixerFilterBuilder.DuckingFilter(Strip(target)) + $"[routeDucked{target}];");
                 programme[detector] = $"[routeDetectorProgramme{detector}]";
@@ -169,7 +197,8 @@ internal static class AudioRoutingGraph
             if (sequence.RoutingTrackTap == track ||
                 wetTap && sequence.PreparedBusTracks![sequence.RoutingTap!] == track)
                 tap.Add(signal);
-            else Deliver(route.OutputId, signal, route.MasterSpeaker, $"[routeSpeakerTrack{track}]");
+            else Deliver(route.OutputId, signal, route.MasterSpeaker, $"[routeSpeakerTrack{track}]", route.SurroundPan,
+                surround && NativeSurroundRouting.IsTrack(sequence, track));
         }
 
         var master = destinations["Master"];
@@ -204,7 +233,7 @@ internal static class AudioRoutingGraph
             else
             {
                 output.Append(AudioMixerFilterBuilder.TrackFilters(strip) + label + ";");
-                Deliver(bus.OutputBusId, label, bus.MasterSpeaker, $"[routeSpeakerBus{index}]");
+                Deliver(bus.OutputBusId, label, bus.MasterSpeaker, $"[routeSpeakerBus{index}]", bus.SurroundPan, bed.Contains(destination));
             }
         }
         if (!tapping) return master;

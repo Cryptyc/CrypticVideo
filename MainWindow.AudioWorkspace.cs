@@ -13,13 +13,17 @@ namespace CrypticVideo;
 public partial class MainWindow
 {
     private bool _audioWorkspaceVisible;
+    private bool _surroundMonitoring;
+    private bool _fullAudioHistory;
+    private bool _exportReferenceMonitoring;
+    private TextBlock? _surroundMeter;
     private int _selectedAudioTrack = 4;
     private int _automationMode;
     private AudioAutomationCurveView? _audioAutomationCurve;
     private AudioSpectrumView? _audioSpectrum;
     private ComboBox? _audioAutomationModePicker;
     private TextBlock? _audioAutomationTitle, _audioMeterLeft, _audioMeterRight,
-        _audioMomentary, _audioShort, _audioIntegrated;
+        _audioMomentary, _audioShort, _audioIntegrated, _audioRange, _audioPeakHold, _audioTruePeak;
     private ProgressBar? _audioWorkspacePeakLeft, _audioWorkspacePeakRight;
     private Button? _audioKeyAdd, _audioKeyDelete, _audioKeyPrev,
         _audioKeyNext;
@@ -78,6 +82,40 @@ public partial class MainWindow
             VerticalScrollBarVisibility =
                 Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled
         });
+        var surround = new CheckBox { Content = "Monitor discrete 5.1 (WASAPI)", IsChecked = _surroundMonitoring };
+        surround.IsCheckedChanged += (_, _) =>
+        {
+            var enabled = surround.IsChecked == true;
+            if (enabled == _surroundMonitoring) return;
+            if (_playingRequested) PausePlayback();
+            _surroundMonitoring = enabled;
+            ResetAudioWorkspaceTelemetry();
+            SetStatus(enabled ? "5.1 monitoring selected. Requires a compatible Windows endpoint and 5.1-capable master inserts."
+                : "Stereo monitoring selected.");
+        };
+        stack.Children.Add(surround);
+        var history = new CheckBox { Content = "Full-history managed DSP seeks (slower startup)", IsChecked = _fullAudioHistory };
+        history.IsCheckedChanged += (_, _) =>
+        {
+            var enabled = history.IsChecked == true;
+            if (enabled == _fullAudioHistory) return;
+            if (_playingRequested) PausePlayback();
+            _fullAudioHistory = enabled;
+            SetStatus(enabled ? "Managed DSP will replay from sequence zero before starting playback. Cancel by pausing."
+                : "Fast bounded audio seek preroll selected.");
+        };
+        stack.Children.Add(history);
+        var reference = new CheckBox { Content = "Export-reference monitor (full graph, slower startup)", IsChecked = _exportReferenceMonitoring };
+        reference.IsCheckedChanged += (_, _) =>
+        {
+            var enabled = reference.IsChecked == true;
+            if (enabled == _exportReferenceMonitoring) return;
+            if (_playingRequested) PausePlayback();
+            _exportReferenceMonitoring = enabled;
+            SetStatus(enabled ? "Monitor the full export audio graph from sequence zero. Limited to small graphs; trim loops use ordinary playback."
+                : "Ordinary audio preview selected.");
+        };
+        stack.Children.Add(reference);
         stack.Children.Add(SectionTitle("EXISTING EQ · COMPRESSION · NOISE REDUCTION"));
         stack.Children.Add(new TextBlock
         {
@@ -278,7 +316,7 @@ public partial class MainWindow
             Foreground = Brush.Parse("#AFC1D8"),
             TextWrapping = TextWrapping.Wrap, FontSize = 10
         });
-        body.Children.Add(SectionTitle("24-BAND AUDIO SPECTRUM"));
+        body.Children.Add(SectionTitle("24-BAND FRONT-PAIR AUDIO SPECTRUM"));
         _audioSpectrum = new AudioSpectrumView();
         body.Children.Add(_audioSpectrum);
         body.Children.Add(SectionTitle("POST-MASTER LOUDNESS"));
@@ -297,6 +335,14 @@ public partial class MainWindow
         body.Children.Add(_audioMomentary);
         body.Children.Add(_audioShort);
         body.Children.Add(_audioIntegrated);
+        _audioRange = new TextBlock { Text = "Loudness range  —", Foreground = Brush.Parse("#E3EEFC") };
+        _audioPeakHold = new TextBlock { Text = "Sample peak hold  —", Foreground = Brush.Parse("#E3EEFC") };
+        body.Children.Add(_audioRange);
+        body.Children.Add(_audioPeakHold);
+        _audioTruePeak = new TextBlock { Text = "True peak estimate (4×)  —", Foreground = Brush.Parse("#E3EEFC") };
+        body.Children.Add(_audioTruePeak);
+        _surroundMeter = new TextBlock { Text = "5.1 channel peaks  —", TextWrapping = TextWrapping.Wrap, Foreground = Brush.Parse("#E3EEFC") };
+        body.Children.Add(_surroundMeter);
         body.Children.Add(new TextBlock
         {
             Text = "K-weighted, gated LUFS from actual output PCM. " +
@@ -544,6 +590,12 @@ public partial class MainWindow
             !_audioWorkspaceVisible || generation != _activePlaybackGeneration)
             return;
 
+        if (snapshot.SurroundPeaks is { Length: 6 } peaks)
+        {
+            if (_surroundMeter is not null)
+                _surroundMeter.Text = string.Join("  ", new[] { "FL", "FR", "FC", "LFE", "BL", "BR" }
+                    .Select((name, i) => name + ": " + (peaks[i] > 0 ? (20 * Math.Log10(peaks[i])).ToString("0.0") : "−∞"))) + " dBFS";
+        }
         _audioSpectrum?.Update(snapshot.Spectrum);
         if (_audioMomentary is not null)
             _audioMomentary.Text = $"Momentary (400 ms)  {snapshot.MomentaryLufs:0.0} LUFS";
@@ -551,6 +603,16 @@ public partial class MainWindow
             _audioShort.Text = $"Short-term (3 s)  {snapshot.ShortTermLufs:0.0} LUFS";
         if (_audioIntegrated is not null)
             _audioIntegrated.Text = $"Integrated (this play)  {snapshot.IntegratedLufs:0.0} LUFS";
+        if (_audioRange is not null)
+            _audioRange.Text = snapshot.LoudnessRangeLu is double range
+                ? $"Loudness range  {range:0.0} LU" : "Loudness range  —";
+        if (_audioPeakHold is not null)
+            _audioPeakHold.Text = snapshot.SessionPeak > 0
+                ? $"Sample peak hold  {20 * Math.Log10(snapshot.SessionPeak):0.0} dBFS" : "Sample peak hold  −∞ dBFS";
+        if (_audioTruePeak is not null)
+            _audioTruePeak.Text = snapshot.TruePeakEstimate > 0
+                ? $"True peak estimate (4×)  {20 * Math.Log10(snapshot.TruePeakEstimate):0.0} dBTP"
+                : "True peak estimate (4×)  −∞ dBTP";
         var l = snapshot.LeftPeak <= 0 ? -60 : 20 * Math.Log10(snapshot.LeftPeak);
         var r = snapshot.RightPeak <= 0 ? -60 : 20 * Math.Log10(snapshot.RightPeak);
         if (_audioWorkspacePeakLeft is not null)
@@ -566,12 +628,16 @@ public partial class MainWindow
     private void ResetAudioWorkspaceTelemetry()
     {
         _audioSpectrum?.Reset();
+        if (_surroundMeter is not null) _surroundMeter.Text = "5.1 channel peaks  —";
         if (_audioMomentary is not null)
             _audioMomentary.Text = "Momentary (400 ms)  —";
         if (_audioShort is not null)
             _audioShort.Text = "Short-term (3 s)  —";
         if (_audioIntegrated is not null)
             _audioIntegrated.Text = "Integrated (this play)  —";
+        if (_audioRange is not null) _audioRange.Text = "Loudness range  —";
+        if (_audioPeakHold is not null) _audioPeakHold.Text = "Sample peak hold  —";
+        if (_audioTruePeak is not null) _audioTruePeak.Text = "True peak estimate (4×)  —";
         if (_audioWorkspacePeakLeft is not null) _audioWorkspacePeakLeft.Value = 0;
         if (_audioWorkspacePeakRight is not null) _audioWorkspacePeakRight.Value = 0;
         if (_audioMeterLeft is not null) _audioMeterLeft.Text = "−∞ dBFS";

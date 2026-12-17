@@ -18,7 +18,7 @@ namespace CrypticVideo.Services;
 /// </summary>
 internal static class PlaybackAudioIdentity
 {
-    public static string Of(RenderSequence sequence)
+    public static string Of(RenderSequence sequence, bool surround = false)
     {
         using var timing = RendererProfiler.Measure("Playback audio identity");
         var audio = TimelinePreviewGraph.ForAudio(sequence);
@@ -43,7 +43,8 @@ internal static class PlaybackAudioIdentity
                 .Append('\n');
         }
 
-        text.Append(TimelinePreviewGraph.AudioFilter(audio));
+        text.Append(surround ? "layout=5.1\n" : "layout=stereo\n");
+        text.Append(TimelinePreviewGraph.AudioFilter(audio, surround));
         return text.ToString();
     }
 }

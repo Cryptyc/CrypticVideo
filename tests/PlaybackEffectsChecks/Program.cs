@@ -2596,6 +2596,362 @@ Check("VST3 streaming delay compensation: serial and parallel chains", () =>
     Expect(Vst3RealtimePreview.CanStream(masterOnly), "master-only streaming should preserve ducking");
 });
 
+Check("managed seek history matches uninterrupted DSP and limiter output", () =>
+{
+    var clip = new RenderClip("audio", "fixture.wav", 0, 0, 1.1, 0,
+        new ClipEffects(), true, true, "", Array.Empty<ClipKeyframe>(),
+        VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0);
+    var seq = new RenderSequence(new[] { clip }, 1.1, SequenceSettings.Default,
+        new[] { new AudioTrackSettings(EqLowDb: 6, CompressorEnabled: true) },
+        new MasterAudioSettings(LimiterEnabled: true));
+    var pcm = new byte[52800 * 8];
+    for (var i = 0; i < 52800; i++)
+    {
+        var sample = (float)(.4 * Math.Sin(i * Math.PI / 64));
+        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(pcm.AsSpan(i * 8, 4), sample);
+        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(pcm.AsSpan(i * 8 + 4, 4), sample);
+    }
+    RealtimeAudioOutputProvider Create()
+    {
+        var buffer = new NAudio.Wave.BufferedWaveProvider(
+            NAudio.Wave.WaveFormat.CreateIeeeFloatWaveFormat(48000, 2)) { ReadFully = false };
+        buffer.AddSamples(pcm, 0, pcm.Length);
+        return new RealtimeAudioOutputProvider(new[] { buffer }, RealtimeAudioMix.TryCreate(seq)!, 0, 1.1);
+    }
+    var continuous = Create();
+    continuous.Read(new byte[48000 * 4], 0, 48000 * 4);
+    var expected = new byte[4800 * 4];
+    continuous.Read(expected, 0, expected.Length);
+    var seek = Create();
+    using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+    seek.PrimeHistoryAsync(0, 1, cancel.Token).GetAwaiter().GetResult();
+    var actual = new byte[expected.Length];
+    seek.Read(actual, 0, actual.Length);
+    Expect(actual.SequenceEqual(expected) && seek.UnderrunFrames == 0,
+        "seek lost preceding DSP state or limiter lookahead");
+});
+
+Check("5.1 endpoint policy requires the actual back-speaker channel mask", () =>
+{
+    Expect(SurroundEndpointPolicy.SupportsDiscrete51(new NAudio.Wave.WaveFormatExtensible(48000, 16, 6)), "valid back layout rejected");
+    Expect(!SurroundEndpointPolicy.SupportsDiscrete51(new NAudio.Wave.WaveFormatExtensible(48000, 32, 2)), "stereo endpoint accepted");
+    Expect(!SurroundEndpointPolicy.SupportsDiscrete51(new NAudio.Wave.WaveFormat(48000, 16, 6)), "unknown channel mask accepted");
+});
+
+Check("oversized primary audio graph cannot bypass the hardware budget", () =>
+{
+    var budget = new AudioGraphAdmission(12);
+    Expect(!budget.CanFitPrimary(48) && budget.CanFitPrimary(12), "primary budget bypass");
+    var rejected = false;
+    try { using var lease = budget.AcquirePrimaryAsync(48, CancellationToken.None).GetAwaiter().GetResult(); }
+    catch (InvalidOperationException) { rejected = true; }
+    Expect(rejected && budget.Snapshot.Graphs == 0, "oversized graph obtained a lease");
+});
+
+Check("continuous restoration is identified before preview slicing", () =>
+{
+    Expect(DialogueCleanupFilterBuilder.RequiresContinuousHistory(new DialogueCleanupSettings(ReduceRoomTail: true)), "room tail missed");
+    Expect(DialogueCleanupFilterBuilder.RequiresContinuousHistory(new DialogueCleanupSettings(RemoveClicks: true)), "declick missed");
+    Expect(!DialogueCleanupFilterBuilder.RequiresContinuousHistory(new DialogueCleanupSettings(LoudnessMatchGainDb: 3)), "stateless gain bounced");
+});
+
+Check("six-channel VST3 delay preserves timing and bounded degraded recovery is explicit", () =>
+{
+    byte[] Pcm(int count)
+    {
+        var bytes = new byte[count * 24];
+        for (var i = 0; i < count; i++)
+            for (var c = 0; c < 6; c++)
+                System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(i * 24 + c * 4, 4), (c + 1) / 16f);
+        return bytes;
+    }
+    var strict = new Vst3AdaptiveDelay(2048, 512, 6);
+    Expect(strict.Map(Pcm(512), 512).Length == 0, "leading native latency leaked");
+    Expect(strict.Map(Pcm(512), 512).Length == 512 * 24, "six-channel delay wrong");
+    var rejected = false;
+    try { strict.Map(Pcm(512), 0); }
+    catch (Vst3LatencyChangedException) { rejected = true; }
+    Expect(rejected, "strict export accepted missing wet history");
+    var recovery = new Vst3AdaptiveDelay(2048, 512, 6, (position, frames) =>
+    {
+        Expect(position == 512 && frames == 512, "dry bridge read wrong programme region");
+        return Pcm(frames);
+    });
+    Expect(recovery.Map(Pcm(512), 512).Length == 0, "initial delay incorrect");
+    var first = recovery.Map(Pcm(512), 512);
+    var next = recovery.Map(Pcm(512), 0);
+    var last = recovery.Map(Pcm(512), 0);
+    Expect(first.Length + next.Length + last.Length == 2048 * 24 &&
+        recovery.RecoveredFrames == 512 && recovery.Remaining == 0, "recovery moved sample clock");
+    for (var c = 0; c < 6; c++)
+        Near(System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian(next.AsSpan(256 * 24 + c * 4, 4)),
+            (c + 1) / 16d, "dry bridge mixed discrete channels");
+    var oversized = new Vst3AdaptiveDelay(20000, 6000, 6, (_, count) => Pcm(count));
+    for (var i = 0; i < 12; i++) oversized.Map(Pcm(512), 6000);
+    rejected = false;
+    try { oversized.Map(Pcm(512), 0); }
+    catch (Vst3LatencyChangedException) { rejected = true; }
+    Expect(rejected, "oversized recovery gap accepted");
+});
+
+Check("surround live control topology tracks layouts and accepts parameter-only edits", () =>
+{
+    var effect = new Vst3EffectInstance("bed", "fake.vst3", new string('0', 32), "bed");
+    var clip = new RenderClip("native", "fixture.wav", 0, 0, 1, 0,
+        new ClipEffects(), true, true, "", Array.Empty<ClipKeyframe>(),
+        VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0,
+        ClipId: "bed-clip", Vst3Effects: new[] { effect }, SourceAudioLayout: "5.1");
+    var strip = new AudioTrackSettings(Routing: new TrackAudioRouting(MasterSpeaker: MixerSpeakerPosition.Source51));
+    var seq = new RenderSequence(new[] { clip }, 1, SequenceSettings.Default, new[] { strip },
+        new MasterAudioSettings(LimiterEnabled: false));
+    var controls = Vst3LiveControls.TryCreate(seq, true)!;
+    var changed = seq with { Clips = new[] { clip with { Vst3Effects = new[] {
+        effect with { Parameters = new[] { new Vst3ParameterSetting(1, .5) } } } } } };
+    var next = Vst3LiveControls.TryCreate(changed, true)!;
+    Expect(controls is not null && next is not null && controls.CompatibleWith(next), "surround parameter edit required graph replacement");
+    controls.Publish(next);
+    Expect(controls.Chain(Vst3LiveControls.ClipKey(clip))![0].Parameters![0].Value == .5, "live parameter not published");
+    Expect(!controls.CompatibleWith(Vst3LiveControls.TryCreate(seq)!),
+        "stereo controls accepted for a surround session");
+    Expect(AudioGraphAdmission.Estimate(seq, null, true, true, true) > AudioGraphAdmission.Estimate(seq, null, true, true),
+        "surround graph had no extra admission cost");
+    Expect(Vst3StreamingProtocol.BytesPerFrame(6) == 24 && Vst3StreamingProtocol.SurroundMagic != Vst3StreamingProtocol.Magic,
+        "surround wire format did not distinguish frame width");
+});
+
+Check("native bed layout propagates through sends and nested submix buses", () =>
+{
+    var bank = new MixerBusBank().Set("Dialogue", new MixerBusSettings(OutputBusId: "Music"));
+    var strip = new AudioTrackSettings(Routing: new TrackAudioRouting(
+        OutputBusId: "Dialogue", MasterSpeaker: MixerSpeakerPosition.Source51,
+        SendEnabled: true, SendBusId: "Auxiliary"));
+    var clip = new RenderClip("native", "fixture.wav", 0, 0, 1, 0,
+        new ClipEffects(), true, true, "", Array.Empty<ClipKeyframe>(),
+        VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0, SourceAudioLayout: "5.1");
+    var child = new RenderSequence(new[] { clip }, 1, SequenceSettings.Default,
+        new[] { strip }, new MasterAudioSettings(LimiterEnabled: false, Buses: bank));
+    var beds = NativeSurroundRouting.BedBuses(child);
+    Expect(beds.SetEquals(new[] { "Dialogue", "Music", "Auxiliary" }), "native bed propagation failed");
+    var parent = child with { Clips = new[] { clip with { NestedSequence = child } } };
+    NativeSurroundRouting.Validate(parent);
+    var graph = TimelinePreviewGraph.AudioFilter(parent, true);
+    Expect(graph.Contains("BL-BL|BR-BR") && graph.Contains("routeBus"), "nested discrete routing missing");
+    // Two children each have a stereo send into a promoted bed. Their
+    // stereo-to-bed send outputs must be prefixed, not shared graph labels.
+    var stereoStrip = new AudioTrackSettings(Routing: new TrackAudioRouting(
+        OutputBusId: "Master", SendEnabled: true, SendBusId: "Dialogue"));
+    var mixed = child with { AudioTracks = new[] { strip, stereoStrip },
+        Clips = new[] { clip, clip with { TrackIndex = 1, SourceAudioLayout = "stereo" } } };
+    var siblings = parent with { DurationSeconds = 2,
+        Clips = new[] { clip with { NestedSequence = mixed }, clip with { Start = 1, NestedSequence = mixed } } };
+    var nestedGraph = TimelinePreviewGraph.AudioFilter(siblings, true);
+    Expect(nestedGraph.Contains("[n0_routeSend1_1_0_0]") && nestedGraph.Contains("[n1_routeSend1_1_0_0]"),
+        "nested send conversion labels collided");
+    Expect(AudioStemExportService.Plan(child, false, true, AudioDeliveryLayout.Surround51)
+        .Single(x => x.Bus == "Music").Channels == 6, "promoted bus stem lost channels");
+});
+
+Check("native 5.1 route preserves source layout and six-channel gain", () =>
+{
+    var clip = new RenderClip("native", "fixture.wav", 0, 0, 1, 0,
+        new ClipEffects(), true, true, "", Array.Empty<ClipKeyframe>(),
+        VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0, SourceAudioLayout: "5.1(side)");
+    var strip = new AudioTrackSettings(Routing: new TrackAudioRouting(MasterSpeaker: MixerSpeakerPosition.Source51),
+        GainAutomation: new[] { new AudioAutomationPoint(0, 0), new AudioAutomationPoint(1, -6) });
+    var sequence = new RenderSequence(new[] { clip }, 1, SequenceSettings.Default,
+        new[] { strip }, new MasterAudioSettings(LimiterEnabled: false));
+    var graph = TimelinePreviewGraph.AudioFilter(sequence, true);
+    Expect(graph.Contains("SL-BL|SR-BR") && graph.Contains("val(5)*") &&
+        graph.Contains("aformat=channel_layouts=5.1"), "native channel graph downmixed or lost gain");
+    Expect(!TimelinePreviewGraph.AudioFilter(sequence).Contains("SL-BL"), "stereo mode unexpectedly used surround graph");
+    Expect(AudioStemExportService.Plan(sequence, true, false, AudioDeliveryLayout.Surround51).Single(x => x.Track == 0).Channels == 6,
+        "native track stem lost channel count");
+    Expect(TimelinePreviewGraph.AudioFilter(sequence with { RoutingTrackTap = 0 }, true).Contains("val(5)*"),
+        "native track tap lost discrete gain");
+    using var stream = new MemoryStream();
+    var header = Vst3PcmWave.WriteHeader(stream, 2, 6);
+    stream.Write(new byte[48]);
+    stream.Position = 0;
+    Expect(Vst3PcmWave.ReadHeader(stream, 6) == 2 && stream.Position == header, "six-channel extensible WAV invalid");
+});
+
+Check("5.1 object panning has constant bed power and explicit LFE", () =>
+{
+    foreach (var x in new[] { -1d, -.5, 0, .5, 1 })
+    foreach (var y in new[] { -1d, -.5, 0, .5, 1 })
+    foreach (var center in new[] { 0d, .5, 1 })
+    {
+        var pan = new SurroundPanSettings(x, y, center, .25);
+        var gains = AudioRoutingGraph.SurroundGains(pan);
+        Near(gains.Where((_, i) => i != 3).Sum(v => v * v), 1, "bed power");
+        Near(gains[3], .25, "LFE send");
+    }
+    var rear = AudioRoutingGraph.SurroundGains(new SurroundPanSettings(1, 1));
+    Near(rear[5], 1, "rear right corner");
+    var front = AudioRoutingGraph.SurroundGains(new SurroundPanSettings(0, -1, 1));
+    Near(front[2], 1, "front center focus");
+    Expect(!TrackAudioRouting.Valid(new TrackAudioRouting(SurroundPan: new SurroundPanSettings(X: double.NaN))),
+        "invalid surround object position accepted");
+    Expect(AudioRoutingGraph.SpeakerFilter(MixerSpeakerPosition.Pan51, new()).StartsWith("pan=5.1|"),
+        "continuous pan not mapped into reference graph");
+});
+
+Check("5.1 PCM monitoring preserves discrete samples and frame count", () =>
+{
+    var format = new NAudio.Wave.WaveFormatExtensible(48000, 16, 6);
+    var buffer = new NAudio.Wave.BufferedWaveProvider(format) { ReadFully = false };
+    var pcm = new byte[4800 * 12];
+    for (var i = 0; i < 4800; i++)
+        for (var c = 0; c < 6; c++)
+            System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(
+                pcm.AsSpan(i * 12 + c * 2, 2), (short)((c + 1) * 1024));
+    buffer.AddSamples(pcm, 0, pcm.Length);
+    var output = new RealtimeAudioOutputProvider(new[] { buffer }, null, 0, .1);
+    AudioMonitorSnapshot? snapshot = null;
+    var meter = new SurroundPeakMeter(output, (_, _) => { }, value => snapshot = value);
+    var read = new byte[pcm.Length];
+    Expect(meter.Read(read, 0, read.Length) == read.Length && read.SequenceEqual(pcm),
+        "5.1 raw monitor changed channel samples");
+    Expect(snapshot?.SurroundPeaks?.Length == 6, "5.1 monitor lost channel peaks");
+    for (var i = 0; i < 6; i++) Near(snapshot!.SurroundPeaks![i], (i + 1) / 32d, "channel order");
+    var loop = new LoopPcmProvider(pcm, format);
+    var repeated = new byte[pcm.Length * 2];
+    loop.Read(repeated, 0, repeated.Length);
+    Expect(repeated.Take(pcm.Length).SequenceEqual(pcm) && repeated.Skip(pcm.Length).SequenceEqual(pcm),
+        "5.1 loop changed sample order");
+});
+
+Check("full export reference graph enforces bounded input and delay cost", () =>
+{
+    var clip = new RenderClip("audio", "fixture.wav", 0, 0, 1, 0,
+        new ClipEffects(), true, true, "", Array.Empty<ClipKeyframe>(),
+        VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0);
+    var seq = new RenderSequence(new[] { clip }, 1, SequenceSettings.Default,
+        new[] { new AudioTrackSettings() }, new MasterAudioSettings(LimiterEnabled: false));
+    Expect(AudioReferencePolicy.CanRender(seq), "simple reference graph rejected");
+    Expect(!AudioReferencePolicy.CanRender(seq with { Clips = Enumerable.Repeat(clip, 33).ToArray() }),
+        "reference graph admitted unbounded inputs");
+    Expect(!AudioReferencePolicy.CanRender(seq with { Clips = new[] { clip with { Start = 1000 } }, DurationSeconds = 1001 }),
+        "reference graph admitted excessive delay buffer");
+});
+
+Check("5.1 loudness excludes LFE and weights rear channels", () =>
+{
+    AudioMonitorSnapshot Measure(int channel)
+    {
+        var analyzer = new AudioLiveAnalyzer(6);
+        var pcm = new byte[4800 * 12];
+        for (var i = 0; i < 4800; i++)
+        {
+            var value = (short)Math.Round(10000 * Math.Sin(i * Math.PI / 24));
+            System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(pcm.AsSpan(i * 12 + channel * 2, 2), value);
+        }
+        AudioMonitorSnapshot? result = null;
+        for (var block = 0; block < 40; block++) result = analyzer.AddPcm(pcm, 0, pcm.Length);
+        return result!;
+    }
+    var front = Measure(0);
+    var center = Measure(2);
+    var rear = Measure(4);
+    var lfe = Measure(3);
+    Near(center.IntegratedLufs, front.IntegratedLufs, "center weight");
+    Near(rear.IntegratedLufs - front.IntegratedLufs, 10 * Math.Log10(1.41), "surround weight");
+    Near(lfe.IntegratedLufs, -70, "LFE included in loudness");
+    Expect(lfe.TruePeakEstimate > .2 && lfe.SurroundPeaks![3] > .2, "LFE peak not measured");
+});
+
+Check("room tail reduction is opt-in and validated", () =>
+{
+    var settings = new DialogueCleanupSettings(ReduceRoomTail: true);
+    Expect(DialogueCleanupSettings.IsValid(settings), "valid tail settings rejected");
+    Expect(!DialogueCleanupSettings.IsValid(settings with { RoomTailReleaseMs = double.NaN }), "invalid release accepted");
+    Expect(DialogueCleanupFilterBuilder.Audio(settings).Contains("agate=mode=downward"), "tail filter missing");
+    Expect(DialogueCleanupFilterBuilder.Audio(settings with { RoomTailReductionDb = 0 }) == "", "zero strength changed audio");
+});
+
+Check("advanced true peak captures intersample peaks and reset", () =>
+{
+    var meter = new AudioTruePeakMeter();
+    for (var i = 0; i < 4800; i++)
+    {
+        var sample = .9 * Math.Sin(i * Math.PI / 2 + Math.PI / 4);
+        meter.Add(sample, -sample);
+    }
+    Expect(meter.Peak > .88 && meter.Peak < .93, "four-times intersample peak was not reconstructed");
+    Expect(new AudioTruePeakMeter().Peak == 0, "true peak inherited previous session");
+});
+
+Check("advanced dialogue repair settings validated and shared filter syntax", () =>
+{
+    var settings = new DialogueCleanupSettings(RemoveClicks: true, RepairClipping: true,
+        ReduceNoise: true, AdaptiveNoise: true, NoiseSmoothing: 8);
+    Expect(DialogueCleanupSettings.IsValid(settings), "valid restoration rejected");
+    Expect(!DialogueCleanupSettings.IsValid(settings with { ClickThreshold = double.NaN }),
+        "invalid click threshold accepted");
+    Expect(!DialogueCleanupSettings.IsValid(settings with { NoiseSmoothing = 51 }),
+        "unbounded smoothing accepted");
+    var filter = DialogueCleanupFilterBuilder.Audio(settings);
+    Expect(filter.Contains("adeclip=w=20:o=75:t=10") &&
+        filter.Contains("adeclick=w=20:o=75:t=2") &&
+        filter.Contains(":tn=1:gs=8"), "restoration controls not emitted");
+    Expect(DialogueCleanupFilterBuilder.Audio(new DialogueCleanupSettings()) == "",
+        "legacy cleanup now alters audio");
+    var gain = AudioMixerFilterBuilder.TrackFader(new AudioTrackSettings(
+        GainAutomation: new[] { new AudioAutomationPoint(0, 0), new AudioAutomationPoint(1, -12) }));
+    Expect(gain.Contains("aeval=exprs=") && !gain.Contains("eval=frame"), "gain not sample-accurate");
+});
+
+Check("advanced audio automation cursor preserves sample-clock interpolation", () =>
+{
+    var points = Enumerable.Range(0, 256).Select(i =>
+        new AudioAutomationPoint(i * .0005, Math.Sin(i * .25) * 12)).ToArray();
+    var cursor = new AudioAutomationCursor(points, 0);
+    foreach (var offset in new[] { 0d, .08, .01, .13, -.001 })
+        for (var i = 0; i < 8000; i++)
+        {
+            var time = offset + i / 48000d;
+            Near(cursor.At(time), RealtimeAudioMix.ValueAt(points, time, 0), "automation cursor diverged");
+        }
+    var empty = new AudioAutomationCursor(null, -3);
+    Near(empty.At(100), -3, "empty automation lost fallback");
+});
+
+Check("advanced audio monitor measures bounded loudness range and peak hold", () =>
+{
+    var analyzer = new AudioLiveAnalyzer();
+    AudioMonitorSnapshot? snapshot = null;
+    var pcm = new byte[4800 * 4];
+    for (var block = 0; block < 160; block++)
+    {
+        var amplitude = block < 80 ? .1 : .5;
+        for (var frame = 0; frame < 4800; frame++)
+        {
+            var sample = (short)Math.Round(Math.Sin(frame * Math.PI / 24) * amplitude * 32768);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(pcm.AsSpan(frame * 4, 2), sample);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(pcm.AsSpan(frame * 4 + 2, 2), sample);
+        }
+        snapshot = analyzer.AddPcm(pcm, 0, pcm.Length);
+    }
+    Expect(snapshot?.LoudnessRangeLu is double range && range > 10 && range < 16,
+        "two-level programme did not produce expected loudness range");
+    Near(snapshot!.SessionPeak, .5, "session peak hold");
+    var reset = new AudioLiveAnalyzer().AddPcm(new byte[4800 * 4], 0, 4800 * 4);
+    Expect(reset?.LoudnessRangeLu is null && reset?.SessionPeak == 0, "new monitor inherited old state");
+});
+
+Check("advanced audio graph admits twenty-four bounded managed stems", () =>
+{
+    var clip = new RenderClip("audio", "fixture.wav", 0, 0, 1, 0,
+        new ClipEffects(), true, true, "", Array.Empty<ClipKeyframe>(),
+        VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0);
+    var strips = Enumerable.Range(0, 25).Select(_ => new AudioTrackSettings()).ToArray();
+    var clips = Enumerable.Range(0, 25).Select(i => clip with { ClipId = "audio" + i, TrackIndex = i }).ToArray();
+    var seq = new RenderSequence(clips.Take(24).ToArray(), 1, SequenceSettings.Default,
+        strips, new MasterAudioSettings(LimiterEnabled: false));
+    Expect(RealtimeAudioMix.TryCreate(seq)?.Stems.Length == 24, "twenty-four stems rejected");
+    Expect(RealtimeAudioMix.TryCreate(seq with { Clips = clips }) is null, "unbounded managed fanout");
+});
+
 Check("persistent realtime audio: stem eligibility, controls and bounded windows", () =>
 {
     var clip = new RenderClip("audio", "fixture.wav", 3, 0, 300, 0,

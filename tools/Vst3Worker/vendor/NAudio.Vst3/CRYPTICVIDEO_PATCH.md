@@ -1,0 +1,3 @@
+# Vendored NAudio.Vst3 host
+
+Source: https://github.com/naudio/NAudio/tree/v3.3.0/src/NAudio.Vst3 (repository tree 4f8889e2bd34c3978a25652c6c172fa1502ccba3). MIT license included. Upstream source is retained except for project dependency references and explicit requested channel count, bus negotiation and runtime layout checks. Stereo remains the default. Six-channel main input/output is explicitly negotiated and verified (VST3 L R C LFE Ls Rs), with additional buses disabled as upstream. No arbitrary layout, surround instruments, or sidechain bus support. This isolated library is built only with the optional worker. Windows native acceptance is required before release.

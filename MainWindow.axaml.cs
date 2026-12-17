@@ -1838,13 +1838,15 @@ public partial class MainWindow : Window
     {
         // GPU-first audio continuity is managed by TryApplyGpuLiveEdit.
         // VST3 stems remain snapshot-scoped and cannot use this fast path.
-        if (_activeGpuFirstPlayback || _professionalTrimPlaybackEnd.HasValue ||
+        if (_exportReferenceMonitoring || _activeGpuFirstPlayback || _professionalTrimPlaybackEnd.HasValue ||
             !_compositePlayer.IsPlaying || _activePlaybackSequence is not { } playing)
             return false;
         try
         {
             var current = CapturePreviewSequence();
+            if (Vst3AudioPreparation.HasStatefulRestoration(current) || Vst3AudioPreparation.HasStatefulRestoration(playing)) return false;
             var hasPlugins = Vst3AudioPreparation.HasEffects(current);
+            if (_surroundMonitoring && !hasPlugins) return false;
             if (hasPlugins && !CanStreamVst3Preview(current)) return false;
             _activePlaybackAudioIdentity ??= PlaybackSoundIdentity(playing);
             var identity = PlaybackSoundIdentity(current);
@@ -1874,9 +1876,9 @@ public partial class MainWindow : Window
     private static bool CanRetainPictureForAudioEdit(RenderSequence previous, RenderSequence next) =>
         PlaybackVideoIdentity.Of(previous) == PlaybackVideoIdentity.Of(next);
 
-    private static string PlaybackSoundIdentity(RenderSequence sequence) =>
-        Vst3AudioPreparation.HasEffects(sequence) ? Vst3RealtimePreview.Identity(sequence) :
-            PlaybackAudioIdentity.Of(sequence);
+    private string PlaybackSoundIdentity(RenderSequence sequence) =>
+        Vst3AudioPreparation.HasEffects(sequence) ? Vst3RealtimePreview.Identity(sequence, _surroundMonitoring) :
+            PlaybackAudioIdentity.Of(sequence, _surroundMonitoring);
 
     /// <summary>Replace only the video compositor of the active generation
     /// with the current project. False when playback must restart.</summary>
@@ -2233,6 +2235,7 @@ public partial class MainWindow : Window
         _professionalTrimPlaybackStart = null;
         _professionalTrimPlaybackEnd = null;
         _vstLatencyRecoveryRevision = -1;
+        _vstPreparedRecoveryRevision = -1;
         var wasPlaying = _playingRequested;
         ClearHighFidelityStill();
         _playingRequested = false;
@@ -2502,7 +2505,10 @@ public partial class MainWindow : Window
             // Keep the snapshot from BEFORE VST3 stems replace its audio, so
             // CanKeepPlaybackAudio still sees that plug-ins are involved.
             var captured = sequence;
-            var streamVst3 = CanStreamVst3Preview(sequence);
+            if (_surroundMonitoring) NativeSurroundRouting.Validate(sequence);
+            // Both layouts use persistent native workers when graph admission permits.
+            var exportReference = _exportReferenceMonitoring && !_professionalTrimPlaybackEnd.HasValue;
+            var streamVst3 = !exportReference && CanStreamVst3Preview(sequence);
             if (!ResolveVst3PreviewAudio(ref sequence, streamVst3)) return;
             var playbackStart = _professionalTrimPlaybackStart ?? _project.PlayheadSeconds;
             if (playbackStart >= sequence.DurationSeconds - .001)
@@ -2555,7 +2561,7 @@ public partial class MainWindow : Window
             _activePlaybackGeneration = _compositePlayer.Play(sequence,
                 playbackStart, _decodeMode, gpuFirst: _activeGpuFirstPlayback && hybrid is null,
                 endAt: _professionalTrimPlaybackEnd, streamVst3: streamVst3,
-                loop: _professionalTrimPlaybackEnd.HasValue, rolling: hybrid);
+                loop: _professionalTrimPlaybackEnd.HasValue, rolling: hybrid, surround: _surroundMonitoring, fullAudioHistory: _fullAudioHistory, exportReference: exportReference);
             if (_professionalTrimPlaybackEnd.HasValue)
                 _professionalTrimLoopStarted?.Invoke(_activePlaybackGeneration, qualityStart);
             _activePlaybackRevision = graphRevision;
@@ -2572,6 +2578,8 @@ public partial class MainWindow : Window
                 ? HasEligibleHdrFirstPlan() ? "Native HDR10 • audio master • no CPU video pipe" :
                     "GPU-first • D3D11VA/HLSL • audio master • no CPU video pipe"
                 : "Buffering FFmpeg composite preview • continuous audio clock";
+            if (_vstPreparedAudio is { RecoveredFrames: > 0 } recovered && ReferenceEquals(sequence, recovered.Sequence))
+                _previewBackendLabel += $" • degraded VST3 preview ({recovered.RecoveredFrames / 48d:0.0} ms dry recovery)";
             if (_viewerDetail is not null)
                 _viewerDetail.Text = _previewBackendLabel;
             SetStatus(hybrid is not null

@@ -9,6 +9,13 @@ namespace CrypticVideo.Services;
 /// </summary>
 internal static class DialogueCleanupFilterBuilder
 {
+    // These effects retain analysis or envelope state. Bounce each full
+    // edited clip before preview slicing; never independently restart them.
+    internal static bool RequiresContinuousHistory(DialogueCleanupSettings? settings) =>
+        settings is { } s && (s.RepairClipping || s.RemoveClicks || s.ReduceNoise ||
+            (s.ReduceRoomTail && s.RoomTailReductionDb > 0) || s.EnhanceVoice ||
+            (s.DeEss && s.DeEssStrength > 0) || s.RemoveHum);
+
     private static string N(double value) => ClipEffectFilterBuilder.Number(value);
 
     /// <summary>Returns a comma-prefixed chain, or empty string.</summary>
@@ -19,6 +26,13 @@ internal static class DialogueCleanupFilterBuilder
             throw new ArgumentException("Invalid dialogue cleanup settings.");
         var s = settings ?? new DialogueCleanupSettings();
         var filters = new List<string>();
+
+        // Overlap-add repair filters preserve the programme sample count;
+        // timestamps remain unchanged. Repair before noise profiling/EQ.
+        if (s.RepairClipping)
+            filters.Add("adeclip=w=20:o=75:t=" + N(s.ClipThreshold));
+        if (s.RemoveClicks)
+            filters.Add("adeclick=w=20:o=75:t=" + N(s.ClickThreshold));
 
         if (s.RemoveHum)
         {
@@ -36,8 +50,17 @@ internal static class DialogueCleanupFilterBuilder
             if (s.NoiseBands is { Length: 15 } bands)
                 denoise += ":nt=c:bn='" + string.Join(" ",
                     bands.Select(N)) + "'";
+            if (s.AdaptiveNoise) denoise += ":tn=1";
+            if (s.NoiseSmoothing != 0) denoise += ":gs=" + s.NoiseSmoothing;
             filters.Add(AudioMixerFilterBuilder.CompensatedDenoise(denoise));
         }
+
+        // Downward expansion attenuates low-level late room tails between
+        // words. It cannot separate reflections overlapping direct speech.
+        if (s.ReduceRoomTail && s.RoomTailReductionDb > 0)
+            filters.Add("agate=mode=downward:threshold=" + N(Math.Pow(10, s.RoomTailThresholdDb / 20)) +
+                ":range=" + N(Math.Pow(10, -s.RoomTailReductionDb / 20)) +
+                ":ratio=3:attack=5:release=" + N(s.RoomTailReleaseMs) + ":knee=2:detection=rms:link=maximum");
 
         if (s.EnhanceVoice)
         {

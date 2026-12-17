@@ -35,7 +35,7 @@ try
             if (args.Length != 3)
                 throw new ArgumentException("parameters requires path and class ID");
             using (var module = Vst3Module.Load(args[1]))
-            using (var plugin = Open(module, args[2]))
+            using (var plugin = OpenForEditing(module, args[2]))
             {
                 Console.Write(JsonSerializer.Serialize(plugin.Parameters.Select(p =>
                     new { p.Id, p.Title, p.Units, p.NormalizedValue,
@@ -48,7 +48,7 @@ try
                 await File.ReadAllTextAsync(args[1])) ??
                 throw new InvalidDataException("Invalid preset target");
             using (var module = Vst3Module.Load(original.ModulePath))
-            using (var plugin = Open(module, original.ClassId))
+            using (var plugin = OpenForEditing(module, original.ClassId))
             {
                 plugin.LoadPreset(args[2]);
                 Console.Write(Convert.ToBase64String(plugin.SaveState()));
@@ -63,7 +63,7 @@ try
             if (!Vst3EffectInstance.IsValid(saved))
                 throw new InvalidDataException("Invalid VST3 effect descriptor");
             using (var module = Vst3Module.Load(saved.ModulePath))
-            using (var plugin = Open(module, saved.ClassId))
+            using (var plugin = OpenForEditing(module, saved.ClassId))
             {
                 if (saved.StateBase64.Length > 0)
                     plugin.LoadState(Convert.FromBase64String(saved.StateBase64));
@@ -77,7 +77,7 @@ try
             }
             break;
         case "stream":
-            if (args.Length != 3 ||
+            if (args.Length is < 3 or > 4 || (args.Length == 4 && args[3] != "6") ||
                 !double.TryParse(args[2], System.Globalization.NumberStyles.Float,
                     System.Globalization.CultureInfo.InvariantCulture, out var streamStart) ||
                 !double.IsFinite(streamStart) || streamStart < 0)
@@ -86,11 +86,14 @@ try
                 File.ReadAllText(args[1])) ?? throw new InvalidDataException("Invalid chain JSON");
             if (!Vst3EffectRules.Valid(streamChain) || !streamChain.Any(e => e.Active))
                 throw new InvalidDataException("Invalid streaming VST3 chain");
-            StreamChain(streamChain, streamStart);
+            StreamChain(streamChain, streamStart, args.Length == 4 ? 6 : 2);
             break;
         case "process":
-            if (args.Length != 5)
-                throw new ArgumentException("process requires input.wav output.wav config.json start");
+            if (args.Length is < 5 or > 7)
+                throw new ArgumentException("process requires input.wav output.wav config.json start [2|6] [recover-preview]");
+            var channels = args.Length >= 6 && int.TryParse(args[5], out var parsedChannels) ? parsedChannels : args.Length == 5 ? 2 : 0;
+            if (channels is not (2 or 6) || (args.Length == 7 && args[6] != "recover-preview"))
+                throw new ArgumentException("Invalid offline audio channel count or recovery mode.");
             if (!double.TryParse(args[4], System.Globalization.NumberStyles.Float,
                     System.Globalization.CultureInfo.InvariantCulture, out var start) ||
                 !double.IsFinite(start) || start < 0)
@@ -100,7 +103,7 @@ try
                 throw new InvalidDataException("Invalid chain JSON");
             if (!Vst3EffectRules.Valid(chain))
                 throw new InvalidDataException("Invalid VST 3 effect chain");
-            ProcessFile(args[1], args[2], chain, start);
+            ProcessFile(args[1], args[2], chain, start, channels, args.Length == 7);
             break;
         default:
             throw new ArgumentException("Unknown VST3 worker command");
@@ -113,32 +116,42 @@ catch (Exception e)
     Environment.ExitCode = 2;
 }
 
-static Vst3Plugin Open(Vst3Module module, string classId)
+static Vst3Plugin Open(Vst3Module module, string classId, int channels = 2)
 {
     var clazz = module.GetClasses().FirstOrDefault(info =>
         info.IsEffect && string.Equals(info.ClassId, classId,
             StringComparison.OrdinalIgnoreCase)) ??
         throw new InvalidOperationException(
             "The saved VST 3 effect class was not found in this module.");
-    var plugin = module.CreatePlugin(clazz, 48000, 512);
-    if (plugin.IsInstrument || plugin.InputChannelCount != 2 ||
-        plugin.OutputChannelCount != 2)
+    var plugin = module.CreatePlugin(clazz, 48000, 512, channels);
+    if (plugin.IsInstrument || plugin.InputChannelCount != channels ||
+        plugin.OutputChannelCount != channels)
     {
         plugin.Dispose();
         throw new NotSupportedException(
-            "This host supports stereo effect plug-ins only (not instruments or MIDI).");
+            "The effect did not accept the requested equal input/output layout (stereo or 5.1); instruments are unsupported.");
     }
     return plugin;
+}
+
+static Vst3Plugin OpenForEditing(Vst3Module module, string classId)
+{
+    try { return Open(module, classId); }
+    catch (Exception e) when (e is InvalidOperationException or NotSupportedException)
+    { return Open(module, classId, 6); }
 }
 
 // Keep creation, processing and teardown on one native host thread.
 // File I/O is synchronous in this isolated worker, never the editor UI.
 static void ProcessFile(string source, string destination,
-    IReadOnlyList<Vst3EffectInstance> chain, double startSeconds)
+    IReadOnlyList<Vst3EffectInstance> chain, double startSeconds, int channels, bool recoverPreview)
 {
+    var frameBytes = channels * 4;
     var active = chain.Where(effect => effect.Active).ToArray();
     using var reader = File.OpenRead(source);
-    var lengthSamples = Vst3PcmWave.ReadHeader(reader);
+    var lengthSamples = Vst3PcmWave.ReadHeader(reader, channels);
+    var dataOffset = reader.Position;
+    using var recoveryReader = recoverPreview ? File.OpenRead(source) : null;
     var opened = new List<(Vst3Module Module, Vst3Plugin Plugin,
         Vst3EffectInstance Config)>();
     try
@@ -147,7 +160,7 @@ static void ProcessFile(string source, string destination,
         {
             var module = Vst3Module.Load(effect.ModulePath);
             Vst3Plugin plugin;
-            try { plugin = Open(module, effect.ClassId); }
+            try { plugin = Open(module, effect.ClassId, channels); }
             catch { module.Dispose(); throw; }
             try
             {
@@ -164,30 +177,38 @@ static void ProcessFile(string source, string destination,
             catch { plugin.Dispose(); module.Dispose(); throw; }
         }
         using var writer = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-        var header = Vst3PcmWave.WriteHeader(writer, lengthSamples);
-        var bytes = new byte[512 * 8];
-        var a = new float[512 * 2];
-        var b = new float[512 * 2];
+        var header = Vst3PcmWave.WriteHeader(writer, lengthSamples, channels);
+        var bytes = new byte[512 * frameBytes];
+        var a = new float[512 * channels];
+        var b = new float[512 * channels];
         var settings = opened.Select(item => item.Config.Parameters?.ToArray() ??
             Array.Empty<Vst3ParameterSetting>()).ToArray();
-        var prefix = InitialLatencies(opened);
+        var prefix = InitialLatencies(opened, channels);
         var initialLatency = prefix[^1];
-        var compensation = new Vst3AdaptiveDelay(lengthSamples, initialLatency);
+        byte[] Dry(long position, int count)
+        {
+            var dry = new byte[checked(count * frameBytes)];
+            recoveryReader!.Position = checked(dataOffset + position * frameBytes);
+            recoveryReader.ReadExactly(dry);
+            return dry;
+        }
+        var compensation = new Vst3AdaptiveDelay(lengthSamples, initialLatency, channels,
+            recoverPreview ? Dry : null);
         long consumed = 0;
         void Block(int frames, bool silence)
         {
             if (frames == 0) return;
             if (!silence)
             {
-                reader.ReadExactly(bytes.AsSpan(0, frames * Vst3StreamingProtocol.FrameBytes));
-                MemoryMarshal.Cast<byte, float>(bytes.AsSpan(0, frames * Vst3StreamingProtocol.FrameBytes))
+                reader.ReadExactly(bytes.AsSpan(0, frames * frameBytes));
+                MemoryMarshal.Cast<byte, float>(bytes.AsSpan(0, frames * frameBytes))
                     .CopyTo(a);
             }
-            else Array.Clear(a, 0, frames * 2);
+            else Array.Clear(a, 0, frames * channels);
 
             ProcessNativeBlock(opened, settings, ref a, ref b, frames, startSeconds,
-                compensation.Processed, prefix);
-            var wet = compensation.Map(MemoryMarshal.AsBytes(a.AsSpan(0, frames * 2)).ToArray(),
+                compensation.Processed, prefix, channels);
+            var wet = compensation.Map(MemoryMarshal.AsBytes(a.AsSpan(0, frames * channels)).ToArray(),
                 prefix[^1]);
             if (wet.Length > 0) writer.Write(wet, 0, wet.Length);
         }
@@ -204,12 +225,13 @@ static void ProcessFile(string source, string destination,
             Block(frames, true);
         }
         writer.Flush();
-        if (writer.Length - header != checked(lengthSamples * Vst3PcmWave.FrameBytes))
+        if (writer.Length - header != checked(lengthSamples * frameBytes))
             throw new InvalidDataException("VST3 output sample count differs from input.");
         Console.Write(JsonSerializer.Serialize(new
         {
             Frames = lengthSamples, SampleRate = 48000,
-            LatencySamples = initialLatency, Effects = opened.Count
+            LatencySamples = initialLatency, Effects = opened.Count, Channels = channels,
+            RecoveredFrames = compensation.RecoveredFrames
         }));
     }
     finally
@@ -224,8 +246,9 @@ static void ProcessFile(string source, string destination,
 
 /// <summary>One worker/chain for a playback generation. All vendor calls
 /// (including creation and destruction) run on this same synchronous thread.</summary>
-static void StreamChain(IReadOnlyList<Vst3EffectInstance> chain, double origin)
+static void StreamChain(IReadOnlyList<Vst3EffectInstance> chain, double origin, int channels)
 {
+    var frameBytes = Vst3StreamingProtocol.BytesPerFrame(channels);
     using var input = Console.OpenStandardInput();
     using var output = Console.OpenStandardOutput();
     // Managed plug-in logging must not corrupt the binary protocol.
@@ -242,7 +265,7 @@ static void StreamChain(IReadOnlyList<Vst3EffectInstance> chain, double origin)
             Vst3Plugin? plugin = null;
             try
             {
-                plugin = Open(module, effect.ClassId);
+                plugin = Open(module, effect.ClassId, channels);
                 if (effect.StateBase64.Length > 0)
                     plugin.LoadState(Convert.FromBase64String(effect.StateBase64));
                 defaults.Add(plugin.Parameters.Where(p => !p.IsReadOnly)
@@ -262,14 +285,15 @@ static void StreamChain(IReadOnlyList<Vst3EffectInstance> chain, double origin)
 
         var settings = opened.Select(item => item.Config.Parameters?.ToArray() ??
             Array.Empty<Vst3ParameterSetting>()).ToArray();
-        var prefix = InitialLatencies(opened);
-        writer.Write(Vst3StreamingProtocol.Magic);
+        var prefix = InitialLatencies(opened, channels);
+        writer.Write(channels == 6 ? Vst3StreamingProtocol.SurroundMagic : Vst3StreamingProtocol.Magic);
         writer.Write(prefix[^1]);
+        if (channels == 6) { writer.Write(channels); writer.Write(Vst3StreamingProtocol.SurroundMask); }
         writer.Flush();
 
-        var a = new float[Vst3StreamingProtocol.BlockFrames * 2];
+        var a = new float[Vst3StreamingProtocol.BlockFrames * channels];
         var b = new float[a.Length];
-        var bytes = new byte[Vst3StreamingProtocol.BlockFrames * Vst3StreamingProtocol.FrameBytes];
+        var bytes = new byte[Vst3StreamingProtocol.BlockFrames * frameBytes];
         long processed = 0;
         while (true)
         {
@@ -307,13 +331,13 @@ static void StreamChain(IReadOnlyList<Vst3EffectInstance> chain, double origin)
             }
             if (frames < 0 || frames > Vst3StreamingProtocol.BlockFrames)
                 throw new InvalidDataException("Invalid VST3 streaming block length");
-            var length = frames * Vst3StreamingProtocol.FrameBytes;
+            var length = frames * frameBytes;
             input.ReadExactly(bytes.AsSpan(0, length));
             MemoryMarshal.Cast<byte, float>(bytes.AsSpan(0, length)).CopyTo(a);
-            ProcessNativeBlock(opened, settings, ref a, ref b, frames, origin, processed, prefix);
+            ProcessNativeBlock(opened, settings, ref a, ref b, frames, origin, processed, prefix, channels);
             writer.Write(frames);
             writer.Write(prefix[^1]);
-            output.Write(MemoryMarshal.AsBytes(a.AsSpan(0, frames * 2)));
+            output.Write(MemoryMarshal.AsBytes(a.AsSpan(0, frames * channels)));
             output.Flush();
             processed += frames;
         }
@@ -331,11 +355,11 @@ static void StreamChain(IReadOnlyList<Vst3EffectInstance> chain, double origin)
 
 // Shared by offline export/prepared stems and persistent preview. Initial
 // latency negotiation and per-stage automation must follow the same rules.
-static int[] InitialLatencies(List<(Vst3Module Module, Vst3Plugin Plugin, Vst3EffectInstance Config)> opened)
+static int[] InitialLatencies(List<(Vst3Module Module, Vst3Plugin Plugin, Vst3EffectInstance Config)> opened, int channels = 2)
 {
     int[] ReadLatencies() => Vst3StreamingProtocol.PrefixLatencies(
         opened.Select(item => (long)item.Plugin.LatencySamples));
-    var silence = new float[Vst3StreamingProtocol.BlockFrames * 2];
+    var silence = new float[Vst3StreamingProtocol.BlockFrames * channels];
     var discard = new float[silence.Length];
     Vst3StreamingProtocol.SettleInitialLatency(ReadLatencies, () =>
     {
@@ -351,7 +375,7 @@ static int[] InitialLatencies(List<(Vst3Module Module, Vst3Plugin Plugin, Vst3Ef
 static void ProcessNativeBlock(
     List<(Vst3Module Module, Vst3Plugin Plugin, Vst3EffectInstance Config)> opened,
     Vst3ParameterSetting[][] settings, ref float[] a, ref float[] b, int frames,
-    double origin, long processed, int[] prefix)
+    double origin, long processed, int[] prefix, int channels = 2)
 {
     prefix[0] = 0;
     for (var i = 0; i < opened.Count; i++)
@@ -366,8 +390,8 @@ static void ProcessNativeBlock(
                 if (Math.Abs(parameter.NormalizedValue - value) > 1e-9)
                     parameter.NormalizedValue = value;
             }
-        Array.Clear(b, 0, frames * 2);
-        plugin.Process(a.AsSpan(0, frames * 2), b.AsSpan(0, frames * 2), frames);
+        Array.Clear(b, 0, frames * channels);
+        plugin.Process(a.AsSpan(0, frames * channels), b.AsSpan(0, frames * channels), frames);
         var latency = (long)plugin.LatencySamples;
         if (latency < 0 || latency > Vst3StreamingProtocol.MaxLatency - prefix[i])
             throw new InvalidDataException("VST3 chain latency exceeds limit.");

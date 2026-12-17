@@ -323,8 +323,21 @@ public sealed record AudioAutomationPoint(double Time, double Value);
 // Fixed destination slots are stable across track insertion, reorder and rename.
 public enum MixerDestination { Master, Dialogue, Music, Effects, Auxiliary }
 public enum MixerChannelMapping { Stereo, MonoSum, LeftMono, RightMono, Swap }
-public enum MixerSpeakerPosition { FrontStereo, Center, Lfe, SurroundStereo, FrontLeft, FrontRight, SurroundLeft, SurroundRight }
+public enum MixerSpeakerPosition { FrontStereo, Center, Lfe, SurroundStereo, FrontLeft, FrontRight, SurroundLeft, SurroundRight, Pan51, Source51 }
 public enum AudioDeliveryLayout { Stereo, Surround51 }
+
+/// <summary>Continuous mono-object position within the 5.1 speaker bed.
+/// X=-1 left, +1 right; Y=-1 front, +1 rear. Center focus applies
+/// to the front component. LFE is an explicit send, not bass management.</summary>
+public sealed record SurroundPanSettings(double X = 0, double Y = -1,
+    double CenterFocus = 0, double LfeSend = 0)
+{
+    public static bool Valid(SurroundPanSettings? p) => p is null ||
+        (double.IsFinite(p.X) && p.X is >= -1 and <= 1 &&
+         double.IsFinite(p.Y) && p.Y is >= -1 and <= 1 &&
+         double.IsFinite(p.CenterFocus) && p.CenterFocus is >= 0 and <= 1 &&
+         double.IsFinite(p.LfeSend) && p.LfeSend is >= 0 and <= 1);
+}
 
 public sealed record MixerSend(string DestinationId = "Auxiliary",
     double GainDb = -12, bool PreFader = false, bool Enabled = false)
@@ -346,7 +359,8 @@ public sealed record TrackAudioRouting(
     string? OutputBusId = null,
     IReadOnlyList<MixerSend>? AdditionalSends = null,
     string? SendBusId = null,
-    MixerSpeakerPosition MasterSpeaker = MixerSpeakerPosition.FrontStereo)
+    MixerSpeakerPosition MasterSpeaker = MixerSpeakerPosition.FrontStereo,
+    SurroundPanSettings? SurroundPan = null)
 {
     public const int MaxAdditionalSends = 4;
     [System.Text.Json.Serialization.JsonIgnore]
@@ -375,7 +389,7 @@ public sealed record TrackAudioRouting(
     public static bool Valid(TrackAudioRouting? route) => route is null ||
         (Enum.IsDefined(route.Output) && Enum.IsDefined(route.Send) &&
          route.Send != MixerDestination.Master && Enum.IsDefined(route.ChannelMapping) &&
-         Enum.IsDefined(route.MasterSpeaker) &&
+         Enum.IsDefined(route.MasterSpeaker) && SurroundPanSettings.Valid(route.SurroundPan) &&
          double.IsFinite(route.SendGainDb) && route.SendGainDb is >= -60 and <= 12 &&
          route.DetectorTrackId is { Length: <= 128 } &&
          (route.OutputBusId is null || route.OutputBusId.Length is > 0 and <= 128) &&
@@ -389,7 +403,8 @@ public sealed record MixerBusSettings(
     double EqLowDb = 0, double EqMidDb = 0, double EqHighDb = 0,
     bool CompressorEnabled = false, double ThresholdDb = -18, double Ratio = 3,
     string OutputBusId = "Master", IReadOnlyList<Vst3EffectInstance>? Vst3Effects = null,
-    MixerSpeakerPosition MasterSpeaker = MixerSpeakerPosition.FrontStereo)
+    MixerSpeakerPosition MasterSpeaker = MixerSpeakerPosition.FrontStereo,
+    SurroundPanSettings? SurroundPan = null)
 {
     public static bool Valid(MixerBusSettings? bus) => bus is null ||
         (double.IsFinite(bus.GainDb) && bus.GainDb is >= -60 and <= 12 &&
@@ -398,7 +413,7 @@ public sealed record MixerBusSettings(
          double.IsFinite(bus.EqHighDb) && bus.EqHighDb is >= -15 and <= 15 &&
          double.IsFinite(bus.ThresholdDb) && bus.ThresholdDb is >= -48 and <= 0 &&
          double.IsFinite(bus.Ratio) && bus.Ratio is >= 1 and <= 10 &&
-         bus.OutputBusId is { Length: > 0 and <= 128 } && Enum.IsDefined(bus.MasterSpeaker) && Vst3EffectRules.Valid(bus.Vst3Effects));
+         bus.OutputBusId is { Length: > 0 and <= 128 } && Enum.IsDefined(bus.MasterSpeaker) && SurroundPanSettings.Valid(bus.SurroundPan) && Vst3EffectRules.Valid(bus.Vst3Effects));
 }
 
 public sealed record CustomMixerBus(string Id, string Name, MixerBusSettings Settings);

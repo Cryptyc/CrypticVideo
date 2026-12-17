@@ -24,7 +24,7 @@ internal static class AudioStemExportService
                 var name = definitions is not null ? definitions[i].Name : "Track " + (i + 1);
                 result.Add(new($"track-{i + 1:00}-{SafeName(name)}.wav", "track",
                     definitions is not null ? definitions[i].Id : (i + 1).ToString(CultureInfo.InvariantCulture),
-                    name, 2, Track: i));
+                    name, layout == AudioDeliveryLayout.Surround51 && NativeSurroundRouting.IsTrack(sequence, i) ? 6 : 2, Track: i));
             }
         }
         if (buses)
@@ -35,7 +35,7 @@ internal static class AudioStemExportService
             {
                 var name = bank.Name(id);
                 result.Add(new($"bus-{++i:00}-{SafeName(name)}.wav", "submix",
-                    id, name, 2, Bus: id));
+                    id, name, layout == AudioDeliveryLayout.Surround51 && NativeSurroundRouting.IsBus(sequence, id) ? 6 : 2, Bus: id));
             }
         }
         return result;
@@ -58,9 +58,9 @@ internal static class AudioStemExportService
             source.DurationSeconds <= 0 || source.DurationSeconds > 86400)
             throw new ArgumentException("Invalid audio delivery length or layout.");
         if (!Directory.Exists(parent)) throw new DirectoryNotFoundException(parent);
+        if (layout == AudioDeliveryLayout.Surround51) NativeSurroundRouting.Validate(source);
         var master = source.MasterAudio ?? new MasterAudioSettings();
-        if (layout == AudioDeliveryLayout.Surround51 && Vst3EffectRules.Active(master.Vst3Effects).Count > 0)
-            throw new InvalidOperationException("Bypass stereo-only master VST3 inserts for 5.1 delivery.");
+        // Master inserts are processed on the selected delivery layout.
         var plan = Plan(source, tracks, buses, layout);
         var frameCount = checked((long)Math.Round(source.DurationSeconds * 48000));
         var staging = Path.Combine(parent, ".crypticvideo-stems-" + Guid.NewGuid().ToString("N"));
@@ -75,7 +75,7 @@ internal static class AudioStemExportService
             await using var prepared = await Vst3AudioPreparation.PrepareAsync(source with
             {
                 MasterAudio = master with { Vst3Effects = null }
-            }, token, progress);
+            }, token, progress, surround: layout == AudioDeliveryLayout.Surround51);
             var mix = prepared.Sequence;
             for (int i = 0; i < plan.Count; i++)
             {
@@ -90,7 +90,7 @@ internal static class AudioStemExportService
                     {
                         MasterAudio = (mix.MasterAudio ?? new MasterAudioSettings()) with
                             { Vst3Effects = master.Vst3Effects }
-                    }, token, progress);
+                    }, token, progress, surround: layout == AudioDeliveryLayout.Surround51);
                     await WriteAsync(wet.Sequence, target, layout, frameCount, token);
                 }
                 else
@@ -100,7 +100,7 @@ internal static class AudioStemExportService
                         RoutingTrackTap = stem.Track, RoutingTap = stem.Bus,
                         RoutingTapPostFader = stem.Bus is not null
                     };
-                    await WriteAsync(tapped, target, stem.Kind == "master" ? layout :
+                    await WriteAsync(tapped, target, stem.Channels == 6 ? AudioDeliveryLayout.Surround51 :
                         AudioDeliveryLayout.Stereo, frameCount, token);
                 }
             }

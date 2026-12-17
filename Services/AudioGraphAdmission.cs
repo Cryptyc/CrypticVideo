@@ -47,13 +47,13 @@ internal sealed class AudioGraphAdmission
     { get { lock (_gate) return (_graphs, _cost, _primaries); } }
 
     internal static int Estimate(RenderSequence sequence, RealtimeAudioMix? managed,
-        bool streamPlugins, bool reference)
+        bool streamPlugins, bool reference, bool surround = false)
     {
         if (managed is not null)
             return Math.Max(1, managed.Stems.Sum(s => 2 +
                 (s.AudioTracks![s.Clips[0].TrackIndex].NoiseReductionEnabled ? 1 : 0)));
         if (!streamPlugins && !reference) return 3;
-        int Visit(RenderSequence s, int depth)
+        int Visit(RenderSequence s, int depth, bool bedOutput)
         {
             if (depth > 4) return 48;
             var audible = TimelinePreviewGraph.ForAudio(s);
@@ -62,12 +62,15 @@ internal sealed class AudioGraphAdmission
             if (AudioRoutingGraph.ActiveHere(s))
                 cost += 2 * (s.MasterAudio?.Buses?.Ids().Count() ?? 4) +
                     (s.AudioTracks?.Sum(t => t.Routing?.Sends().Count() ?? 0) ?? 0);
+            if (bedOutput)
+                cost += 2 * tracks + NativeSurroundRouting.BedBuses(s).Count * 2 +
+                    (s.AudioTracks?.Sum(t => t.Routing?.Sends().Count() ?? 0) ?? 0);
             if (!streamPlugins) return cost;
             foreach (var clip in audible.Clips)
             {
                 if (Vst3EffectRules.Active(clip.Vst3Effects).Count != 0) cost += 3;
                 if (clip.NestedSequence is { } child && Vst3AudioPreparation.HasEffects(child))
-                    cost += 2 + Visit(child, depth + 1);
+                    cost += 2 + Visit(child, depth + 1, bedOutput && NativeSurroundRouting.IsTrack(s, clip.TrackIndex));
             }
             cost += 2 * (s.AudioTracks?.Count(a =>
                 Vst3EffectRules.Active(a.Vst3Effects).Count != 0) ?? 0);
@@ -76,11 +79,11 @@ internal sealed class AudioGraphAdmission
                 cost += 3 * bank.Ids().Count(id => Vst3EffectRules.Active(bank.Get(id).Vst3Effects).Count > 0);
             return Math.Min(cost, 256);
         }
-        return Visit(sequence, 0);
+        return Visit(sequence, 0, surround);
     }
 
-    private bool Fits(int cost) => _graphs == 0 ||
-        (_graphs < 2 && cost <= _budget - _cost);
+    internal bool CanFitPrimary(int cost) => cost > 0 && cost <= _budget;
+    private bool Fits(int cost) => _graphs < 2 && cost <= _budget - _cost;
     private Lease Add(int cost)
     {
         _graphs++; _cost += cost;
@@ -90,6 +93,7 @@ internal sealed class AudioGraphAdmission
     internal async Task<Lease> AcquirePrimaryAsync(int cost, CancellationToken token)
     {
         cost = Math.Max(1, cost);
+        if (!CanFitPrimary(cost)) throw new InvalidOperationException("Audio graph exceeds hardware resource budget.");
         lock (_gate) _primaries++;
         try
         {

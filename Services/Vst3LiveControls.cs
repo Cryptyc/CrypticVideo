@@ -12,9 +12,10 @@ internal sealed class Vst3LiveControls
     private sealed record Snapshot(Dictionary<string, Vst3EffectInstance[]> Chains);
     private Snapshot _snapshot;
     private readonly string _identity;
+    internal bool Surround { get; }
 
-    private Vst3LiveControls(Snapshot snapshot, string identity)
-    { _snapshot = snapshot; _identity = identity; }
+    private Vst3LiveControls(Snapshot snapshot, string identity, bool surround)
+    { _snapshot = snapshot; _identity = identity; Surround = surround; }
 
     public static string ClipKey(RenderClip clip) => "clip:" + clip.ClipId;
     public static string TrackKey(int index) => "track:" + index;
@@ -22,7 +23,7 @@ internal sealed class Vst3LiveControls
     public const string MasterKey = "master";
     public static string BusKey(string id) => "bus:" + id;
 
-    public static Vst3LiveControls? TryCreate(RenderSequence sequence)
+    public static Vst3LiveControls? TryCreate(RenderSequence sequence, bool surround = false)
     {
         if (!Vst3RealtimePreview.CanStream(sequence)) return null;
         var chains = new Dictionary<string, Vst3EffectInstance[]>(StringComparer.Ordinal);
@@ -67,12 +68,12 @@ internal sealed class Vst3LiveControls
         });
         // Include actual plugin clip ranges/IDs so changing the placement
         // of an otherwise identical plugin does not retain the wrong chain.
-        var identity = PlaybackAudioIdentity.Of(sequence) + "\n" + JsonSerializer.Serialize(new
+        var identity = PlaybackAudioIdentity.Of(sequence, surround) + "\n" + JsonSerializer.Serialize(new
         {
             Topology = topology,
             Placements = placements
         });
-        return new Vst3LiveControls(new Snapshot(chains), identity);
+        return new Vst3LiveControls(new Snapshot(chains), identity, surround);
     }
 
     public bool CompatibleWith(Vst3LiveControls other) =>

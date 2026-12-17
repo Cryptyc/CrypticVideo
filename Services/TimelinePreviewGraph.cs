@@ -377,11 +377,12 @@ internal static class TimelinePreviewGraph
             StringComparison.Ordinal);
     }
 
-    public static string AudioFilter(RenderSequence slice)
+    public static string AudioFilter(RenderSequence slice, bool surround = false)
     {
         using var timing = RendererProfiler.Measure("Audio graph build");
         var settings = new ExportSettings("preview.mp4", "mpeg4",
-            PreviewWidth, PreviewHeight, 1000);
+            PreviewWidth, PreviewHeight, 1000, AudioLayout: surround
+                ? AudioDeliveryLayout.Surround51 : AudioDeliveryLayout.Stereo);
         // Always yield an audio clock, including black gaps, audio-only
         // projects and windows containing no audible clips.
         return TimelineRenderService.BuildFilterGraph(slice, settings,

@@ -99,7 +99,9 @@ internal static class TimelineNestedGraph
 
             // A nested video and its linked audio can be separate clip
             // instances. Emit exactly the output pads consumed by each.
-            Emit(clip.Child, settings, needsVideo, needsAudio,
+            var childSettings = settings with { AudioLayout = settings.AudioLayout == AudioDeliveryLayout.Surround51 &&
+                NativeSurroundRouting.IsTrack(sequence, clip.Clip.TrackIndex) ? AudioDeliveryLayout.Surround51 : AudioDeliveryLayout.Stereo };
+            Emit(clip.Child, childSettings, needsVideo, needsAudio,
                 needsAudio, hardwareVideo, cudaCompositing, parts);
         }
 
@@ -112,7 +114,7 @@ internal static class TimelineNestedGraph
             {
                 OutputColour = sequence.ColourSettings?.WorkingSpace ??
                     VideoColourSpace.Rec709,
-                SdrPreview = false, AudioLayout = AudioDeliveryLayout.Stereo
+                SdrPreview = false
             }
             : settings;
         var local = TimelineRenderService.BuildPlainFilterGraph(sequence,

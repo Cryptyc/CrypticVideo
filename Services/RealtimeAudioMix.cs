@@ -11,7 +11,8 @@ namespace CrypticVideo.Services;
 internal sealed class RealtimeAudioMix
 {
     public const int Rate = 48000;
-    private const int MaxStems = 8;
+    // Bound decoder fanout and PCM memory; graph admission still controls concurrent graphs.
+    internal const int MaxStems = 24;
     internal sealed record MixParameters(AudioTrackSettings[] Strips, double MasterGain,
         bool AnySolo, RealtimeAudioDsp.Strip[] Dsp, bool LimiterEnabled, double LimiterCeiling,
         int DuckTarget, int DuckDetector, RealtimeBusPlan? Routing = null);
@@ -165,14 +166,31 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
     private double _lastMaster = 1, _fromMaster = 1;
     private long _position, _underruns;
 
-    public WaveFormat WaveFormat { get; } = new(RealtimeAudioMix.Rate, 16, 2);
+    public WaveFormat WaveFormat { get; }
     public long UnderrunFrames => Interlocked.Read(ref _underruns);
+    private long _stripTicks, _masterTicks, _profileFrames, _profileBlocks;
+
+    // Drain timings from the video/telemetry thread. The callback never
+    // touches the profiler's dictionaries, locks or sample queues.
+    internal void PublishPerformance()
+    {
+        var frames = Interlocked.Exchange(ref _profileFrames, 0);
+        var blocks = Interlocked.Exchange(ref _profileBlocks, 0);
+        var strips = Interlocked.Exchange(ref _stripTicks, 0);
+        var master = Interlocked.Exchange(ref _masterTicks, 0);
+        if (frames <= 0 || blocks <= 0) return;
+        var ms = 1000d / System.Diagnostics.Stopwatch.Frequency;
+        RendererProfiler.Observe("Audio track DSP ms per block", strips * ms / blocks);
+        RendererProfiler.Observe("Audio routing/master DSP ms per block", master * ms / blocks);
+        RendererProfiler.Observe("Audio managed processing ms per second of PCM", (strips + master) * ms * RealtimeAudioMix.Rate / frames);
+    }
 
     public RealtimeAudioOutputProvider(BufferedWaveProvider[] buffers,
         RealtimeAudioMix? mix, double origin, double end, StreamBusMeters? streamMeters = null)
     {
         _buffers = buffers;
         _mix = mix;
+        WaveFormat = mix is null ? buffers[0].WaveFormat : new WaveFormat(RealtimeAudioMix.Rate, 16, 2);
         _streamMeters = streamMeters;
         _origin = origin + (mix?.AutomationStart ?? 0);
         _length = Math.Max(0, (long)Math.Round(end * RealtimeAudioMix.Rate) -
@@ -188,6 +206,53 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
         if (mix?.Parameters.Routing is { } routing) _busMixer = new RealtimeBusMixer(routing);
     }
 
+    /// <summary>Consume a bounded preceding programme before publication to
+    /// the device. The producer supplies real history, not synthetic silence.
+    /// Include limiter lookahead so no hidden sample is lost at the seek.
+    /// Only call once, before handing ownership to the output callback.</summary>
+    internal async Task PrimeHistoryAsync(double start, double presentation,
+        CancellationToken token)
+    {
+        var frames = Math.Max(0, (long)Math.Round(presentation * RealtimeAudioMix.Rate) -
+            (long)Math.Round(start * RealtimeAudioMix.Rate));
+        if (_mix is null || frames == 0) return;
+        if (_position != 0 || _delivered != 0 || frames > _length)
+            throw new InvalidOperationException("Invalid managed audio history range.");
+        var scratch = new byte[BlockFrames * 4];
+        while (frames > 0)
+        {
+            token.ThrowIfCancellationRequested();
+            var count = (int)Math.Min(BlockFrames, frames);
+            // A live edit can enable the limiter before Read captures the
+            // next parameters. Reserve worst-case lookahead before reading.
+            var lookahead = RealtimeAudioDsp.LookaheadLimiter.Frames;
+            var needed = Math.Max(0, Math.Min(_length, _delivered + count + lookahead) - _position);
+            await WaitForFramesAsync(needed, token).ConfigureAwait(false);
+            Read(scratch, 0, count * 4);
+            if (UnderrunFrames != 0) throw new IOException("Managed audio history underrun.");
+            frames -= count;
+        }
+        // Ensure there is an audible prime after discarded history, not
+        // merely a prime from samples which have already been consumed.
+        var remaining = Math.Max(0, _length - _position);
+        var prime = Math.Min(remaining, RealtimeAudioMix.Rate / 5);
+        await WaitForFramesAsync(prime, token).ConfigureAwait(false);
+    }
+
+    // Full-history seeks can legitimately take minutes, but no stalled
+    // producer may retain a generation forever. Bound each progress wait.
+    private async Task WaitForFramesAsync(long frames, CancellationToken token)
+    {
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        while (_buffers.Any(b => b.BufferedBytes < frames * 8))
+        {
+            token.ThrowIfCancellationRequested();
+            if (System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds > 30)
+                throw new TimeoutException("Audio history decoder stopped supplying PCM.");
+            await Task.Delay(5, token).ConfigureAwait(false);
+        }
+    }
+
     private static void WriteSample(byte[] output, int offset, double value)
     {
         value = double.IsFinite(value) ? Math.Clamp(value, -1, 1) : 0;
@@ -200,12 +265,13 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
         // Output APIs request complete stereo frames. Zero any trailing bytes
         // and the device's final partial buffer, without counting an underrun.
         Array.Clear(buffer, offset, count);
-        var frames = (int)Math.Min(count / 4L, Math.Max(0, _length - (_mix is null ? _position : _delivered)));
+        var frameBytes = WaveFormat.BlockAlign;
+        var frames = (int)Math.Min(count / (long)frameBytes, Math.Max(0, _length - (_mix is null ? _position : _delivered)));
         if (frames == 0) return count;
         if (_mix is null)
         {
-            var bytes = _buffers[0].Read(buffer, offset, frames * 4);
-            if (bytes < frames * 4) Interlocked.Add(ref _underruns, frames - bytes / 4);
+            var bytes = _buffers[0].Read(buffer, offset, frames * frameBytes);
+            if (bytes < frames * frameBytes) Interlocked.Add(ref _underruns, frames - bytes / frameBytes);
             _position += frames;
             return count;
         }
@@ -240,9 +306,12 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
         _previous = parameters;
         if (parameters.Routing is { } routing) _busMixer!.Publish(routing);
         for (var track = 0; track < _dsp.Length; track++) _dsp[track].Set(parameters.Dsp[track]);
+        var profile = RendererProfiler.Enabled;
+        long stripTicks = 0, masterTicks = 0, blocks = 0;
         for (var done = 0; done < inputFrames;)
         {
             var n = Math.Min(BlockFrames, inputFrames - done);
+            var stamp = profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
              for (var track = 0; track < _buffers.Length; track++)
             {
                 var read = _buffers[track].Read(_scratch, 0, n * 8);
@@ -256,18 +325,20 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
                 var gainAutomated = active && strip.GainAutomation is { Count: > 0 };
                 var staticLeft = Math.Cos(Math.Max(0, staticPan) * Math.PI / 2);
                 var staticRight = Math.Cos(Math.Max(0, -staticPan) * Math.PI / 2);
+                var gainCursor = new AudioAutomationCursor(strip.GainAutomation, strip.GainDb);
+                var panCursor = new AudioAutomationCursor(strip.PanAutomation, staticPan);
                 for (var i = 0; i < n; i++)
                 {
-                    var time = _origin + (_position + done + i) / (double)RealtimeAudioMix.Rate;
+                    var time = gainAutomated || panAutomated
+                        ? _origin + (_position + done + i) / (double)RealtimeAudioMix.Rate : 0;
                     var gain = gainAutomated
-                        ? Math.Pow(10, RealtimeAudioMix.ValueAt(
-                            strip.GainAutomation, time, strip.GainDb) / 20)
+                        ? Math.Pow(10, gainCursor.At(time) / 20)
                         : staticGain;
                     var left = gain * staticLeft;
                     var right = gain * staticRight;
                     if (panAutomated)
                     {
-                        var pan = Math.Clamp(RealtimeAudioMix.ValueAt(strip.PanAutomation, time, staticPan), -1, 1);
+                        var pan = Math.Clamp(panCursor.At(time), -1, 1);
                         left = gain * Math.Cos(Math.Max(0, pan) * Math.PI / 2);
                         right = gain * Math.Cos(Math.Max(0, -pan) * Math.PI / 2);
                     }
@@ -300,6 +371,12 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
                     trackSamples[i * 2 + 1] = r * right;
                 }
             }
+            if (profile)
+            {
+                var now = System.Diagnostics.Stopwatch.GetTimestamp();
+                stripTicks += now - stamp;
+                stamp = now;
+            }
             for (var i = 0; i < n; i++)
             {
                 var duckGain = 1d;
@@ -330,8 +407,20 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
                 right *= masterGain;
                 Emit(left, right);
             }
+            if (profile)
+            {
+                masterTicks += System.Diagnostics.Stopwatch.GetTimestamp() - stamp;
+                blocks++;
+            }
             _ramp = Math.Max(0, _ramp - n);
             done += n;
+        }
+        if (profile && blocks != 0)
+        {
+            Interlocked.Add(ref _stripTicks, stripTicks);
+            Interlocked.Add(ref _masterTicks, masterTicks);
+            Interlocked.Add(ref _profileBlocks, blocks);
+            Interlocked.Add(ref _profileFrames, inputFrames);
         }
         _position += inputFrames;
         // Only the bounded delayed tail remains once all source samples

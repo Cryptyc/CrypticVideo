@@ -123,12 +123,14 @@ internal static class Vst3HostClient
         finally { SafeDelete(config); }
     }
 
-    internal static async Task ProcessWavAsync(string input, string output,
+    internal static async Task<long> ProcessWavAsync(string input, string output,
         IReadOnlyList<Vst3EffectInstance> chain, string workspace,
-        double automationOrigin, double duration, CancellationToken token)
+        double automationOrigin, double duration, CancellationToken token,
+        int channels = 2, bool recoverPreview = false)
     {
         var expectedFrames = Vst3PcmWave.Frames(duration);
-        Vst3PcmWave.Validate(input, expectedFrames);
+        Vst3PcmWave.Validate(input, expectedFrames, channels);
+        Vst3PcmWave.CheckFreeSpace(output, expectedFrames, channels);
         var active = Vst3EffectRules.Active(chain);
         if (active.Count == 0)
             throw new ArgumentException("No enabled VST3 effects");
@@ -144,12 +146,20 @@ internal static class Vst3HostClient
             // than real time on a slow plug-in, but cannot hang forever.
             var timeout = TimeSpan.FromSeconds(Math.Clamp(
                 duration * 10 + 30, 45, 24 * 3600));
-            await RunAsync(new[] { "process", input, output, config,
-                automationOrigin.ToString("R", CultureInfo.InvariantCulture) },
-                timeout, token);
+            var args = new List<string> { "process", input, output, config,
+                automationOrigin.ToString("R", CultureInfo.InvariantCulture) };
+            if (channels != 2 || recoverPreview) args.Add(channels.ToString(CultureInfo.InvariantCulture));
+            if (recoverPreview) args.Add("recover-preview");
+            var response = await RunAsync(args, timeout, token);
             if (!File.Exists(output))
                 throw new IOException("The VST3 worker did not produce output audio.");
-            Vst3PcmWave.Validate(output, expectedFrames);
+            Vst3PcmWave.Validate(output, expectedFrames, channels);
+            if (!recoverPreview) return 0;
+            using var report = JsonDocument.Parse(response);
+            if (!report.RootElement.TryGetProperty("RecoveredFrames", out var recovered) ||
+                !recovered.TryGetInt64(out var frames) || frames < 0 || frames > Vst3AdaptiveDelay.MaximumRecoveryTotal)
+                throw new InvalidDataException("Missing or invalid VST3 degraded-preview recovery report. Rebuild the worker.");
+            return frames;
         }
         finally { SafeDelete(config); }
     }

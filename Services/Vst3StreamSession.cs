@@ -12,6 +12,7 @@ namespace CrypticVideo.Services;
 internal interface IVst3StreamingSession : IDisposable
 {
     int Latency { get; }
+    int Channels => 2;
     Task<byte[]> ProcessAsync(byte[] input, CancellationToken token);
     Task CompleteAsync(CancellationToken token);
 }
@@ -24,20 +25,23 @@ internal sealed class Vst3StreamSession : IVst3StreamingSession
     private IReadOnlyList<Vst3EffectInstance> _last;
     private byte[] _result = Array.Empty<byte>();
     public int Latency { get; private set; }
+    public int Channels { get; }
 
     private Vst3StreamSession(ChildProcess child, int latency,
-        IReadOnlyList<Vst3EffectInstance> initial, Func<Vst3EffectInstance[]?>? live)
+        IReadOnlyList<Vst3EffectInstance> initial, Func<Vst3EffectInstance[]?>? live, int channels)
     {
         _child = child;
         Latency = latency;
+        Channels = channels;
         _last = initial;
         _live = live;
     }
 
     internal static async Task<Vst3StreamSession> OpenAsync(
         IReadOnlyList<Vst3EffectInstance> chain, double origin, CancellationToken token,
-        Func<Vst3EffectInstance[]?>? live = null)
+        Func<Vst3EffectInstance[]?>? live = null, int channels = 2)
     {
+        _ = Vst3StreamingProtocol.BytesPerFrame(channels);
         chain = live?.Invoke() ?? chain;
         if (!Vst3HostClient.Available)
             throw new InvalidOperationException("Install the updated isolated VST3 worker to preview this effect.");
@@ -57,11 +61,12 @@ internal sealed class Vst3StreamSession : IVst3StreamingSession
             };
             foreach (var arg in new[] { "stream", config, origin.ToString("R", CultureInfo.InvariantCulture) })
                 info.ArgumentList.Add(arg);
+            if (channels == 6) info.ArgumentList.Add("6");
             child = ChildProcess.Start(info, "VST3 streaming worker", token);
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
             limit.CancelAfter(TimeSpan.FromSeconds(15));
             using var kill = limit.Token.Register(() => ChildProcess.Kill(child.Process));
-            var handshake = new byte[8];
+            var handshake = new byte[channels == 6 ? 16 : 8];
             try
             {
                 await child.Process.StandardOutput.BaseStream.ReadExactlyAsync(handshake, limit.Token);
@@ -72,10 +77,12 @@ internal sealed class Vst3StreamSession : IVst3StreamingSession
                 throw await FailureAsync(child, "VST3 streaming initialization failed (rebuild the worker if necessary)", ex);
             }
             var latency = BinaryPrimitives.ReadInt32LittleEndian(handshake.AsSpan(4));
-            if (BinaryPrimitives.ReadInt32LittleEndian(handshake) != Vst3StreamingProtocol.Magic ||
+            if (BinaryPrimitives.ReadInt32LittleEndian(handshake) != (channels == 6 ? Vst3StreamingProtocol.SurroundMagic : Vst3StreamingProtocol.Magic) ||
+                (channels == 6 && (BinaryPrimitives.ReadInt32LittleEndian(handshake.AsSpan(8)) != 6 ||
+                BinaryPrimitives.ReadInt32LittleEndian(handshake.AsSpan(12)) != Vst3StreamingProtocol.SurroundMask)) ||
                 latency < 0 || latency > Vst3StreamingProtocol.MaxLatency)
                 throw new InvalidDataException("Unsupported VST3 streaming worker protocol or invalid latency.");
-            return new Vst3StreamSession(child, latency, chain, live);
+            return new Vst3StreamSession(child, latency, chain, live, channels);
         }
         catch
         {
@@ -87,9 +94,10 @@ internal sealed class Vst3StreamSession : IVst3StreamingSession
 
     public async Task<byte[]> ProcessAsync(byte[] input, CancellationToken token)
     {
-        var frames = input.Length / Vst3StreamingProtocol.FrameBytes;
+        var frameBytes = Vst3StreamingProtocol.BytesPerFrame(Channels);
+        var frames = input.Length / frameBytes;
         if (frames < 1 || frames > Vst3StreamingProtocol.BlockFrames ||
-            input.Length != frames * Vst3StreamingProtocol.FrameBytes)
+            input.Length != frames * frameBytes)
             throw new ArgumentException("Invalid VST3 PCM block.", nameof(input));
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
         limit.CancelAfter(TimeSpan.FromSeconds(3));

@@ -9,7 +9,12 @@ public sealed record DialogueCleanupSettings(
     bool ReduceNoise = false, double NoiseReductionDb = 12,
     double[]? NoiseBands = null,
     double LoudnessMatchGainDb = 0,
-    string? NoiseSourceIdentity = null, string? LoudnessSourceIdentity = null)
+    string? NoiseSourceIdentity = null, string? LoudnessSourceIdentity = null,
+    bool RemoveClicks = false, double ClickThreshold = 2,
+    bool RepairClipping = false, double ClipThreshold = 10,
+    bool AdaptiveNoise = false, int NoiseSmoothing = 0,
+    bool ReduceRoomTail = false, double RoomTailThresholdDb = -35,
+    double RoomTailReductionDb = 9, double RoomTailReleaseMs = 120)
 {
     public static bool IsValid(DialogueCleanupSettings? settings)
     {
@@ -23,6 +28,12 @@ public sealed record DialogueCleanupSettings(
             settings.NoiseReductionDb is >= 1 and <= 30 &&
             double.IsFinite(settings.LoudnessMatchGainDb) &&
             settings.LoudnessMatchGainDb is >= -24 and <= 24 &&
+            double.IsFinite(settings.ClickThreshold) && settings.ClickThreshold is >= 1 and <= 100 &&
+            double.IsFinite(settings.ClipThreshold) && settings.ClipThreshold is >= 1 and <= 100 &&
+            settings.NoiseSmoothing is >= 0 and <= 50 &&
+            double.IsFinite(settings.RoomTailThresholdDb) && settings.RoomTailThresholdDb is >= -60 and <= -12 &&
+            double.IsFinite(settings.RoomTailReductionDb) && settings.RoomTailReductionDb is >= 0 and <= 24 &&
+            double.IsFinite(settings.RoomTailReleaseMs) && settings.RoomTailReleaseMs is >= 40 and <= 400 &&
             ValidIdentity(settings.NoiseSourceIdentity) && ValidIdentity(settings.LoudnessSourceIdentity) &&
             (settings.NoiseBands is null ||
              (settings.NoiseBands.Length == 15 &&

@@ -5,8 +5,8 @@ namespace CrypticVideo.Services;
 
 /// <summary>
 /// VST3 stage plan: clip chain → built-in track filters → track chain →
-/// ducking and master filters → master chain. All audio is 48kHz stereo
-/// floating-point PCM, and processing is performed in a disposable worker
+/// ducking and master filters → master chain. Intermediates are 48kHz stereo
+/// or discrete 5.1 float PCM, and native processing uses a disposable worker
 /// process, never in the Avalonia editor. An edited audio snapshot can be
 /// previewed/exported with the same prepared stems. Video is NOT re-encoded
 /// during plugin preparation.
@@ -15,9 +15,11 @@ internal sealed class Vst3PreparedAudio : IAsyncDisposable
 {
     private readonly string? _folder;
     public RenderSequence Sequence { get; }
-    internal Vst3PreparedAudio(RenderSequence sequence, string? folder)
+    public long RecoveredFrames { get; }
+    internal Vst3PreparedAudio(RenderSequence sequence, string? folder, long recoveredFrames = 0)
     {
         Sequence = sequence;
+        RecoveredFrames = recoveredFrames;
         _folder = folder;
     }
     public ValueTask DisposeAsync()
@@ -44,13 +46,18 @@ internal static class Vst3AudioPreparation
             Vst3EffectRules.Active(bank.Get(id).Vst3Effects).Count > 0)) ||
         sequence.Clips.Any(c => c.NestedSequence is { } child && HasEffects(child));
 
+    internal static bool HasStatefulRestoration(RenderSequence sequence) =>
+        sequence.Clips.Any(c => c.HasAudio && (DialogueCleanupFilterBuilder.RequiresContinuousHistory(c.Effects.DialogueCleanup) ||
+            c.NestedSequence is { } child && HasStatefulRestoration(child)));
+
     internal static async Task<Vst3PreparedAudio> PrepareAsync(
         RenderSequence input, CancellationToken token,
-        IProgress<RenderProgress>? progress = null)
+        IProgress<RenderProgress>? progress = null, bool prepareRestoration = false, bool surround = false, bool recoverPreview = false)
     {
-        if (!HasEffects(input))
+        if (surround) NativeSurroundRouting.Validate(input);
+        if (!HasEffects(input) && !(prepareRestoration && HasStatefulRestoration(input)))
             return new Vst3PreparedAudio(input, null);
-        if (!Vst3HostClient.Available)
+        if (HasEffects(input) && !Vst3HostClient.Available)
             throw new InvalidOperationException(
                 "This project contains enabled VST3 effects, but the isolated " +
                 "VST3 worker is not installed. Install the optional worker or " +
@@ -60,8 +67,10 @@ internal static class Vst3AudioPreparation
         Directory.CreateDirectory(workspace);
         try
         {
-            var result = await PrepareInnerAsync(input, workspace, token, progress);
-            return new Vst3PreparedAudio(result, workspace);
+            long recovered = 0;
+            var result = await PrepareInnerAsync(input, workspace, token, progress, prepareRestoration, surround,
+                recoverPreview, frames => recovered = checked(recovered + frames));
+            return new Vst3PreparedAudio(result, workspace, recovered);
         }
         catch
         {
@@ -125,7 +134,8 @@ internal static class Vst3AudioPreparation
 
     private static async Task<RenderSequence> PrepareInnerAsync(
         RenderSequence original, string workspace, CancellationToken token,
-        IProgress<RenderProgress>? progress)
+        IProgress<RenderProgress>? progress, bool prepareRestoration, bool surround,
+        bool recoverPreview, Action<long> reportRecovery)
     {
         // Nested sequences are mixed as their own audio-bearing render
         // sources. Their VST3 processing must be prepared before the parent
@@ -138,10 +148,11 @@ internal static class Vst3AudioPreparation
             // stream because its linked audio companion was bounced away.
             var clip = SuppressLinkedEmbeddedAudio(originalClip, original);
             token.ThrowIfCancellationRequested();
-            if (clip.NestedSequence is { } nested && HasEffects(nested))
+            if (clip.NestedSequence is { } nested && (HasEffects(nested) ||
+                prepareRestoration && HasStatefulRestoration(nested)))
             {
                 var prepared = await PrepareInnerAsync(nested, workspace,
-                    token, progress);
+                    token, progress, prepareRestoration, surround && NativeSurroundRouting.IsTrack(original, clip.TrackIndex), recoverPreview, reportRecovery);
                 clips.Add(clip with { NestedSequence = prepared });
             }
             else clips.Add(clip);
@@ -158,9 +169,10 @@ internal static class Vst3AudioPreparation
             token.ThrowIfCancellationRequested();
             var clip = clips[i];
             var chain = Vst3EffectRules.Active(clip.Vst3Effects);
-            if (chain.Count == 0 || !Heard(clip, source)) continue;
+            var restore = prepareRestoration && DialogueCleanupFilterBuilder.RequiresContinuousHistory(clip.Effects.DialogueCleanup);
+            if ((!restore && chain.Count == 0) || !Heard(clip, source)) continue;
             progress?.Report(new RenderProgress(0,
-                "Preparing clip VST3 effects: " + clip.Name));
+                "Preparing continuous clip audio: " + clip.Name));
             var start = clip.Start;
             var isolated = clip with
             {
@@ -169,19 +181,26 @@ internal static class Vst3AudioPreparation
             };
             var dry = Temp("clip-dry");
             var wet = Temp("clip-wet");
+            var native = surround && NativeSurroundRouting.IsTrack(original, clip.TrackIndex);
+            var isolatedStrips = native ? new[] { new AudioTrackSettings(Routing:
+                new TrackAudioRouting(MasterSpeaker: MixerSpeakerPosition.Source51)) } : null;
             await MixToWavAsync(Isolate(original, new[] { isolated },
-                clip.Duration), dry, token);
-            await Vst3HostClient.ProcessWavAsync(dry, wet, chain, workspace,
-                automationOrigin: 0, clip.Duration, token);
-            Vst3HostClient.SafeDelete(dry);
+                clip.Duration, isolatedStrips), dry, token, native);
+            if (chain.Count > 0)
+            {
+                reportRecovery(await Vst3HostClient.ProcessWavAsync(dry, wet, chain, workspace,
+                    automationOrigin: 0, clip.Duration, token, native ? 6 : 2, recoverPreview));
+                Vst3HostClient.SafeDelete(dry);
+            }
+            else wet = dry; // Already processed continuously by the complete clip graph.
 
             if (clip.IsAudio)
                 clips[i] = Stem(wet, clip.TrackIndex, start, clip.Duration,
-                    clip.LinkGroupId);
+                    clip.LinkGroupId) with { SourceAudioLayout = native ? "5.1" : "stereo" };
             else
             {
                 clips[i] = clip with { HasAudio = false };
-                extra.Add(Stem(wet, clip.TrackIndex, start, clip.Duration));
+                extra.Add(Stem(wet, clip.TrackIndex, start, clip.Duration) with { SourceAudioLayout = native ? "5.1" : "stereo" });
             }
         }
         clips.AddRange(extra);
@@ -216,12 +235,14 @@ internal static class Vst3AudioPreparation
             // actually has a pre-fader send. Speaker-only routing cannot
             // change the processing order or drop the explicit destination.
             var originalStrip = strips[track];
+            var native = surround && NativeSurroundRouting.IsTrack(source, track);
             var beforeFader = AudioRoutingGraph.NativeBeforeFader(originalStrip);
             var stageStrip = originalStrip with
             {
                 Mute = false, Solo = false, DuckingEnabled = false,
                 Routing = new TrackAudioRouting(ChannelMapping:
-                    originalStrip.Routing?.ChannelMapping ?? MixerChannelMapping.Stereo)
+                    originalStrip.Routing?.ChannelMapping ?? MixerChannelMapping.Stereo,
+                    MasterSpeaker: native ? MixerSpeakerPosition.Source51 : MixerSpeakerPosition.FrontStereo)
             };
             if (beforeFader) stageStrip = stageStrip with
             {
@@ -231,9 +252,9 @@ internal static class Vst3AudioPreparation
                 index == track ? stageStrip : new AudioTrackSettings()).ToArray();
             var bus = Isolate(source, live,
                 source.DurationSeconds, busStrips) with { AudioAutomationStart = source.AudioAutomationStart };
-            await MixToWavAsync(bus, dry, token);
-            await Vst3HostClient.ProcessWavAsync(dry, wet, chain,
-                workspace, automationOrigin: source.AudioAutomationStart, source.DurationSeconds, token);
+            await MixToWavAsync(bus, dry, token, native);
+            reportRecovery(await Vst3HostClient.ProcessWavAsync(dry, wet, chain,
+                workspace, automationOrigin: source.AudioAutomationStart, source.DurationSeconds, token, native ? 6 : 2, recoverPreview));
             Vst3HostClient.SafeDelete(dry);
             // A baked bus has already applied its own built-in strip controls.
             strips[track] = RestorePreparedStrip(originalStrip);
@@ -244,7 +265,7 @@ internal static class Vst3AudioPreparation
                     c => c is not null).Select(c => c!).ToList();
             var untouched = source.Clips.Where(c => c.TrackIndex != track);
             hidden.AddRange(untouched);
-            hidden.Add(Stem(wet, track, 0, source.DurationSeconds));
+            hidden.Add(Stem(wet, track, 0, source.DurationSeconds) with { SourceAudioLayout = native ? "5.1" : "stereo" });
             source = source with { Clips = hidden.ToArray(),
                 AudioTracks = strips.ToArray() };
         }
@@ -264,27 +285,29 @@ internal static class Vst3AudioPreparation
                 var chain = Vst3EffectRules.Active(settings.Vst3Effects);
                 if (settings.Mute || chain.Count == 0 || !AudioRoutingGraph.ConnectedBuses(source).Contains(id)) continue;
                 progress?.Report(new RenderProgress(0, "Preparing submix VST3 effects: " + bank.Name(id)));
+                var native = surround && NativeSurroundRouting.IsBus(source, id);
                 var dry = Temp("submix-dry");
                 var wet = Temp("submix-wet");
                 await MixToWavAsync(source with
                 {
                     RoutingTap = id, RoutingTapPostFader = false, RoutingTrackTap = null,
                     MasterAudio = NeutralMaster with { Buses = bank }
-                }, dry, token);
-                await Vst3HostClient.ProcessWavAsync(dry, wet, chain, workspace,
-                    automationOrigin: source.AudioAutomationStart, source.DurationSeconds, token);
+                }, dry, token, native);
+                reportRecovery(await Vst3HostClient.ProcessWavAsync(dry, wet, chain, workspace,
+                    automationOrigin: source.AudioAutomationStart, source.DurationSeconds, token, native ? 6 : 2, recoverPreview));
                 Vst3HostClient.SafeDelete(dry);
                 var index = strips.Length;
                 var solo = strips.Any(s => s.Solo);
                 strips = strips.Append(new AudioTrackSettings(Solo: solo, GainDb: settings.GainDb,
-                    Routing: new TrackAudioRouting(OutputBusId: settings.OutputBusId, MasterSpeaker: settings.MasterSpeaker))).ToArray();
+                    Routing: new TrackAudioRouting(OutputBusId: settings.OutputBusId, MasterSpeaker: native ? MixerSpeakerPosition.Source51 : settings.MasterSpeaker,
+                        SurroundPan: settings.SurroundPan))).ToArray();
                 bank = bank.Set(id, settings with { Mute = true, Vst3Effects = null });
                 var wetTracks = (source.PreparedBusTracks ?? new Dictionary<string, int>())
                     .ToDictionary(pair => pair.Key, pair => pair.Value);
                 wetTracks[id] = index;
                 source = source with
                 {
-                    Clips = source.Clips.Append(Stem(wet, index, 0, source.DurationSeconds)).ToArray(),
+                    Clips = source.Clips.Append(Stem(wet, index, 0, source.DurationSeconds) with { SourceAudioLayout = native ? "5.1" : "stereo" }).ToArray(),
                     AudioTracks = strips,
                     OriginalAudioStripCount = source.OriginalAudioStripCount ?? index,
                     PreparedBusTracks = wetTracks,
@@ -306,9 +329,9 @@ internal static class Vst3AudioPreparation
             {
                 MasterAudio = source.MasterAudio is { } mix
                     ? mix with { Vst3Effects = null } : NeutralMaster
-            }, dry, token);
-            await Vst3HostClient.ProcessWavAsync(dry, wet, master,
-                workspace, automationOrigin: source.AudioAutomationStart, source.DurationSeconds, token);
+            }, dry, token, surround);
+            reportRecovery(await Vst3HostClient.ProcessWavAsync(dry, wet, master,
+                workspace, automationOrigin: source.AudioAutomationStart, source.DurationSeconds, token, surround ? 6 : 2, recoverPreview));
             Vst3HostClient.SafeDelete(dry);
             var audioIndex = source.Tracks is { } tracks
                 ? Enumerable.Range(0, tracks.Count)
@@ -318,12 +341,14 @@ internal static class Vst3AudioPreparation
             audioIndex = Math.Max(0, audioIndex);
             var rendered = source.Clips.Where(c => !c.IsAudio)
                 .Select(c => c with { HasAudio = false })
-                .Append(Stem(wet, audioIndex, 0, source.DurationSeconds))
+                .Append(Stem(wet, audioIndex, 0, source.DurationSeconds) with { SourceAudioLayout = surround ? "5.1" : "stereo" })
                 .ToArray();
             source = source with
             {
                 Clips = rendered,
-                AudioTracks = strips.Select(_ => new AudioTrackSettings()).ToArray(),
+                AudioTracks = strips.Select((_, i) => surround && i == audioIndex
+                    ? new AudioTrackSettings(Routing: new TrackAudioRouting(MasterSpeaker: MixerSpeakerPosition.Source51))
+                    : new AudioTrackSettings()).ToArray(),
                 MasterAudio = NeutralMaster, PreparedBusTracks = null, OriginalAudioStripCount = null
             };
         }
@@ -339,14 +364,15 @@ internal static class Vst3AudioPreparation
     }
 
     private static async Task MixToWavAsync(RenderSequence slice,
-        string output, CancellationToken token)
+        string output, CancellationToken token, bool surround = false)
     {
         var script = Path.Combine(Path.GetTempPath(),
             "crypticvideo-vst3-graph-" + Guid.NewGuid().ToString("N") + ".txt");
         try
         {
             var frames = Vst3PcmWave.Frames(slice.DurationSeconds);
-            var graph = TimelinePreviewGraph.AudioFilter(slice);
+            Vst3PcmWave.CheckFreeSpace(output, frames, surround ? 6 : 2);
+            var graph = TimelinePreviewGraph.AudioFilter(slice, surround);
             if (!graph.EndsWith("[aout]", StringComparison.Ordinal))
                 throw new InvalidDataException("VST3 audio graph has no final output.");
             // Match the worker contract on an integer sample clock, including
@@ -357,7 +383,7 @@ internal static class Vst3AudioPreparation
             await File.WriteAllTextAsync(script, graph, token);
             await using var child = await ChildProcess.StartScheduledTrackedAsync(
                 () => FfmpegTimelinePreviewPlayer.StartProcess(slice, script,
-                    video: false, hardware: false, maxFrames: 0, floatAudio: true),
+                    video: false, hardware: false, maxFrames: 0, floatAudio: true, audioChannels: surround ? 6 : 2),
                 "VST3 audio stem preparation", token, GlobalResourceManager.Priority.Visible,
                 drainErrors: false, executionLimit: TimeSpan.FromHours(24));
             token = child.ExecutionToken;
@@ -366,7 +392,7 @@ internal static class Vst3AudioPreparation
             await using (var target = new FileStream(output, FileMode.CreateNew,
                 FileAccess.Write, FileShare.None, 65536, useAsync: true))
             {
-                Vst3PcmWave.WriteHeader(target, frames);
+                Vst3PcmWave.WriteHeader(target, frames, surround ? 6 : 2);
                 await process.StandardOutput.BaseStream.CopyToAsync(target, token);
             }
             await process.WaitForExitAsync(token);
@@ -379,7 +405,7 @@ internal static class Vst3AudioPreparation
                     detail[..Math.Min(1000, detail.Length)]);
             }
             await stderr;
-            Vst3PcmWave.Validate(output, frames);
+            Vst3PcmWave.Validate(output, frames, surround ? 6 : 2);
         }
         finally
         {

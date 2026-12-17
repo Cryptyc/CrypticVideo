@@ -10,6 +10,7 @@ internal static partial class Vst3RealtimePreview
     // access them. Each branch reads the same immutable PCM blocks once.
     // A fast branch may look ahead for plug-in delay/filter startup, but
     // the entire graph has a hard shared memory cap, not unbounded queues.
+    private static readonly ConditionalWeakTable<CancellationTokenSource, ForkBudget> ForkBudgets = new();
     private sealed class ForkBudget
     {
         internal const long Limit = 64L * 1024 * 1024;
@@ -76,7 +77,7 @@ internal static partial class Vst3RealtimePreview
                                     }
                                 }
                             }
-                            catch (Exception ex) { _failure = ex; _owner.Cancel(); throw; }
+                            catch (Exception ex) { _failure = ex; RememberFailure(_owner, ex); _owner.Cancel(); throw; }
                         }
                     }
                     finally { _gate.Release(); }
@@ -127,17 +128,20 @@ internal static partial class Vst3RealtimePreview
 
     private static async IAsyncEnumerable<byte[]> RouteStreams(RenderSequence sequence,
         List<(int Index, AudioTrackSettings Strip, IAsyncEnumerable<byte[]> Source)> tracks,
-        double clock, long frames, Func<string, SessionFactory> forStage,
-        [EnumeratorCancellation] CancellationToken token, CancellationTokenSource cancel, StreamBusMeters? meters)
+        double clock, long frames, Func<string, int, SessionFactory> forStage,
+        [EnumeratorCancellation] CancellationToken token, CancellationTokenSource cancel, StreamBusMeters? meters, bool surround = false)
     {
         var ct = cancel.Token;
         var bank = sequence.MasterAudio?.Buses ?? new MixerBusBank();
         var order = bank.Ordered() ?? throw new InvalidOperationException("Invalid bus routing.");
+        var bed = surround ? NativeSurroundRouting.BedBuses(sequence) : new HashSet<string>();
+        int TrackChannels(int index) => surround && NativeSurroundRouting.IsTrack(sequence, index) ? 6 : 2;
+        int DestinationChannels(string id) => surround && (id == "Master" || bed.Contains(id)) ? 6 : 2;
         var destinations = order.Prepend("Master").ToDictionary(id => id, _ => new List<IAsyncEnumerable<byte[]>>());
         var reachable = new HashSet<string> { "Master" };
         foreach (var id in order.Reverse())
             if (!bank.Get(id).Mute && reachable.Contains(bank.Get(id).OutputBusId)) reachable.Add(id);
-        var budget = new ForkBudget();
+        var budget = ForkBudgets.GetValue(cancel, _ => new ForkBudget());
         var forks = new List<PcmFork>();
         IAsyncEnumerable<byte[]>[] Fork(IAsyncEnumerable<byte[]> source, int count)
         {
@@ -147,8 +151,16 @@ internal static partial class Vst3RealtimePreview
             forks.Add(fork);
             return Enumerable.Range(0, count).Select(i => fork.Read(i, ct)).ToArray();
         }
-        IAsyncEnumerable<byte[]> Apply(IAsyncEnumerable<byte[]> source, string filters) =>
-            filters == "anull" ? source : Filter(source, filters, frames, ct, owner: cancel);
+        IAsyncEnumerable<byte[]> Apply(IAsyncEnumerable<byte[]> source, string filters, int channels) =>
+            filters == "anull" ? source : Filter(source, filters, frames, ct, inputChannels: channels, owner: cancel, outputChannels: channels);
+        IAsyncEnumerable<byte[]> Deliver(IAsyncEnumerable<byte[]> source, int channels, string id, MixerSpeakerPosition speaker, SurroundPanSettings? pan)
+        {
+            var destination = DestinationChannels(id);
+            if (channels == destination) return source;
+            if (channels != 2 || destination != 6) throw new InvalidOperationException("Invalid streaming surround routing.");
+            return Filter(source, AudioRoutingGraph.SpeakerFilter(speaker == MixerSpeakerPosition.Source51 ? MixerSpeakerPosition.FrontStereo : speaker, pan),
+                frames, ct, inputChannels: 2, owner: cancel, outputChannels: 6);
+        }
         IAsyncEnumerable<byte[]> Gain(IAsyncEnumerable<byte[]> source, double db) =>
             db == 0 ? source : Scale(source, Math.Pow(10, db / 20), ct);
 
@@ -172,29 +184,35 @@ internal static partial class Vst3RealtimePreview
                 var postNeeded = HasPost(track.Index) || track.Index == detector;
                 var split = Fork(track.Source, pre.Length + (postNeeded ? 1 : 0));
                 for (var i = 0; i < pre.Length; i++)
-                    destinations[pre[i].DestinationId].Add(Gain(split[i], pre[i].GainDb));
+                    destinations[pre[i].DestinationId].Add(Deliver(Gain(split[i], pre[i].GainDb), TrackChannels(track.Index), pre[i].DestinationId, Route(track.Index).MasterSpeaker, Route(track.Index).SurroundPan));
                 if (postNeeded)
                 {
-                    var signal = Apply(split[^1], AudioMixerFilterBuilder.TrackFader(track.Strip, clock));
+                    var channels = TrackChannels(track.Index);
+                    var signal = Apply(split[^1], AudioMixerFilterBuilder.TrackFader(track.Strip, clock, channels), channels);
                     if (Active(track.Strip.Vst3Effects) && !AudioRoutingGraph.NativeBeforeFader(track.Strip))
                         signal = Chain(signal, Vst3EffectRules.Active(track.Strip.Vst3Effects), clock, frames,
-                            forStage(Vst3LiveControls.TrackKey(track.Index)), ct);
+                            forStage(Vst3LiveControls.TrackKey(track.Index), channels), ct, channels);
                     post.Add(track.Index, signal);
                 }
             }
             if (detector >= 0)
             {
                 var split = Fork(post[detector], HasPost(detector) ? 2 : 1);
-                var detectorInput = split[0];
+                var detectorInput = TrackChannels(detector) == 6
+                    ? Filter(split[0], "aformat=channel_layouts=stereo", frames, ct, inputChannels: 6, owner: cancel, outputChannels: 2)
+                    : split[0];
                 if (HasPost(detector)) post[detector] = split[1];
                 else post.Remove(detector);
                 // Four-channel PCM is only an internal FFmpeg pipe for
                 // the sidechain; the detector's programme is routed separately.
-                var graph = "[0:a]asplit=2[aa][bb];[aa]pan=stereo|c0=c0|c1=c1[target];" +
-                    "[bb]pan=stereo|c0=c2|c1=c3[detector];[target][detector]" +
+                var channels = TrackChannels(target);
+                var layout = channels == 6 ? "5.1" : "stereo";
+                var map = string.Join("|", Enumerable.Range(0, channels).Select(c => $"c{c}=c{c}"));
+                var graph = "[0:a]asplit=2[aa][bb];[aa]pan=" + layout + "|" + map + "[target];" +
+                    $"[bb]pan=stereo|c0=c{channels}|c1=c{channels + 1}[detector];[target][detector]" +
                     AudioMixerFilterBuilder.DuckingFilter(strips[target]) + "[aout]";
-                post[target] = Filter(Pair(post[target], detectorInput, frames, ct, cancel),
-                    graph, frames, ct, complex: true, inputChannels: 4, owner: cancel);
+                post[target] = Filter(Pair(post[target], detectorInput, frames, ct, cancel, channels),
+                    graph, frames, ct, complex: true, inputChannels: channels + 2, owner: cancel, outputChannels: channels);
             }
             foreach (var (index, source) in post)
             {
@@ -202,8 +220,8 @@ internal static partial class Vst3RealtimePreview
                 var direct = reachable.Contains(Route(index).OutputId);
                 var split = Fork(source, sends.Length + (direct ? 1 : 0));
                 for (int i = 0; i < sends.Length; i++)
-                    destinations[sends[i].DestinationId].Add(Gain(split[i], sends[i].GainDb));
-                if (direct) destinations[Route(index).OutputId].Add(split[^1]);
+                    destinations[sends[i].DestinationId].Add(Deliver(Gain(split[i], sends[i].GainDb), TrackChannels(index), sends[i].DestinationId, Route(index).MasterSpeaker, Route(index).SurroundPan));
+                if (direct) destinations[Route(index).OutputId].Add(Deliver(split[^1], TrackChannels(index), Route(index).OutputId, Route(index).MasterSpeaker, Route(index).SurroundPan));
             }
             foreach (var id in order)
             {
@@ -212,16 +230,17 @@ internal static partial class Vst3RealtimePreview
                 var strip = new AudioTrackSettings(EqLowDb: bus.EqLowDb, EqMidDb: bus.EqMidDb,
                     EqHighDb: bus.EqHighDb, CompressorEnabled: bus.CompressorEnabled,
                     CompressorThresholdDb: bus.ThresholdDb, CompressorRatio: bus.Ratio);
-                var input = Mix(destinations[id], frames, ct, cancel);
-                input = Apply(input, AudioMixerFilterBuilder.TrackInserts(strip));
+                var channels = DestinationChannels(id);
+                var input = Mix(destinations[id], frames, ct, cancel, channels);
+                input = Apply(input, AudioMixerFilterBuilder.TrackInserts(strip), channels);
                 if (Active(bus.Vst3Effects))
                     input = Chain(input, Vst3EffectRules.Active(bus.Vst3Effects), clock, frames,
-                        forStage(Vst3LiveControls.BusKey(id)), ct);
+                        forStage(Vst3LiveControls.BusKey(id), channels), ct, channels);
                 input = Gain(input, bus.GainDb);
-                if (meters is not null) input = meters.Observe(id, input, ct);
-                destinations[bus.OutputBusId].Add(input);
+                if (meters is not null && channels == 2) input = meters.Observe(id, input, ct);
+                destinations[bus.OutputBusId].Add(Deliver(input, channels, bus.OutputBusId, bus.MasterSpeaker, bus.SurroundPan));
             }
-            await foreach (var block in Mix(destinations["Master"], frames, ct, cancel)) yield return block;
+            await foreach (var block in Mix(destinations["Master"], frames, ct, cancel, DestinationChannels("Master"))) yield return block;
             completed = true;
         }
         finally
