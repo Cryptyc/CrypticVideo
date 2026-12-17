@@ -149,7 +149,7 @@ internal static class AudioRoutingGraph
             {
                 var label = $"[routeSend{track}_{(pre ? 0 : 1)}_{i}]";
                 output.Append($"[{prefix}{track}_{i}]" + Gain(sends[i].GainDb) + label + ";");
-                Deliver(sends[i].DestinationId, label, Route(track).MasterSpeaker, label.Insert(label.Length - 1, "Bed"), Route(track).SurroundPan,
+                Deliver(sends[i].DestinationId, label, Route(track).MasterSpeaker, label.Insert(label.Length - 1, "_0"), Route(track).SurroundPan,
                     surround && NativeSurroundRouting.IsTrack(sequence, track));
             }
             return main;

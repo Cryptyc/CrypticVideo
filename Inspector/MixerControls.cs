@@ -270,6 +270,11 @@ internal sealed class MixerControls
         panel.Children.Add(Choice("5.1 bus layout / speaker", Enum.GetValues<MixerSpeakerPosition>,
             s => s.ToString(), () => Bank.Get(destination()).MasterSpeaker,
             s => _host.ChangeMasterMix(master => Edit(master, b => b with { MasterSpeaker = s }))));
+        panel.Children.Add(new TextBlock
+        {
+            Text = "Source51 or a native incoming route makes this a discrete bed. Bed buses preserve channel positions; speaker/object pan applies only at a stereo-to-bed boundary.",
+            TextWrapping = Avalonia.Media.TextWrapping.Wrap, FontSize = 10
+        });
         var panPanel = new StackPanel { Spacing = 4 };
         void Pan(string label, double min, double max, Func<SurroundPanSettings, double> read,
             Func<SurroundPanSettings, double, SurroundPanSettings> change)

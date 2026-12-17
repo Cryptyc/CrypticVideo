@@ -39,3 +39,5 @@ No C# build, vendor-native run or Windows hardware qualification has been comple
 ### PR 151 follow-up: channel-aware DAG and streaming
 
 Independent FFmpeg 7.1.5 fixtures verified 48,001-frame six-channel native send/submix summation (maximum error 0), rear placement of stereo inputs (front leakage 0, rear error 0), and a six-channel programme plus stereo detector carried in an eight-channel pipe (unity compressor, maximum error 0). These are filter-level checks, not execution of the editor or native worker. The opt-in audio integration suite exercises a nested bed with six-channel clip, track, bus and master synthetic latency-changing sessions, stereo insert compatibility, promoted bus exports and exact impulse placement. Windows SDK, vendor plug-in and physical endpoint testing remain outstanding.
+
+Nested fanout stages share a single 64 MiB queue budget per streaming generation. Native send conversion labels participate in nested graph namespaces, and upstream native errors are retained before cancelling dependent pipes. The ordinary playback recovery policy can therefore identify a latency-change failure rather than treating it as a generic cancellation.

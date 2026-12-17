@@ -271,7 +271,9 @@ internal static class TimeRemapFilterBuilder
                 $"atrim=duration={N(clip.Duration)},volume=0,";
 
         var (minimum, maximum) = map.SourceRange(clip.SourceIn, clip.Duration);
-        var (seek, _) = InputSpan(clip, fps);
+        // Nested input is a complete child graph, not a leaf decoder
+        // opened with -ss. Its source range is relative to child zero.
+        var seek = clip.NestedSequence is null ? InputSpan(clip, fps).Seek : 0;
         var speed = map.SpeedAt(0);
         var result = new StringBuilder();
         result.Append($"atrim=start={N(minimum - seek)}:" +

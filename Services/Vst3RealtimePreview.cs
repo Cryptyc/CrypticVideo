@@ -15,6 +15,13 @@ internal static partial class Vst3RealtimePreview
     private const int Rate = Vst3StreamingProtocol.Rate;
     private const int Block = Vst3StreamingProtocol.BlockFrames;
     private const int Bytes = Vst3StreamingProtocol.FrameBytes;
+    private sealed class FailureSlot { internal Exception? First; }
+    private static readonly ConditionalWeakTable<CancellationTokenSource, FailureSlot> Failures = new();
+    private static void RememberFailure(CancellationTokenSource? owner, Exception error)
+    {
+        if (owner is null || error is OperationCanceledException) return;
+        Interlocked.CompareExchange(ref Failures.GetValue(owner, _ => new FailureSlot()).First, error, null);
+    }
     // Bound wet PCM queued ahead so live parameter changes are audible
     // sooner. Complex filters have their own additional internal buffering.
     internal const double LivePrimeSeconds = .20;
@@ -184,11 +191,20 @@ internal static partial class Vst3RealtimePreview
         bool wholeLoop, double lookahead, CancellationTokenSource owner, CancellationToken caller)
     {
         try { await PublishPcm(source, discard, frames, pcm, primed, wholeLoop, lookahead, owner.Token); }
-        catch (OperationCanceledException ex) when (!caller.IsCancellationRequested && owner.IsCancellationRequested)
+        catch (Exception ex) when (!caller.IsCancellationRequested && owner.IsCancellationRequested)
         {
-            throw new IOException("Audio graph cancelled after an upstream or downstream stage failed.", ex);
+            if (Failures.TryGetValue(owner, out var slot) && Volatile.Read(ref slot.First) is { } root)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(root).Throw();
+            if (ex is OperationCanceledException)
+                throw new IOException("Audio graph cancelled after an upstream or downstream stage failed.", ex);
+            throw;
         }
-        finally { owner.Cancel(); }
+        finally
+        {
+            owner.Cancel();
+            Failures.Remove(owner);
+            ForkBudgets.Remove(owner);
+        }
     }
 
     private static async Task PublishPcm(IAsyncEnumerable<byte[]> source, long discard,
@@ -345,7 +361,7 @@ internal static partial class Vst3RealtimePreview
         var tasks = operations.Select(async operation =>
         {
             try { return await operation(cancel.Token).ConfigureAwait(false); }
-            catch { owner?.Cancel(); cancel.Cancel(); throw; }
+            catch (Exception ex) { RememberFailure(owner, ex); owner?.Cancel(); cancel.Cancel(); throw; }
         }).ToArray();
         try { return await Task.WhenAll(tasks).ConfigureAwait(false); }
         catch
@@ -683,8 +699,11 @@ internal static partial class Vst3RealtimePreview
                     await stdin.WriteAsync(block, cancel.Token);
                 await stdin.FlushAsync(cancel.Token);
             }
-            catch
+            catch (Exception ex)
             {
+                // Capture the real native error before cancellation races
+                // a downstream pipe read (important for latency recovery).
+                RememberFailure(owner, ex);
                 // Otherwise apad could conceal a crashed upstream plug-in
                 // by synthesizing silence for the rest of the timeline.
                 owner?.Cancel();

@@ -10,6 +10,7 @@ internal static partial class Vst3RealtimePreview
     // access them. Each branch reads the same immutable PCM blocks once.
     // A fast branch may look ahead for plug-in delay/filter startup, but
     // the entire graph has a hard shared memory cap, not unbounded queues.
+    private static readonly ConditionalWeakTable<CancellationTokenSource, ForkBudget> ForkBudgets = new();
     private sealed class ForkBudget
     {
         internal const long Limit = 64L * 1024 * 1024;
@@ -76,7 +77,7 @@ internal static partial class Vst3RealtimePreview
                                     }
                                 }
                             }
-                            catch (Exception ex) { _failure = ex; _owner.Cancel(); throw; }
+                            catch (Exception ex) { _failure = ex; RememberFailure(_owner, ex); _owner.Cancel(); throw; }
                         }
                     }
                     finally { _gate.Release(); }
@@ -140,7 +141,7 @@ internal static partial class Vst3RealtimePreview
         var reachable = new HashSet<string> { "Master" };
         foreach (var id in order.Reverse())
             if (!bank.Get(id).Mute && reachable.Contains(bank.Get(id).OutputBusId)) reachable.Add(id);
-        var budget = new ForkBudget();
+        var budget = ForkBudgets.GetValue(cancel, _ => new ForkBudget());
         var forks = new List<PcmFork>();
         IAsyncEnumerable<byte[]>[] Fork(IAsyncEnumerable<byte[]> source, int count)
         {

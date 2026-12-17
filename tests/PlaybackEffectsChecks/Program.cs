@@ -2736,6 +2736,17 @@ Check("native bed layout propagates through sends and nested submix buses", () =
     NativeSurroundRouting.Validate(parent);
     var graph = TimelinePreviewGraph.AudioFilter(parent, true);
     Expect(graph.Contains("BL-BL|BR-BR") && graph.Contains("routeBus"), "nested discrete routing missing");
+    // Two children each have a stereo send into a promoted bed. Their
+    // stereo-to-bed send outputs must be prefixed, not shared graph labels.
+    var stereoStrip = new AudioTrackSettings(Routing: new TrackAudioRouting(
+        OutputBusId: "Master", SendEnabled: true, SendBusId: "Dialogue"));
+    var mixed = child with { AudioTracks = new[] { strip, stereoStrip },
+        Clips = new[] { clip, clip with { TrackIndex = 1, SourceAudioLayout = "stereo" } } };
+    var siblings = parent with { DurationSeconds = 2,
+        Clips = new[] { clip with { NestedSequence = mixed }, clip with { Start = 1, NestedSequence = mixed } } };
+    var nestedGraph = TimelinePreviewGraph.AudioFilter(siblings, true);
+    Expect(nestedGraph.Contains("[n0_routeSend1_1_0_0]") && nestedGraph.Contains("[n1_routeSend1_1_0_0]"),
+        "nested send conversion labels collided");
     Expect(AudioStemExportService.Plan(child, false, true, AudioDeliveryLayout.Surround51)
         .Single(x => x.Bus == "Music").Channels == 6, "promoted bus stem lost channels");
 });
