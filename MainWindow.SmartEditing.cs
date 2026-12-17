@@ -39,6 +39,9 @@ public partial class MainWindow
         var originProject=_project;
         var originSequence=_project.ActiveSequenceId;
         var sourceId=selected.Id;
+        AssistedSourceGuard.Snapshot sourceGuard;
+        try { sourceGuard = new AssistedSourceGuard.Snapshot(_project, _project.ActiveSequence, selected); }
+        catch (Exception ex) { SetStatus("Cannot analyze source group: " + ex.Message); return; }
         // Freeze source timing before any asynchronous analysis starts.
         var analysisClip=selected.Copy(selected.Start,selected.Duration,selected.SourceIn);
         var originalMediaPath=media.FilePath;
@@ -154,7 +157,7 @@ public partial class MainWindow
         var current=new List<(SmartEditRange Range,CheckBox Choice)>();
         var busyFlag=false;
         var picking=false;
-        bool Stale() => closed || _closing || _loadingProject || !ReferenceEquals(originProject,_project) ||
+        bool Stale() => closed || _closing || _loadingProject || !sourceGuard.Current(_project) || !ReferenceEquals(originProject,_project) ||
             _project.FrameRate!=originalFps || !ReferenceEquals(media.SourceSettings,originalSettings) ||
             !originalStamp.Value.Matches(media.FilePath) ||
             _project.ActiveSequenceId!=originSequence ||
@@ -265,6 +268,8 @@ public partial class MainWindow
 
         async Task<SourceTranscript> ReadTranscript(CancellationToken token)
         {
+            if (originalSettings.AudioMapping != SourceAudioMapping.Original)
+                throw new InvalidOperationException("Transcript-based editing requires original source audio channel mapping.");
             var snapshot=MediaLibraryService.Snapshot(media);
             var transcript=originalSettings.Transcript ??
                 await Task.Run(()=>IntelligentMediaSearch.GeneratedTranscriptAsync(snapshot,token),token);
@@ -300,7 +305,8 @@ public partial class MainWindow
                 (string Key,float[] Vector)? embedding=null;
                 if(useSemantic)
                     embedding=await IntelligentMediaSearch.EmbedAsync(settings.Python,settings.Visual,q,token);
-                var hits=await IntelligentMediaSearch.SearchAsync(new[]{snapshot},q,"visual",embedding,token);
+                var hits=await IntelligentMediaSearch.SearchAsync(new[]{snapshot},q,"visual",embedding,token,
+                    perAssetLimit: 100, shotSeconds: seconds, sourceWindow: (analysisClip.SourceIn, analysisClip.SourceIn + analysisClip.Duration));
                 return AssistedEditPlanning.Footage(hits.Where(IntelligentMediaSearch.HitCurrent),
                     analysisClip.SourceIn,analysisClip.Duration,seconds,30);
             },token);
@@ -434,11 +440,11 @@ public partial class MainWindow
                     current.All(x=>x.Range.Label=="Speech / sound");
                 var editHandles=alreadyPadded ? 0 :
                     Read(handles,0,1,"Edit handles");
-                var merged=SmartEditingService.Merge(selectedRanges,
+                var merged=SmartEditingService.PlanFrames(selectedRanges,
                     selected.Duration,_project.FrameRate,editHandles);
                 if(merged.Count>500)
                     throw new InvalidOperationException("Reduce selection to at most 500 cuts.");
-                var created=SmartEditingService.Assemble(_project,
+                var created=SmartEditingService.AssembleFrames(_project,
                     originSequence,sourceId,merged,
                     "AI Rough Cut "+(_project.Sequences.Count+1).ToString("00"));
                 MarkDirty();
