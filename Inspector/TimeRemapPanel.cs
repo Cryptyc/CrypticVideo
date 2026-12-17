@@ -268,7 +268,7 @@ internal sealed class TimeRemapPanel : UserControl
     {
         var eligible = Eligible(clip);
         IsVisible = eligible;
-        if (!eligible) return;
+        if (!eligible) { InspectorNumericEntry.Refresh(_speed); return; }
         var project = _host.Project;
         var config = clip!.TimeRemap;
         var unlocked = !project.LockedTracks[clip.TrackIndex];

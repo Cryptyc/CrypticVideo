@@ -26,6 +26,7 @@ internal sealed class TitleMotionPanel : UserControl
     private readonly StackPanel _compositionEditors;
     private TitleGraphic? _compositionTitle;
     private TitleGraphic? _displayedShapesTitle;
+    private NumericEditTarget? _displayedShapeTarget, _compositionTarget;
 
     public TitleMotionPanel(IClipEditHost host, TitleEditor editor)
     {
@@ -172,8 +173,10 @@ internal sealed class TitleMotionPanel : UserControl
 
     private void RefreshCompositionEditors(TitleGraphic? title)
     {
-        if (ReferenceEquals(title, _compositionTitle)) return;
+        var target = InspectorNumericEntry.ClipTarget(_host);
+        if (ReferenceEquals(title, _compositionTitle) && _compositionTarget?.Matches(target) == true) return;
         _compositionTitle = title;
+        _compositionTarget = target;
         var boundClip = _host.SelectedClip;
         bool Current() => boundClip is not null && ReferenceEquals(_host.SelectedClip, boundClip) &&
             ReferenceEquals(boundClip.Title, title) && ReferenceEquals(_compositionTitle, title);
@@ -519,8 +522,10 @@ internal sealed class TitleMotionPanel : UserControl
     /// <summary>Rebuilt only when the title record changes, so focus survives syncs.</summary>
     private void RefreshShapeEditors(TitleGraphic? title)
     {
-        if (ReferenceEquals(title, _displayedShapesTitle)) return;
+        var target = InspectorNumericEntry.ClipTarget(_host);
+        if (ReferenceEquals(title, _displayedShapesTitle) && _displayedShapeTarget?.Matches(target) == true) return;
         _displayedShapesTitle = title;
+        _displayedShapeTarget = target;
         _shapeEditors.Children.Clear();
         var shapes = title?.Shapes ?? Array.Empty<MotionShape>();
         if (shapes.Count == 0)

@@ -75,7 +75,7 @@ internal sealed class MixerControls
         Func<AudioTrackSettings, double, AudioTrackSettings> write) =>
         Slider(label, min, max, unit,
             () => Track(track) is { } settings ? read(settings) : null,
-            value => _host.ChangeTrackMix(track, s => write(s, value)));
+            value => _host.ChangeTrackMix(track, s => write(s, value)), track);
 
     public Control MasterSlider(string label,
         double min, double max, string unit,
@@ -86,7 +86,7 @@ internal sealed class MixerControls
             value => _host.ChangeMasterMix(s => write(s, value)));
 
     private Control Slider(string label, double min, double max,
-        string unit, Func<double?> read, Action<double> write)
+        string unit, Func<double?> read, Action<double> write, int? track = null)
     {
         var grid = new Grid
         {
@@ -105,7 +105,9 @@ internal sealed class MixerControls
             VerticalAlignment = VerticalAlignment.Center
         };
         var valueText = InspectorNumericEntry.ForSlider(slider, label, unit, 68,
-            target: () => InspectorNumericEntry.ProjectTarget(_host), read: read, write: write,
+            target: () => InspectorNumericEntry.ProjectTarget(_host,
+                track is { } i && i >= 0 && i < _host.Project.Tracks.Count ? _host.Project.Tracks[i].Id : null),
+            read: read, write: write,
             canWrite: () => !_localSync && !_host.IsSyncing, fixedTarget: true);
         _sync.Add(() =>
         {
@@ -210,7 +212,7 @@ internal sealed class MixerControls
             panPanel.Children.Add(Slider(label, min, max, "",
                 () => read(Route(track).SurroundPan ?? new()),
                 v => SetRoute(track, r => r with { MasterSpeaker = MixerSpeakerPosition.Pan51,
-                    SurroundPan = edit(r.SurroundPan ?? new(), v) })));
+                    SurroundPan = edit(r.SurroundPan ?? new(), v) }), track));
         }
         Pan("Left / right", -1, 1, p => p.X, (p, v) => p with { X = v });
         Pan("Front / rear", -1, 1, p => p.Y, (p, v) => p with { Y = v });

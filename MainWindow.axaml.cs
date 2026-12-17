@@ -685,27 +685,30 @@ public partial class MainWindow : Window
         _reviewPackageCancellation?.Cancel();
     }
 
-    private async Task<bool> ConfirmReplaceProjectAsync()
+    private async Task<ReplacementStamp?> ConfirmReplacementAsync()
     {
-        // Dirty publication is deferred until the gesture commits. Never
-        // interpret an open edit as a clean document when replacing/closing.
+        if (_closing) return null;
+        // Dirty publication is deferred until the gesture commits.
         if (_effectHistoryTimer.IsEnabled) CommitEdit();
         if (_pendingEdit is not null)
         {
             SetStatus("Finish the active timeline edit before closing or replacing the project.");
-            return false;
+            return null;
         }
-        if (!_dirty) return true;
-        var confirmedProject = _project;
-        var confirmedRevision = _documentRevision;
+        var confirmed = CaptureReplacement();
+        if (!_dirty) return confirmed;
         var answer = await AskAsync("Unsaved changes",
             "Save your changes before replacing this project?", "Save", "Discard", "Cancel");
-        if (!ReferenceEquals(confirmedProject, _project) || _pendingEdit is not null ||
-            confirmedRevision != _documentRevision) return false;
+        if (!ReplacementCurrent(confirmed)) return null;
         if (answer == "Save")
-            return await SaveProjectAsync(choosePath: false) &&
-                ReferenceEquals(confirmedProject, _project) && !_dirty && _pendingEdit is null;
-        return answer == "Discard";
+        {
+            if (!await SaveProjectAsync(choosePath: false) || _closing ||
+                !ReferenceEquals(confirmed.Project, _project) || _dirty || _pendingEdit is not null ||
+                confirmed.Revision != _documentRevision) return null;
+            // Save As may legitimately have assigned a path to an untitled project.
+            return CaptureReplacement();
+        }
+        return answer == "Discard" ? confirmed : null;
     }
 
     private async Task OpenProjectPathAsync(string path, ReplacementStamp stamp)
@@ -1077,8 +1080,7 @@ public partial class MainWindow : Window
         _closeDialogActive = true;
         try
         {
-            if (!await ConfirmReplaceProjectAsync()) return;
-            var stamp = CaptureReplacement();
+            if (await ConfirmReplacementAsync() is not { } stamp) return;
             await ReplaceProjectUnderGatesAsync(stamp, () =>
             {
                 if (_dirty) RemoveAutosave(_projectPath);

@@ -45,6 +45,8 @@ internal static class ProfessionalUsabilityChecks
         Check(!binding.Matches(new(projectIdentity, "sequence", new object())), "same numeric value does not imply same clip");
         Check(!binding.Matches(new(projectIdentity, "other", clipIdentity)), "sequence switch invalidates numeric target");
         Check(!binding.Matches(new(new object(), "sequence", clipIdentity)), "project switch invalidates numeric target");
+        var parameter = new CrypticVideo.Inspector.NumericEditTarget(projectIdentity, "sequence", clipIdentity, ("effect", 1));
+        Check(!parameter.Matches(new(projectIdentity, "sequence", clipIdentity, ("effect", 2))), "parameter switch invalidates numeric target");
         Console.WriteLine("PASS professional usability contracts");
     }
 }

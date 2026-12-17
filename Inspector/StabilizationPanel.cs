@@ -168,7 +168,11 @@ internal sealed class StabilizationPanel : UserControl
             clip.SourceSequenceId is null &&
             asset is { HasVideo: true, IsStillImage: false };
         IsVisible = usable;
-        if (!usable) return;
+        if (!usable)
+        {
+            foreach (var slider in new[] { _smoothing, _shakiness, _zoom }) InspectorNumericEntry.Refresh(slider);
+            return;
+        }
         var settings = clip!.Stabilization;
         _enabled.IsChecked = settings.Enabled;
         _smoothing.Value = settings.SmoothingFrames;

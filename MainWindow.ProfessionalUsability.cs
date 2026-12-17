@@ -129,9 +129,10 @@ public partial class MainWindow
         _replacingProject = true;
         try
         {
-            if (confirm && !await ConfirmReplaceProjectAsync()) return;
-            if (_closing || _pendingEdit is not null || (requireClean && (_dirty || _projectPath is not null))) return;
-            await replace(CaptureReplacement());
+            var stamp = confirm ? await ConfirmReplacementAsync() : CaptureReplacement();
+            if (stamp is null || !ReplacementCurrent(stamp) ||
+                (requireClean && (_dirty || _projectPath is not null))) return;
+            await replace(stamp);
         }
         finally { _replacingProject = false; }
     }

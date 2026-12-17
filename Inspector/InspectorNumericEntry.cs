@@ -76,9 +76,9 @@ internal static class InspectorNumericEntry
             var tip = $"{label} ({slider.Minimum:0.###}–{slider.Maximum:0.###} {unit}). Enter commits; Escape or leaving the field cancels.";
             ToolTip.SetTip(Entry, tip); ToolTip.SetTip(slider, tip);
             Reset();
-            Entry.TextChanged += (_, _) =>
+            Entry.PropertyChanged += (_, e) =>
             {
-                if (_updating) return;
+                if (e.Property != TextBox.TextProperty || _updating) return;
                 if (!_edited) _pending = _bound;
                 _edited = true;
             };
@@ -100,9 +100,14 @@ internal static class InspectorNumericEntry
                     Entry.IsEnabled = slider.IsEnabled;
                     if (!slider.IsEnabled) Reset();
                 }
-                if (e.Property == Control.IsVisibleProperty) Entry.IsVisible = slider.IsVisible;
+                if (e.Property == Control.IsVisibleProperty)
+                {
+                    Entry.IsVisible = slider.IsVisible;
+                    if (!slider.IsVisible) Reset();
+                }
             };
             Entry.LostFocus += (_, _) => Reset();
+            Entry.DetachedFromVisualTree += (_, _) => Reset();
             Entry.KeyDown += (_, e) =>
             {
                 if (e.Key == Key.Escape) { Reset(); e.Handled = true; return; }
@@ -115,9 +120,12 @@ internal static class InspectorNumericEntry
             };
         }
 
-        private bool Current(NumericEditTarget? stamp) =>
-            _target is null || (stamp?.Matches(_target()) == true &&
-                (_fixed is null || _fixed.Matches(_target())));
+        private bool Current(NumericEditTarget? stamp)
+        {
+            if (_target is null) return true;
+            var current = _target();
+            return stamp?.Matches(current) == true && (_fixed is null || _fixed.Matches(current));
+        }
 
         private void Reset()
         {

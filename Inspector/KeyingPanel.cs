@@ -159,6 +159,8 @@ internal sealed class KeyingPanel : UserControl
         IsVisible = applicable;
         if (!applicable)
         {
+            foreach (var slider in new[] { _similarity, _blend, _despill, _lumaThreshold, _lumaTolerance, _lumaSoftness, _edgeFeather })
+                InspectorNumericEntry.Refresh(slider);
             _host.CancelKeyColorPicker();
             return;
         }
