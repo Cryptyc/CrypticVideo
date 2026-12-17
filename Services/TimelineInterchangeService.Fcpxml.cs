@@ -243,7 +243,7 @@ internal static partial class TimelineInterchangeService
                     continue;
                 }
                 if (kind is "note" or "metadata" or "adjust-blend" or "adjust-volume" or
-                    "timeMap" or "adjust-transform" or "audio-channel-source") continue;
+                    "timeMap" or "adjust-transform" or "audio-channel-source" or "audio-role-source") continue;
                 bool transition = kind == "transition";
                 bool portable = kind is "asset-clip" or "gap";
                 if (!portable)
@@ -316,13 +316,25 @@ internal static partial class TimelineInterchangeService
                             SuppressEmbeddedAudio: true, Zoom: transform.Zoom, Rotation: transform.Rotation,
                             XHeightFraction: transform.X, YHeightFraction: transform.Y);
                         var enable = (string?)node.Attribute("srcEnable") ?? "all";
-                        bool picture = enable != "audio" && (string?)resource.Attribute("hasVideo") != "0";
-                        bool sound = enable != "video" && (string?)resource.Attribute("hasAudio") == "1";
+                        bool picture = (enable is "all" or "video") && (string?)resource.Attribute("hasVideo") != "0";
+                        bool sound = (enable is "all" or "audio") && (string?)resource.Attribute("hasAudio") == "1";
                         if (picture) Add(item, lane, false, false);
                         if (sound)
                         {
+                            var sources = (string?)resource.Attribute("audioSources");
+                            // FCPXML describes independent source streams separately
+                            // from channels. Native media playback selects one stream.
+                            bool unsupportedSources = (sources is not null &&
+                                (!int.TryParse(sources, NumberStyles.Integer, CultureInfo.InvariantCulture, out var sourceCount) || sourceCount != 1)) ||
+                                node.Attribute("srcID") is not null || node.Attribute("srcCh") is not null ||
+                                node.Elements("audio-role-source").Any();
+                            if (unsupportedSources)
+                            {
+                                sound = false;
+                                warnings.Add("{0} FCPXML multi-source or unsupported audio stream selection(s) left muted for manual conform.");
+                            }
                             var channels = node.Elements("audio-channel-source").ToArray();
-                            if (channels.Length > 0)
+                            if (sound && channels.Length > 0)
                             {
                                 // A partial channel selection cannot be reproduced by the whole-source audio model.
                                 bool disabled = channels.Any(ch => (string?)ch.Attribute("enabled") == "0" ||
@@ -363,7 +375,8 @@ internal static partial class TimelineInterchangeService
                                     (availableDuration is null || audioSource - assetStart +
                                         (audioFreeze ? 0 : audioDuration * Math.Abs(audioSpeed)) <= availableDuration + 1e-6))
                                     Add(item with { Start = audioPosition, Duration = audioDuration,
-                                        SourceStart = audioSource, Speed = audioSpeed, Freeze = audioFreeze },
+                                        SourceStart = audioSource, Speed = audioSpeed, Freeze = audioFreeze,
+                                        SingleAudioStreamRequired = true },
                                         lane, true, picture);
                                 else warnings.Add("{0} FCPXML split audio range(s) were outside the source and left muted.");
                             }

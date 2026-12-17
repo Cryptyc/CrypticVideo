@@ -226,7 +226,7 @@ internal static class TimelineRenderService
                             "Trim the reference clip or restore the source sequence duration.");
                     source = "";
                     still = false;
-                    hasAudio = HasAudio(nested);
+                    hasAudio = (clip.IsAudio || !clip.SuppressEmbeddedAudio) && HasAudio(nested);
                     if (clip.IsAudio && !hasAudio)
                         throw new InvalidOperationException(
                             $"Sequence '{child.Name}' contains no audio for '{clip.Name}'.");

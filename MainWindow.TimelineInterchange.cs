@@ -242,6 +242,7 @@ public partial class MainWindow
                 if (TimelineInterchangeService.HasConflictingDeclaredOrigins(need, rate))
                     throw new InvalidDataException($"Conflicting source timecode origins for {need.Path}. Resolve the source references before importing.");
                 var unresolved = need.Requirements?.Any(r => r.UnresolvedTimecode) == true;
+                var singleAudioStream = need.Requirements?.Any(r => r.SingleAudioStreamRequired) == true;
                 if (unresolved && need.Requirements?.Any(r => !r.UnresolvedTimecode) == true)
                     throw new InvalidDataException("Cannot mix unresolved EDL timecode and file-relative edits for the same source.");
                 if (existing is { IsMissing: false } &&
@@ -297,7 +298,7 @@ public partial class MainWindow
                         continue;
                     }
                     var basis = replacements.TryGetValue(oldOffline, out var previous) ? previous : oldOffline;
-                    var expanded = basis.ExpandOfflineInterchange(Math.Max(1, need.RequiredSeconds), need.OnVideo, need.OnAudio);
+                    var expanded = basis.ExpandOfflineInterchange(Math.Max(1, need.RequiredSeconds), need.OnVideo, need.OnAudio, singleAudioStream);
                     replacements[oldOffline] = expanded;
                     foreach (var key in media.Where(kv => kv.Value.Id == oldOffline.Id).Select(kv => kv.Key).ToArray())
                         media[key] = expanded;
@@ -321,6 +322,7 @@ public partial class MainWindow
                 {
                     FilePath = need.Path, DurationSeconds = Math.Max(1, need.RequiredSeconds),
                     HasVideo = need.OnVideo, HasAudio = need.OnAudio,
+                    AudioStreamCount = singleAudioStream ? 1 : null,
                     BinId = SelectedImportBinId(), Notes = need.OfflineIdentity ?? "",
                     InterchangeOffline = true, InterchangeUnresolvedTimecode = unresolved,
                     InterchangeIdentity = need.OfflineIdentity ?? "",
@@ -421,7 +423,7 @@ public partial class MainWindow
                     throw new InvalidOperationException("Offline media changed during import.");
                 // Copy latest annotations, not the snapshot taken before probing.
                 var updated = pair.Key.ExpandOfflineInterchange(pair.Value.DurationSeconds,
-                    pair.Value.HasVideo, pair.Value.HasAudio);
+                    pair.Value.HasVideo, pair.Value.HasAudio, pair.Value.AudioStreamCount == 1);
                 appliedReplacements.Add((pair.Key, updated));
                 project.Media[index] = updated;
             }

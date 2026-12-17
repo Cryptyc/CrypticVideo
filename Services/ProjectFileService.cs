@@ -70,6 +70,7 @@ internal static partial class ProjectFileService
                 VideoCodec = m.VideoCodec, AudioCodec = m.AudioCodec,
                 PixelFormat = m.PixelFormat, AudioSampleRate = m.AudioSampleRate,
                 AudioChannelLayout = m.AudioChannelLayout,
+                AudioStreamCount = m.AudioStreamCount,
                 RotationDegrees = m.RotationDegrees,
                 SourceTimecode = m.SourceTimecode,
                 InterchangeOffline = m.InterchangeOffline,
@@ -124,6 +125,7 @@ internal static partial class ProjectFileService
                 old.DurationSeconds = Math.Max(old.DurationSeconds, asset.DurationSeconds);
                 old.HasVideo |= asset.HasVideo;
                 old.HasAudio |= asset.HasAudio;
+                old.AudioStreamCount = asset.AudioStreamCount;
             }
         }
         current.Sequences.AddRange(imported.Sequences);
@@ -411,6 +413,7 @@ internal static partial class ProjectFileService
                 PixelFormat = item.PixelFormat ?? "",
                 AudioSampleRate = item.AudioSampleRate,
                 AudioChannelLayout = item.AudioChannelLayout ?? "",
+                AudioStreamCount = item.AudioStreamCount,
                 RotationDegrees = item.RotationDegrees,
                 SourceTimecode = item.SourceTimecode ?? "",
                 InterchangeOffline = item.InterchangeOffline,
@@ -607,6 +610,7 @@ internal sealed class MediaEntry
     public string PixelFormat { get; set; } = "";
     public int AudioSampleRate { get; set; }
     public string AudioChannelLayout { get; set; } = "";
+    public int? AudioStreamCount { get; set; }
     public int RotationDegrees { get; set; }
     public string SourceTimecode { get; set; } = "";
     public bool InterchangeOffline { get; set; }

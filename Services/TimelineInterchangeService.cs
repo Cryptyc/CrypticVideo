@@ -252,6 +252,7 @@ internal static partial class TimelineInterchangeService
         private readonly EditorProject _project;
         private readonly SequenceSettings _settings;
         private readonly Dictionary<string, MediaAsset> _media;
+        private readonly Dictionary<string, bool> _nestedAudio = new(StringComparer.Ordinal);
         public Warnings Warnings { get; } = new();
         public int Events { get; private set; }
 
@@ -314,11 +315,11 @@ internal static partial class TimelineInterchangeService
             {
                 var source = index;
                 if (!sequence.Clips.Any(c => c.TrackIndex == source &&
-                        PlaysEmbeddedAudio(sequence, c, Asset(c))))
+                        PlaysAudio(sequence, c))))
                     continue;
                 AddTrackLanes(children, sequence, index, "Audio",
                     tracks[index].Name + " · embedded audio", true,
-                    c => PlaysEmbeddedAudio(sequence, c, Asset(c)), depth, ancestors);
+                    c => PlaysAudio(sequence, c), depth, ancestors);
             }
             ancestors.Remove(sequence.Id);
 
@@ -338,6 +339,21 @@ internal static partial class TimelineInterchangeService
                     ["metadata"] = new JsonObject()
                 });
             return stack;
+        }
+
+        private bool PlaysAudio(EditorSequence sequence, TimelineClip clip)
+        {
+            if (string.IsNullOrEmpty(clip.SourceSequenceId))
+                return PlaysEmbeddedAudio(sequence, clip, Asset(clip));
+            if (clip.IsAudio || clip.SuppressEmbeddedAudio ||
+                (!string.IsNullOrEmpty(clip.LinkGroupId) && sequence.Clips.Any(c => c.IsAudio && c.LinkGroupId == clip.LinkGroupId)))
+                return false;
+            if (!_nestedAudio.TryGetValue(clip.SourceSequenceId, out var hasAudio))
+            {
+                var child = _project.Sequences.FirstOrDefault(s => s.Id == clip.SourceSequenceId);
+                _nestedAudio[clip.SourceSequenceId] = hasAudio = child is not null && _project.SequenceHasAudio(child);
+            }
+            return hasAudio;
         }
 
         private MediaAsset? Asset(TimelineClip clip) =>
@@ -442,9 +458,14 @@ internal static partial class TimelineInterchangeService
                 }
                 if (clip.TimeRemap.Enabled)
                     Warnings.Add("{0} speed change(s) on nested clips were not exported.");
-                return Stack(nested, clip.Name,
+                var instance = Stack(nested, clip.Name,
                     Range(SequenceTimecode.FrameAt(clip.SourceIn, Rate) + headTrim,
                         duration), depth + 1, ancestors);
+                // Audio is exported separately for both explicit and embedded
+                // nested sound. Mark the picture instance as picture-only.
+                ((JsonObject)((JsonObject)instance["metadata"]!)[MetadataKey]!)["suppress_embedded_audio"] =
+                    !clip.IsAudio && !embeddedAudio;
+                return instance;
             }
 
             if (clip.Title is not null || clip.IsAdjustmentLayer)
@@ -682,10 +703,11 @@ internal static partial class TimelineInterchangeService
         double AudioFadeIn = 0, double Opacity = 1, double VolumeDb = 0,
         bool? SuppressEmbeddedAudio = null, double Zoom = 1, double Rotation = 0,
         double XHeightFraction = 0, double YHeightFraction = 0, string? OfflineIdentity = null,
-        bool UnresolvedTimecode = false);
+        bool UnresolvedTimecode = false, bool SingleAudioStreamRequired = false);
 
     internal sealed record SourceRequirement(double SourceStart, double Duration, double Speed,
-        bool Freeze, double? AvailableStart, SequenceFrameRate? FrameRate, bool UnresolvedTimecode = false);
+        bool Freeze, double? AvailableStart, SequenceFrameRate? FrameRate, bool UnresolvedTimecode = false,
+        bool SingleAudioStreamRequired = false);
 
     internal sealed record MediaNeed(string Path, bool OnVideo, bool OnAudio,
         double RequiredSeconds, double? SourceTimecodeSeconds = null, string? OfflineIdentity = null,
@@ -991,12 +1013,16 @@ internal static partial class TimelineInterchangeService
                         {
                             var nestedStart = range?.Start ?? 0;
                             var lead = HeadHandle(nestedStart, 0, 1, false);
+                            var instanceMeta = (item["metadata"] as JsonObject)?[MetadataKey] as JsonObject;
+                            bool? suppress = instanceMeta?["suppress_embedded_audio"] is JsonValue flag &&
+                                flag.TryGetValue<bool>(out var value) ? value : null;
                             track.Items.Add(new ItemPlan(Name(item, "Nested sequence"),
                                 cursor - lead, duration + lead, nestedStart - lead, null,
                                 nested, 1, false, null, null,
                                 VideoTransition: pendingDissolve && pendingOverlap > 0
                                     ? VideoTransitionKind.Dissolve : VideoTransitionKind.None,
-                                VideoFadeIn: pendingDissolve ? pendingOverlap : 0));
+                                VideoFadeIn: pendingDissolve ? pendingOverlap : 0,
+                                SuppressEmbeddedAudio: suppress));
                         }
                         break;
                     }
@@ -1163,7 +1189,7 @@ internal static partial class TimelineInterchangeService
                     if (!ranges.TryGetValue(item.MediaPath, out var sourceRanges))
                         ranges.Add(item.MediaPath, sourceRanges = new List<SourceRequirement>());
                     sourceRanges.Add(new SourceRequirement(item.SourceStart, item.Duration, item.Speed,
-                        item.Freeze, item.AvailableStart, plan.FrameRate, item.UnresolvedTimecode));
+                        item.Freeze, item.AvailableStart, plan.FrameRate, item.UnresolvedTimecode, item.SingleAudioStreamRequired));
                     var end = item.SourceStart - (item.AvailableStart ?? 0) +
                         (item.Freeze ? 1 / (plan.FrameRate ?? SequenceFrameRate.Fps25).Value : item.Duration * Math.Abs(item.Speed));
                     var required = Math.Max(end, item.AvailableDuration ?? 0);
@@ -1335,6 +1361,7 @@ internal static partial class TimelineInterchangeService
         public List<EditorSequence> Created { get; } = new();
         private readonly Dictionary<string, double> _sequenceDurations = new(StringComparer.Ordinal);
         private readonly Dictionary<string, bool> _sequenceAudio = new(StringComparer.Ordinal);
+        private readonly HashSet<TimelineClip> _implicitNestedOwnership = new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<string, MediaAsset> _assetsById;
         public Warnings Warnings { get; } = new();
 
@@ -1390,6 +1417,12 @@ internal static partial class TimelineInterchangeService
                 foreach (var item in ordered[index].Plan.Items)
                     AddClip(sequence, item, index,
                         ordered[index].Kind == TimelineTrackKind.Audio, hasAudioClips);
+            // A separate nested audio edit owns that child soundtrack even
+            // when J/L cuts prevent pairing. Explicit instance metadata wins.
+            var audioChildren = sequence.Clips.Where(c => c.IsAudio && !string.IsNullOrEmpty(c.SourceSequenceId))
+                .Select(c => c.SourceSequenceId!).ToHashSet(StringComparer.Ordinal);
+            foreach (var picture in sequence.Clips.Where(c => !c.IsAudio && _implicitNestedOwnership.Contains(c)))
+                picture.SuppressEmbeddedAudio = audioChildren.Contains(picture.SourceSequenceId!);
             LinkPairs(sequence);
             _sequenceDurations.Add(sequence.Id, sequence.DurationSeconds);
             // Match the renderer's stream capability test, including audio
@@ -1399,7 +1432,8 @@ internal static partial class TimelineInterchangeService
                 .Select(c => c.LinkGroupId).ToHashSet(StringComparer.Ordinal);
             _sequenceAudio.Add(sequence.Id, sequence.Clips.Any(c =>
             {
-                if (!c.IsAudio && !string.IsNullOrEmpty(c.LinkGroupId) && linkedAudio.Contains(c.LinkGroupId))
+                if (!c.IsAudio && (c.SuppressEmbeddedAudio ||
+                    (!string.IsNullOrEmpty(c.LinkGroupId) && linkedAudio.Contains(c.LinkGroupId))))
                     return false;
                 if (!string.IsNullOrEmpty(c.SourceSequenceId))
                     return _sequenceAudio.TryGetValue(c.SourceSequenceId, out var childAudio) && childAudio;
@@ -1449,11 +1483,12 @@ internal static partial class TimelineInterchangeService
                 if (!_sequenceDurations.TryGetValue(nested.Id, out var childDuration) ||
                     childDuration <= 0 || sourceStart + duration > childDuration + .05)
                     throw new InvalidDataException($"Nested edit '{item.Name}' exceeds the representable duration of '{nested.Name}'. Trailing gaps or unsupported edits need manual conform before import.");
-                sequence.Clips.Add(new TimelineClip
+                var nestedClip = new TimelineClip
                 {
                     Name = ClipName(item.Name), SourceSequenceId = nested.Id,
                     TrackIndex = track, Start = start, Duration = duration,
                     SourceIn = sourceStart, IsAudio = audioTrack,
+                    SuppressEmbeddedAudio = !audioTrack && item.SuppressEmbeddedAudio == true,
                     VideoTransition = audioTrack ? VideoTransitionKind.None :
                         item.VideoTransition,
                     VideoFadeIn = audioTrack ? 0 :
@@ -1462,7 +1497,9 @@ internal static partial class TimelineInterchangeService
                         AudioTransitionKind.None,
                     AudioFadeIn = audioTrack ?
                         Math.Clamp(item.AudioFadeIn, 0, duration) : 0
-                });
+                };
+                if (!audioTrack && item.SuppressEmbeddedAudio is null) _implicitNestedOwnership.Add(nestedClip);
+                sequence.Clips.Add(nestedClip);
                 return;
             }
 
@@ -1478,6 +1515,11 @@ internal static partial class TimelineInterchangeService
                 return;
             }
 
+            if (audioTrack && item.SingleAudioStreamRequired && asset.AudioStreamCount != 1)
+            {
+                Warnings.Add("{0} FCPXML audio edit(s) require a verified single audio stream; left muted for manual conform.");
+                return;
+            }
             var remap = new ClipTimeRemap();
             double sourceIn = 0;
             if (!asset.IsStillImage)
