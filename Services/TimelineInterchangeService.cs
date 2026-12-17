@@ -1209,7 +1209,7 @@ internal static partial class TimelineInterchangeService
     {
         var active = new HashSet<StackPlan>(ReferenceEqualityComparer.Instance);
         var activeKeys = new HashSet<string>(StringComparer.Ordinal);
-        var fingerprints = new Dictionary<StackPlan, string>(ReferenceEqualityComparer.Instance);
+        var fingerprints = new Dictionary<StackPlan, (string Hash, int Height)>(ReferenceEqualityComparer.Instance);
         var definitions = new Dictionary<string, string>(StringComparer.Ordinal);
         int count = 0, events = 0;
         string Visit(StackPlan stack, int depth)
@@ -1217,7 +1217,13 @@ internal static partial class TimelineInterchangeService
             if (depth > MaxNestingDepth || active.Contains(stack) ||
                 (stack.Key.Length > 0 && activeKeys.Contains(stack.Key)))
                 throw new InvalidDataException("Imported nested sequences contain a cycle or exceed the nesting limit.");
-            if (fingerprints.TryGetValue(stack, out var cached)) return cached;
+            if (fingerprints.TryGetValue(stack, out var cached))
+            {
+                if (depth + cached.Height > MaxNestingDepth)
+                    throw new InvalidDataException("Imported nested sequences exceed the nesting limit.");
+                return cached.Hash;
+            }
+            int height = 0;
             active.Add(stack);
             if (stack.Key.Length > 0) activeKeys.Add(stack.Key);
             object TrackDefinition(TrackPlan track)
@@ -1227,9 +1233,11 @@ internal static partial class TimelineInterchangeService
                 {
                     if (++events > 100000)
                         throw new InvalidDataException("Import contains more than 100,000 timeline edits.");
+                    var child = item.Nested is null ? null : Visit(item.Nested, depth + 1);
+                    if (item.Nested is not null)
+                        height = Math.Max(height, 1 + fingerprints[item.Nested].Height);
                     items.Add(new { Edit = item with { Nested = null },
-                        ChildKey = item.Nested?.Key,
-                        Child = item.Nested is null ? null : Visit(item.Nested, depth + 1) });
+                        ChildKey = item.Nested?.Key, Child = child });
                 }
                 return new { track.Name, track.Enabled, track.Duration, Items = items };
             }
@@ -1255,7 +1263,7 @@ internal static partial class TimelineInterchangeService
             }
             else count++;
             if (count > 128) throw new InvalidDataException("Import exceeds the 128-sequence limit.");
-            fingerprints.Add(stack, hash);
+            fingerprints.Add(stack, (hash, height));
             return hash;
         }
         Visit(root, 0);
@@ -1487,20 +1495,61 @@ internal static partial class TimelineInterchangeService
             sequence.Clips.Add(clip);
         }
 
-        /// <summary>Link each video clip to an audio clip of the same source
-        /// with identical timing, matching how the editor pairs media.</summary>
+        /// <summary>Ordered source positions with a successor index for consumed
+        /// candidates. Each search is O(log n); consumed runs are skipped by
+        /// path compression rather than repeatedly scanning matching clips.</summary>
+        private sealed class PairCandidates
+        {
+            public List<(double Source, int Index)> Items { get; } = new();
+            private int[] _next = Array.Empty<int>();
+
+            public void Prepare()
+            {
+                Items.Sort();
+                _next = Enumerable.Range(0, Items.Count + 1).ToArray();
+            }
+
+            private int Next(int i)
+            {
+                int root = i;
+                while (_next[root] != root) root = _next[root];
+                while (_next[i] != i)
+                {
+                    int previous = _next[i];
+                    _next[i] = root;
+                    i = previous;
+                }
+                return root;
+            }
+
+            public int Take(double source, double tolerance)
+            {
+                int lo = 0, hi = Items.Count;
+                while (lo < hi)
+                {
+                    int mid = lo + (hi - lo) / 2;
+                    if (Items[mid].Source - source <= -tolerance) lo = mid + 1;
+                    else hi = mid;
+                }
+                int index = Next(lo);
+                if (index == Items.Count || Math.Abs(Items[index].Source - source) >= tolerance)
+                    return -1;
+                _next[index] = Next(index + 1);
+                return Items[index].Index;
+            }
+        }
+
         private void LinkPairs(EditorSequence sequence)
         {
             var tolerance = .5 / Rate.Value;
-            // Start/duration were snapped by AddClip. Partition on their
-            // exact frame numbers, media/nesting identity and retime mode,
-            // then use an ordered set for subframe source positions.
+            // Start/duration were snapped by AddClip. Partition on exact
+            // frames, source identity and retime mode; then search by source
+            // position, retaining distinct audio clips at identical times.
             (string Media, string? Nested, long Start, long Duration, bool Reverse, double Speed) Key(TimelineClip c) =>
                 (c.MediaId, c.SourceSequenceId, SequenceTimecode.FrameAt(c.Start, Rate),
                     SequenceTimecode.FrameAt(c.Duration, Rate),
                     c.TimeRemap.Enabled && c.TimeRemap.Reverse, c.TimeRemap.SpeedAt(0));
-            var audio = new Dictionary<(string, string?, long, long, bool, double),
-                SortedSet<(double Source, int Index)>>();
+            var audio = new Dictionary<(string, string?, long, long, bool, double), PairCandidates>();
             var clips = sequence.Clips;
             for (int i = 0; i < clips.Count; i++)
             {
@@ -1508,26 +1557,19 @@ internal static partial class TimelineInterchangeService
                 if (!clip.IsAudio || !string.IsNullOrEmpty(clip.LinkGroupId)) continue;
                 var key = Key(clip);
                 if (!audio.TryGetValue(key, out var candidates))
-                    audio.Add(key, candidates = new SortedSet<(double, int)>());
-                candidates.Add((clip.SourceIn, i));
+                    audio.Add(key, candidates = new PairCandidates());
+                candidates.Items.Add((clip.SourceIn, i));
             }
+            foreach (var candidates in audio.Values) candidates.Prepare();
             foreach (var picture in clips)
             {
                 if (picture.IsAudio || !string.IsNullOrEmpty(picture.LinkGroupId) ||
                     !audio.TryGetValue(Key(picture), out var candidates)) continue;
-                var lower = picture.SourceIn - tolerance;
-                var upper = picture.SourceIn + tolerance;
-                var view = candidates.GetViewBetween((lower, int.MinValue), (upper, int.MaxValue));
-                (double Source, int Index)? match = null;
-                // Do not use view.Count: counting a range can scan its members.
-                foreach (var candidate in view)
-                    if (Math.Abs(candidate.Source - picture.SourceIn) < tolerance)
-                    { match = candidate; break; }
-                if (match is not { } found) continue;
-                candidates.Remove(found);
+                int index = candidates.Take(picture.SourceIn, tolerance);
+                if (index < 0) continue;
                 var group = Guid.NewGuid().ToString("N");
                 picture.LinkGroupId = group;
-                clips[found.Index].LinkGroupId = group;
+                clips[index].LinkGroupId = group;
             }
         }
     }

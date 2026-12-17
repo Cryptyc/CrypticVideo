@@ -6315,6 +6315,106 @@ Check("OTIO round-trip retains tracks, media, markers and overlapping dissolve",
         "OTIO built clips without the dissolve");
 });
 
+Check("OTIO nested definitions share only identical sequences and reject cycles", () =>
+{
+    var media = new MediaAsset { FilePath = Path.Combine(Path.GetTempPath(), "nested.mov"),
+        HasVideo = true, DurationSeconds = 100 };
+    var parent = new TimelineInterchangeService.StackPlan { Key = "parent" };
+    var track = new TimelineInterchangeService.TrackPlan { Name = "V1", Duration = 4 };
+    parent.Video.Add(track);
+    TimelineInterchangeService.StackPlan Child(string name, double source)
+    {
+        var child = new TimelineInterchangeService.StackPlan { Name = name, Key = "child" };
+        var video = new TimelineInterchangeService.TrackPlan { Name = "V1", Duration = 2 };
+        video.Items.Add(new TimelineInterchangeService.ItemPlan("Media", 0, 2, source,
+            media.FilePath, null, 1, false, 0, null));
+        child.Video.Add(video);
+        return child;
+    }
+    var first = Child("Instance one", 0);
+    var second = Child("Instance two", 0);
+    TimelineInterchangeService.ItemPlan Nested(TimelineInterchangeService.StackPlan child, double start) =>
+        new("Nested", start, 2, 0, null, child, 1, false, null, null);
+    track.Items.Add(Nested(first, 0));
+    track.Items.Add(Nested(second, 2));
+    var plan = new TimelineInterchangeService.ImportPlan { Root = parent };
+    var project = new EditorProject();
+    project.Media.Add(media);
+    var resolved = new Dictionary<string, MediaAsset> { [media.FilePath] = media };
+    var output = TimelineInterchangeService.BuildSequences(project, plan, resolved,
+        SequenceSettings.Default, new List<string>());
+    Expect(output.Clips.Count == 2 && output.Clips[0].SourceSequenceId == output.Clips[1].SourceSequenceId &&
+        project.Sequences.Count == 3, "Identical repeated nested definitions were not shared");
+    bool Rejected(Action action)
+    {
+        try { action(); return false; }
+        catch (InvalidDataException) { return true; }
+    }
+    track.Items[1] = Nested(Child("Conflicting", 1), 2);
+    int before = project.Sequences.Count;
+    Expect(Rejected(() => TimelineInterchangeService.BuildSequences(project, plan, resolved,
+        SequenceSettings.Default, new List<string>())) && project.Sequences.Count == before,
+        "Conflicting nested definitions modified the project");
+    track.Items[1] = Nested(parent, 2);
+    Expect(Rejected(() => TimelineInterchangeService.MediaNeeds(plan)), "Reference cycle accepted");
+    track.Items[1] = Nested(new TimelineInterchangeService.StackPlan { Key = "parent" }, 2);
+    Expect(Rejected(() => TimelineInterchangeService.MediaNeeds(plan)), "Identifier cycle accepted");
+});
+
+Check("Indexed link pairing handles repeated and mismatched source ranges", () =>
+{
+    var asset = new MediaAsset { FilePath = Path.Combine(Path.GetTempPath(), "pair.mov"),
+        HasVideo = true, HasAudio = true, DurationSeconds = 100 };
+    var root = new TimelineInterchangeService.StackPlan();
+    var video = new TimelineInterchangeService.TrackPlan { Name = "V1", Duration = 2 };
+    var audio = new TimelineInterchangeService.TrackPlan { Name = "A1", Duration = 2 };
+    root.Video.Add(video); root.Audio.Add(audio);
+    const int pairs = 10000;
+    for (int i = 0; i < pairs; i++)
+    {
+        video.Items.Add(new("Picture", 0, 2, 1, asset.FilePath, null, 1, false, 0, null));
+        audio.Items.Add(new("Sound", 0, 2, 1.005, asset.FilePath, null, 1, false, 0, null));
+    }
+    // Same record range but different source or playback speed cannot pair.
+    video.Items.Add(new("Different source", 0, 2, 5, asset.FilePath, null, 1, false, 0, null));
+    audio.Items.Add(new("Different speed", 0, 2, 5, asset.FilePath, null, 2, false, 0, null));
+    var project = new EditorProject();
+    project.Media.Add(asset);
+    var output = TimelineInterchangeService.BuildSequences(project,
+        new TimelineInterchangeService.ImportPlan { Root = root },
+        new Dictionary<string, MediaAsset> { [asset.FilePath] = asset },
+        SequenceSettings.Default, new List<string>());
+    var groups = output.Clips.Where(c => !string.IsNullOrEmpty(c.LinkGroupId)).GroupBy(c => c.LinkGroupId).ToArray();
+    Expect(groups.Length == pairs && groups.All(g => g.Count() == 2 && g.Count(c => c.IsAudio) == 1),
+        "Indexed pairing duplicated or dropped a partner");
+    Expect(output.Clips.Where(c => c.Name.StartsWith("Different")).All(c => string.IsNullOrEmpty(c.LinkGroupId)),
+        "Mismatched retime was linked");
+});
+
+Check("All interchange exporters reject unresolved EDL origins in reachable nested sequences", () =>
+{
+    var project = new EditorProject();
+    var root = project.ActiveSequence;
+    var child = project.CreateSequence("Unresolved child");
+    var source = new MediaAsset { FilePath = Path.Combine(Path.GetTempPath(), "unresolved.mov"),
+        HasVideo = true, DurationSeconds = 3603, InterchangeOffline = true, InterchangeUnresolvedTimecode = true };
+    project.Media.Add(source);
+    child.Clips.Add(new TimelineClip { MediaId = source.Id, TrackIndex = 2, Start = 0,
+        Duration = 2, SourceIn = 3601 });
+    root.Clips.Add(new TimelineClip { SourceSequenceId = child.Id, TrackIndex = 2, Start = 0, Duration = 2 });
+    foreach (var export in new Func<EditorProject, EditorSequence, InterchangeExport>[]
+        { TimelineInterchangeService.ExportOtio, TimelineInterchangeService.ExportFcpxml,
+          TimelineInterchangeService.ExportFcp7Xml, TimelineInterchangeService.ExportEdl })
+    {
+        bool blocked = false;
+        try { export(project, root); }
+        catch (InvalidDataException ex) { blocked = ex.Message.Contains("Relink"); }
+        Expect(blocked, "An interchange exporter accepted unresolved absolute source timecode");
+    }
+    root.Clips.Clear();
+    TimelineInterchangeService.ValidateExportSourceOrigins(project, root);
+});
+
 Check("FCPXML round-trip preserves rational frames, media components and markers", () =>
 {
     var project = new EditorProject();
