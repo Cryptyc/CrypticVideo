@@ -23,13 +23,17 @@ Review the proposed order, remove unwanted shots, move shots up or down, and exp
 
 Visual sampling is approximate; no guarantee of comprehensive subject coverage or narrative continuity. This is query-driven montage construction, not generative script-to-video editing.
 
+## Animated zoom safety
+
+Auto-reframe preserves authored zoom and other non-position animation. It retains zoom boundaries and interior Bezier extrema, then bounds both ends of each generated linear position segment by the minimum available pan room over that entire interval. This covers eased interpolation, Hold jumps and subframe extrema, not just the quarter-second subject samples. It may deliberately reduce pan near rapid zoom changes to avoid introducing canvas edges. If zoom itself exposes the canvas even at zero pan, or required keys exceed the remaining project key budget, no reframe is committed. Existing clip rotation is not compensated.
+
 ## Qualification
 
 Run on Windows:
 
     dotnet run --project tests/PlaybackEffectsChecks -p:BundleFFmpeg=false
 
-Registered checks cover fractional-rate frame-plan idempotence, linked-source snapshot invalidation, candidate deduplication, coverage union, tracking-window clock, plus trimmed source coordinates, mixed-speaker timing, VAD coverage, transcript evidence, ranking, overlap suppression, multi-source diversity, exact frame budgets, original timeline preservation, linked audio alignment, stale recordings, foreground anchor geometry and deterministic 480-candidate planning. They have not been executed in this environment.
+Registered checks cover animated zoom envelope safety at every supported frame rate, narrow subframe Bezier dips, Hold jumps and impossible zoom/key budgets, plus fractional-rate frame-plan idempotence, linked-source snapshot invalidation, candidate deduplication, coverage union, tracking-window clock, plus trimmed source coordinates, mixed-speaker timing, VAD coverage, transcript evidence, ranking, overlap suppression, multi-source diversity, exact frame budgets, original timeline preservation, linked audio alignment, stale recordings, foreground anchor geometry and deterministic 480-candidate planning. They have not been executed in this environment.
 
 Manual qualification:
 - Trimmed two-speaker recording, partial VAD rejection, cancelled analysis and overlapping file pickers.
