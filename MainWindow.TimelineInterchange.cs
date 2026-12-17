@@ -338,6 +338,7 @@ public partial class MainWindow
             if (_closing || !ReferenceEquals(_project, project)) return;
             // Legacy media entries need actual stream verification.
             var verifiedCounts = new Dictionary<string, MediaAsset>(StringComparer.Ordinal);
+            var verifiedOriginals = new Dictionary<string, MediaAsset>(StringComparer.Ordinal);
             foreach (var need in needs.Where(n => n.Requirements?.Any(r => r.SingleAudioStreamRequired) == true))
             {
                 var asset = media[need.Path];
@@ -352,10 +353,13 @@ public partial class MainWindow
                         throw new InvalidDataException("Could not verify FCPXML audio source: " + asset.Name);
                     verified = asset.WithVerifiedAudioStreamCount(count);
                     verifiedCounts.Add(asset.Id, verified);
+                    verifiedOriginals.Add(asset.Id, asset);
                     probedStamps[asset.FilePath] = stamp;
                 }
                 media[need.Path] = verified;
             }
+            foreach (var key in media.Keys.ToArray())
+                if (verifiedCounts.TryGetValue(media[key].Id, out var verified)) media[key] = verified;
             // Detach every resolved asset before sending sequence building
             // to a worker. The worker never touches the live project.
             var savePath = _projectPath ?? ProjectFileService.UntitledAutosavePath;
@@ -420,7 +424,7 @@ public partial class MainWindow
             var prospective = ProjectFileService.Capture(project, savePath, _swapped,
                 WorkspaceGrid.ColumnDefinitions[0].Width.Value, WorkspaceGrid.ColumnDefinitions[4].Width.Value);
             var addedIds = pendingMedia.Select(a => a.Id).ToHashSet(StringComparer.Ordinal);
-            var expandedIds = replacements.Keys.Select(a => a.Id).ToHashSet(StringComparer.Ordinal);
+            var expandedIds = replacements.Keys.Select(a => a.Id).Concat(verifiedOriginals.Keys).ToHashSet(StringComparer.Ordinal);
             await Task.Run(() => ProjectFileService.ValidateInterchangeAdmission(prospective,
                 built.Document, addedIds, expandedIds));
             if (_closing || !ReferenceEquals(_project, project)) return;
@@ -445,6 +449,15 @@ public partial class MainWindow
                 var updated = pair.Key.ExpandOfflineInterchange(pair.Value.DurationSeconds,
                     pair.Value.HasVideo, pair.Value.HasAudio, pair.Value.AudioStreamCount == 1);
                 appliedReplacements.Add((pair.Key, updated));
+                project.Media[index] = updated;
+            }
+            foreach (var original in verifiedOriginals.Values)
+            {
+                var index = project.Media.IndexOf(original);
+                if (index < 0 || original.IsMissing)
+                    throw new InvalidOperationException("Verified source changed during import.");
+                var updated = original.WithVerifiedAudioStreamCount(verifiedCounts[original.Id].AudioStreamCount!.Value);
+                appliedReplacements.Add((original, updated));
                 project.Media[index] = updated;
             }
             foreach (var asset in pendingMedia)

@@ -1417,12 +1417,36 @@ internal static partial class TimelineInterchangeService
                 foreach (var item in ordered[index].Plan.Items)
                     AddClip(sequence, item, index,
                         ordered[index].Kind == TimelineTrackKind.Audio, hasAudioClips);
-            // A separate nested audio edit owns that child soundtrack even
-            // when J/L cuts prevent pairing. Explicit instance metadata wins.
+            // Separate audio owns an overlapping use of the same nested
+            // soundtrack, including J/L cuts. Unrelated later uses remain
+            // audible. Explicit per-instance metadata takes precedence.
             var audioChildren = sequence.Clips.Where(c => c.IsAudio && !string.IsNullOrEmpty(c.SourceSequenceId))
-                .Select(c => c.SourceSequenceId!).ToHashSet(StringComparer.Ordinal);
+                .GroupBy(c => c.SourceSequenceId!, StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g =>
+                {
+                    var intervals = new List<(double Start, double End)>();
+                    foreach (var clip in g.OrderBy(c => c.Start))
+                    {
+                        var end = clip.Start + clip.Duration;
+                        if (intervals.Count > 0 && clip.Start <= intervals[^1].End)
+                            intervals[^1] = (intervals[^1].Start, Math.Max(intervals[^1].End, end));
+                        else intervals.Add((clip.Start, end));
+                    }
+                    return intervals;
+                }, StringComparer.Ordinal);
             foreach (var picture in sequence.Clips.Where(c => !c.IsAudio && _implicitNestedOwnership.Contains(c)))
-                picture.SuppressEmbeddedAudio = audioChildren.Contains(picture.SourceSequenceId!);
+            {
+                if (!audioChildren.TryGetValue(picture.SourceSequenceId!, out var intervals)) continue;
+                int lo = 0, hi = intervals.Count;
+                while (lo < hi)
+                {
+                    int mid = lo + (hi - lo) / 2;
+                    if (intervals[mid].End <= picture.Start + 1e-7) lo = mid + 1;
+                    else hi = mid;
+                }
+                picture.SuppressEmbeddedAudio = lo < intervals.Count &&
+                    intervals[lo].Start < picture.Start + picture.Duration - 1e-7;
+            }
             LinkPairs(sequence);
             _sequenceDurations.Add(sequence.Id, sequence.DurationSeconds);
             // Match the renderer's stream capability test, including audio

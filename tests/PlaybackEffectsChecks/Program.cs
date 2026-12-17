@@ -6799,6 +6799,16 @@ Check("Nested split audio ownership survives capture, preview and OTIO round tri
             TimelineInterchangeService.ExportOtio(project, output).Text, directory);
         Expect(embedded.Root.Audio.SelectMany(t => t.Items).Count() == 1,
             "Unlinked nested embedded soundtrack was not exported");
+        video.Items.Add(new("Unrelated later picture", 10, 3, 0, null, child, 1, false, null, null));
+        video.Duration = 13;
+        var separate = new EditorProject();
+        separate.Media.Add(asset);
+        var separateResult = TimelineInterchangeService.BuildSequences(separate,
+            new TimelineInterchangeService.ImportPlan { Root = root }, resolved,
+            SequenceSettings.Default, new List<string>());
+        Expect(separateResult.Clips.Single(c => c.Name == "Picture").SuppressEmbeddedAudio &&
+            !separateResult.Clips.Single(c => c.Name == "Unrelated later picture").SuppressEmbeddedAudio,
+            "Separate audio silenced a nonoverlapping instance of the same child");
     }
     finally { Directory.Delete(directory, recursive: true); }
 });

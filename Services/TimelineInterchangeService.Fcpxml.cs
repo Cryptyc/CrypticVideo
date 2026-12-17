@@ -142,7 +142,8 @@ internal static partial class TimelineInterchangeService
             gap.Add(new XElement("marker", new XAttribute("start", Time(frame)),
                 new XAttribute("duration", Time(1)), new XAttribute("value", marker.Name)));
         }
-        if (count == 0) throw new InvalidDataException("No portable FCPXML clip events to export.");
+        if (count == 0) throw new InvalidDataException("No portable FCPXML clip events to export. " +
+            string.Join(" ", warnings.ToList()));
         gap.SetAttributeValue("duration", Time(end));
         var document = new XElement("fcpxml", new XAttribute("version", "1.10"), resources,
             new XElement("event", new XAttribute("name", "CrypticVideo"),
