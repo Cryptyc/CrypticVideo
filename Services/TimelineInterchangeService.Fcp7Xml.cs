@@ -211,6 +211,15 @@ internal static partial class TimelineInterchangeService
     public static ImportPlan ParseFcp7Xml(string xml, string? baseDirectory,
         SequenceSettings fallback)
     {
+        var plans = ParseFcp7Compositions(xml, baseDirectory, fallback);
+        if (plans.Count > 1)
+            plans[0].Warnings.Add($"FCP7 XML contains {plans.Count} compositions; this single-plan caller selected only the first.");
+        return plans[0];
+    }
+
+    public static IReadOnlyList<ImportPlan> ParseFcp7Compositions(string xml, string? baseDirectory,
+        SequenceSettings fallback)
+    {
         if (Encoding.UTF8.GetByteCount(xml) > MaxImportBytes)
             throw new InvalidDataException("XML timeline is larger than 64 MB.");
         XDocument document;
@@ -236,9 +245,31 @@ internal static partial class TimelineInterchangeService
             version is < 1 or > 5)
             throw new InvalidDataException(
                 "Expected Final Cut Pro 7 xmeml version 1–5, not FCPXML or another XML format.");
-        var sequence = document.Root.Element("sequence") ??
-            document.Root.Descendants("sequence").FirstOrDefault() ??
-            throw new InvalidDataException("FCP7 XML contains no sequence.");
+        // Nested clip definitions are not independent compositions. Import
+        // top-level sequences (including project/bin children) in document order.
+        var sequences = document.Root.Descendants("sequence")
+            .Where(s => !s.Ancestors("sequence").Any() && s.Element("media") is not null)
+            .Take(129).ToArray();
+        if (sequences.Length == 0 || sequences.Length > 128)
+            throw new InvalidDataException("FCP7 XML must contain between 1 and 128 readable top-level sequences.");
+        if (document.Descendants("clipitem").Take(100001).Count() > 100000)
+            throw new InvalidDataException("FCP7 XML contains more than 100,000 clip events across compositions.");
+        var filesById = document.Descendants("file")
+            .Where(f => f.Attribute("id") is not null && f.Element("pathurl") is not null)
+            .GroupBy(f => (string)f.Attribute("id")!, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g =>
+            {
+                var first = g.First();
+                if (g.Any(f => !string.Equals(XmlText(first, "pathurl"), XmlText(f, "pathurl"), StringComparison.Ordinal)))
+                    throw new InvalidDataException("Conflicting FCP7 XML file definitions for " + g.Key);
+                return first;
+            }, StringComparer.Ordinal);
+        return sequences.Select(sequence => ParseFcp7Composition(sequence, filesById, baseDirectory, fallback)).ToArray();
+    }
+
+    private static ImportPlan ParseFcp7Composition(XElement sequence,
+        IReadOnlyDictionary<string, XElement> filesById, string? baseDirectory, SequenceSettings fallback)
+    {
         var settingsNode = sequence.Element("rate");
         var baseRate = ParseXmlInt(settingsNode, "timebase", fallback.FrameRate.TimecodeBase);
         var ntsc = string.Equals(XmlText(settingsNode, "ntsc"), "TRUE",
@@ -250,11 +281,6 @@ internal static partial class TimelineInterchangeService
         var properties = video?.Element("format")?.Element("samplecharacteristics");
         var root = new StackPlan { Name = XmlText(sequence, "name") };
         var warnings = new List<string>();
-        var filesById = document.Descendants("file")
-            .Where(f => f.Attribute("id") is not null && f.Element("pathurl") is not null)
-            .GroupBy(f => (string)f.Attribute("id")!, StringComparer.Ordinal)
-            .ToDictionary(g => g.Key, g => g.First(),
-                StringComparer.Ordinal);
         var dropped = 0;
         var unlinked = 0;
         var unsupported = 0;

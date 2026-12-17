@@ -204,7 +204,7 @@ public partial class MainWindow
                 {
                     ".otio" or ".aaf" => TimelineInterchangeService.ParseOtioCompositions(content, directory,
                         preserveAafOffline: extension == ".aaf", sourceDocument: sourceDocument),
-                    ".xml" or ".xmeml" => new[] { TimelineInterchangeService.ParseFcp7Xml(content, directory, fallback) },
+                    ".xml" or ".xmeml" => TimelineInterchangeService.ParseFcp7Compositions(content, directory, fallback),
                     ".fcpxml" => new[] { TimelineInterchangeService.ParseFcpxml(content, directory, fallback) },
                     ".edl" => new[] { TimelineInterchangeService.ParseEdl(content, directory, fallback) },
                     _ => throw new InvalidDataException("Unsupported timeline format.")

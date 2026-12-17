@@ -1095,10 +1095,21 @@ internal static partial class TimelineInterchangeService
         {
             if (clip["media_references"] is JsonObject references)
             {
-                var key = Text(clip, "active_media_reference_key");
-                if (key.Length == 0) key = "DEFAULT_MEDIA";
-                return references[key] as JsonObject ??
-                    references.Select(p => p.Value).OfType<JsonObject>().FirstOrDefault();
+                // Explicit identity is authoritative, including when it is
+                // malformed. Never substitute a proxy or another recording.
+                if (clip.ContainsKey("active_media_reference_key"))
+                {
+                    var key = Text(clip, "active_media_reference_key");
+                    if (key.Length == 0 || references[key] is not JsonObject selected)
+                        throw new InvalidDataException("OTIO clip '" + Name(clip, "Unnamed") +
+                            "' has an invalid active media reference key.");
+                    return selected;
+                }
+                if (references["DEFAULT_MEDIA"] is JsonObject standard) return standard;
+                if (references.Count == 1 && references.First().Value is JsonObject only) return only;
+                if (references.Count == 0) return null;
+                throw new InvalidDataException("OTIO clip '" + Name(clip, "Unnamed") +
+                    "' has multiple media references but no unambiguous active reference.");
             }
             return clip["media_reference"] as JsonObject;
         }
@@ -1323,6 +1334,8 @@ internal static partial class TimelineInterchangeService
         private readonly Dictionary<StackPlan, EditorSequence> _byStack = new(ReferenceEqualityComparer.Instance);
         public List<EditorSequence> Created { get; } = new();
         private readonly Dictionary<string, double> _sequenceDurations = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, bool> _sequenceAudio = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, MediaAsset> _assetsById;
         public Warnings Warnings { get; } = new();
 
         public SequenceBuilder(EditorProject project, IReadOnlyDictionary<string, MediaAsset> media,
@@ -1331,6 +1344,8 @@ internal static partial class TimelineInterchangeService
             _project = project;
             _media = media;
             _settings = settings;
+            _assetsById = media.Values.GroupBy(a => a.Id, StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
         }
 
         private SequenceFrameRate Rate => _settings.FrameRate;
@@ -1377,6 +1392,20 @@ internal static partial class TimelineInterchangeService
                         ordered[index].Kind == TimelineTrackKind.Audio, hasAudioClips);
             LinkPairs(sequence);
             _sequenceDurations.Add(sequence.Id, sequence.DurationSeconds);
+            // Match the renderer's stream capability test, including audio
+            // supplied by a nested child or by an unlinked picture clip.
+            // Mute state does not remove the underlying audio stream.
+            var linkedAudio = sequence.Clips.Where(c => c.IsAudio && !string.IsNullOrEmpty(c.LinkGroupId))
+                .Select(c => c.LinkGroupId).ToHashSet(StringComparer.Ordinal);
+            _sequenceAudio.Add(sequence.Id, sequence.Clips.Any(c =>
+            {
+                if (!c.IsAudio && !string.IsNullOrEmpty(c.LinkGroupId) && linkedAudio.Contains(c.LinkGroupId))
+                    return false;
+                if (!string.IsNullOrEmpty(c.SourceSequenceId))
+                    return _sequenceAudio.TryGetValue(c.SourceSequenceId, out var childAudio) && childAudio;
+                return (c.IsAudio || !c.SuppressEmbeddedAudio) &&
+                    _assetsById.TryGetValue(c.MediaId, out var asset) && asset.HasAudio;
+            }));
 
             foreach (var (time, markerName) in stack.Markers.Take(10000))
             {
@@ -1411,6 +1440,11 @@ internal static partial class TimelineInterchangeService
             {
                 var nested = Build(item.Nested, SequenceName(
                     item.Nested.Name.Length > 0 ? item.Nested.Name : item.Name, "Nested sequence"));
+                if (audioTrack && !_sequenceAudio[nested.Id])
+                {
+                    Warnings.Add("{0} nested audio edit(s) referenced silent sequences and were left as gaps.");
+                    return;
+                }
                 var sourceStart = Math.Max(0, item.SourceStart);
                 if (!_sequenceDurations.TryGetValue(nested.Id, out var childDuration) ||
                     childDuration <= 0 || sourceStart + duration > childDuration + .05)
