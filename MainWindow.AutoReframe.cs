@@ -44,12 +44,12 @@ public partial class MainWindow
         return button;
     }
 
-    private async Task AutoReframeSelectedClipAsync()
+    private async Task AutoReframeSelectedClipAsync(bool automaticSubject = false)
     {
         var clip = SelectedClip();
         if (clip is null || clip.IsAudio || clip.IsAdjustmentLayer || _reframeCancellation is not null) return;
         if (clip.TimeRemap.Enabled || clip.MulticamGroupId.Length > 0 || clip.SourceSequenceId is not null ||
-            clip.Duration <= 0 || clip.Duration > 14400)
+            !double.IsFinite(clip.Duration) || clip.Duration <= 0 || clip.Duration > 14400)
         { SetStatus("Reframe requires an ordinary, forward-playing video clip of up to four hours."); return; }
         if (_project.LockedTracks[clip.TrackIndex])
         {
@@ -91,6 +91,8 @@ public partial class MainWindow
         var previousKeys = clip.Keyframes.ToArray();
         var previousEffects = clip.GetEffects();
         var previousFit = clip.Fit;
+        var previousStart = clip.Start;
+        var previousMasks = clip.Masks.ToArray();
         var previousX = clip.PositionX;
         var previousY = clip.PositionY;
         var trackIndex = clip.TrackIndex;
@@ -98,7 +100,7 @@ public partial class MainWindow
         var clipId = clip.Id;
         var sourceIn = clip.SourceIn;
         var duration = clip.Duration;
-        var subject = SelectedMask(clip);
+        var subject = automaticSubject ? null : SelectedMask(clip);
         var from = ClipRelativeTime(clip);
         using var cancellation = new CancellationTokenSource();
         _reframeCancellation = cancellation;
@@ -116,20 +118,33 @@ public partial class MainWindow
             else
             {
                 var anchor = subject is null ? (X: .5, Y: .5) : SubjectCentre(subject, from);
-                SetStatus($"Auto-reframe: tracking {(subject?.Name ?? "the frame centre")} " +
+                var label = subject?.Name ?? "the frame centre";
+                if (automaticSubject)
+                {
+                    var model = SubjectModelPreferences.Load() ?? await PickSubjectModelAsync(cancellation.Token);
+                    if (model is null) return;
+                    var sampleTime = Math.Clamp(from, 0, Math.Max(0, duration - 1 / originSettings.FrameRate.Value));
+                    SetStatus("Auto-reframe: detecting foreground subject using local ONNX model…");
+                    var contour = await SubjectIsolationService.IsolateAsync(asset.FilePath,
+                        sourceIn + sampleTime, model, cancellation.Token);
+                    anchor = AutomaticReframePlanning.Anchor(contour);
+                    from = sampleTime;
+                    label = "the detected foreground subject";
+                }
+                SetStatus($"Auto-reframe: tracking {label} " +
                     "through the clip…");
                 var points = await TrackWholeClipAsync(asset.FilePath, sourceIn, duration,
                     from, anchor, cancellation.Token);
                 var probe = new ClipMask("reframe", Track: points);
                 subjectAt = time => probe.CenterAt(time);
-                source = subject?.Name ?? "the frame centre";
+                source = label;
             }
 
             cancellation.Token.ThrowIfCancellationRequested();
             if (_closing || _loadingProject || !ReferenceEquals(originProject, _project) ||
                 _project.ActiveSequenceId != originSequence || !Equals(_project.SequenceSettings, originSettings) ||
                 !_project.Media.Contains(asset) || !stamp.Value.Matches(asset.FilePath) ||
-                clip.MediaId != asset.Id || clip.TrackIndex != trackIndex || clip.TimeRemap.Enabled ||
+                clip.MediaId != asset.Id || clip.Start != previousStart || !clip.Masks.SequenceEqual(previousMasks) || clip.TrackIndex != trackIndex || clip.TimeRemap.Enabled ||
                 clip.MulticamGroupId.Length > 0 || clip.Fit != previousFit || clip.PositionX != previousX ||
                 clip.PositionY != previousY || !clip.Keyframes.SequenceEqual(previousKeys) ||
                 clip.GetEffects().Zoom != previousEffects.Zoom || clip.GetEffects().RotationDegrees != previousEffects.RotationDegrees ||
@@ -141,10 +156,15 @@ public partial class MainWindow
                 return;
             }
 
+            var prepared = clip.Copy(clip.Start, clip.Duration, clip.SourceIn);
+            var keys = WriteReframeKeys(prepared, subjectAt, sourceWidth * fillScale,
+                sourceHeight * fillScale, spaceWidth, spaceHeight, _project.FrameRate);
             BeginEdit();
             clip.Fit = CanvasFit.Fill;
-            var keys = WriteReframeKeys(clip, subjectAt, sourceWidth * fillScale,
-                sourceHeight * fillScale, spaceWidth, spaceHeight, _project.FrameRate);
+            clip.PositionX = prepared.PositionX;
+            clip.PositionY = prepared.PositionY;
+            clip.Keyframes.Clear();
+            clip.Keyframes.AddRange(prepared.Keyframes);
             CommitEdit();
             QueueEffectRefresh(clip);
             SetStatus($"Reframed {clip.Name} on {source} with {keys} position keys" +
