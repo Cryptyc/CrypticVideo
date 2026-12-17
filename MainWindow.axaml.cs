@@ -13,6 +13,7 @@ using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using Avalonia.Platform.Storage;
 using CrypticVideo.Models;
 using CrypticVideo.Controls;
@@ -619,6 +620,7 @@ public partial class MainWindow : Window
             RefreshRecoveryJournal();
             DiagnosticsLog.Write("Project saved: " + path);
             UpdateProjectTitle();
+            RememberRecentProject(path!);
             SetStatus($"Project saved: {path}");
             return true;
         }
@@ -640,8 +642,7 @@ public partial class MainWindow : Window
             FileTypeFilter = new[] { ProjectPickerType() }
         });
         var path = files.FirstOrDefault()?.TryGetLocalPath();
-        if (path is null || !await ConfirmReplaceProjectAsync()) return;
-        await OpenProjectPathAsync(path);
+        if (path is not null) await OpenProjectWithConfirmationAsync(path);
     }
 
     private async void NewProject_Click(object? sender, RoutedEventArgs e)
@@ -708,6 +709,8 @@ public partial class MainWindow : Window
 
     private async Task OpenProjectPathAsync(string path)
     {
+        var replacingProject = _project;
+        var replacingRevision = _documentRevision;
         try
         {
             var readPath = path;
@@ -748,6 +751,11 @@ public partial class MainWindow : Window
                 await _saveGate.WaitAsync();
                 try
                 {
+                    if (!ReferenceEquals(replacingProject, _project) || replacingRevision != _documentRevision || _pendingEdit is not null)
+                    {
+                        SetStatus("Project changed while opening; retry Open after finishing the edit.");
+                        return;
+                    }
                     if (_dirty) RemoveAutosave(_projectPath); // Explicit discard only.
                     ApplyProject(loaded, path, data.MediaInspectorSwapped,
                         data.LeftDockWidth, data.RightDockWidth, recovered);
@@ -757,6 +765,7 @@ public partial class MainWindow : Window
             }
             finally { _importGate.Release(); }
 
+            RememberRecentProject(path);
             var repaired = await ReportLoadRepairsAsync(data, readPath);
             var missing = loaded.Media.Where(m => m.IsMissing).ToArray();
             if (missing.Length > 0)
@@ -1511,6 +1520,8 @@ public partial class MainWindow : Window
             MinHeight = 280, Background = EditorTheme.Canvas,
             Content = _panels[key]
         };
+        floating.AddHandler(InputElement.KeyDownEvent, MainWindow_FrameStepKeyDown, RoutingStrategies.Tunnel);
+        floating.KeyDown += MainWindow_KeyDown;
         _floating[key] = floating;
         floating.Closed += (_, _) =>
         {
@@ -1952,7 +1963,12 @@ public partial class MainWindow : Window
         if (_viewerTimecode is not null) _viewerTimecode.Text = tc;
     }
 
-    private void SetStatus(string message) => StatusText.Text = message;
+    private void SetStatus(string message)
+    {
+        StatusText.Text = message;
+        ToolTip.SetTip(StatusText, message);
+        _editorActivity.Add(message, DateTimeOffset.Now);
+    }
 
     /// <summary>
     /// A UI action failed but the editor kept running (see UiErrorGuard).
@@ -3205,7 +3221,7 @@ public partial class MainWindow : Window
         // The multi-lane dope sheet owns arrow-key keyframe nudging while
         // focused. Do not intercept it in the editor's tunnelling frame-step
         // handler before the focused control receives its key event.
-        if (e.Source is KeyframeDopeSheet) return;
+        if (IsLocalKeyboardTarget(e.Source, includeKeyframes: true)) return;
         // Respect user-remapped shortcuts, including disabled/default-changed
         // arrow gestures. Never steal cursor movement from editable controls.
         var command = EditingShortcuts.Match(_editingShortcuts, e.Key, e.KeyModifiers);
@@ -3216,8 +3232,7 @@ public partial class MainWindow : Window
             "NudgeLeft" or "NudgeRight" or
             "MoveTrackUp" or "MoveTrackDown" or
             "PreviousKeyframe" or "NextKeyframe")) return;
-        if (e.Source is TextBox or ComboBox or Slider or NumericUpDown)
-            return;
+
         if (command is "StepBack" or "StepForward")
             StepFrame(command == "StepForward" ? 1 : -1);
         else DispatchKeyboardWorkflow(command);
@@ -3228,10 +3243,11 @@ public partial class MainWindow : Window
     {
         // Text editors keep their character/navigation keys. Application-level
         // save/open/delivery shortcuts remain accessible while editing text.
-        var editingText = e.Source is TextBox or ComboBox or Slider or NumericUpDown;
+        if (e.Handled || _closing) return;
+        var editingText = IsLocalKeyboardTarget(e.Source, includeKeyframes: true);
         var command = EditingShortcuts.Match(_editingShortcuts, e.Key, e.KeyModifiers);
         if (command is null || command.StartsWith("TrimMonitor", StringComparison.Ordinal)) return;
-        if (editingText && command is not ("Save" or "SaveAs" or "Open" or "New" or "Export"))
+        if (editingText && !ProfessionalUsability.IsGlobalCommand(command))
             return;
         DispatchShortcut(command, new RoutedEventArgs());
         e.Handled = true;

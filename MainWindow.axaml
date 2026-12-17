@@ -17,6 +17,7 @@
             <MenuItem Header="File">
               <MenuItem Header="New Project" Click="NewProject_Click"/>
               <MenuItem Header="Open Project…" Click="OpenProject_Click"/>
+              <MenuItem Header="Recent projects…" Click="RecentProjects_Click"/>
               <MenuItem Header="New From Template…" Click="NewFromTemplate_Click"/>
               <Separator/>
               <MenuItem Header="Save Project" Click="SaveProject_Click"/>
@@ -125,6 +126,9 @@
               <MenuItem Header="Preferences…" Click="Options_Click"/>
               <MenuItem Header="Keyboard shortcuts…" Click="Shortcuts_Click"/>
               <MenuItem Header="Workspace layouts…" Click="WorkspaceLayouts_Click"/>
+              <MenuItem Header="Command palette…" Click="CommandPalette_Click"/>
+              <MenuItem Header="Find sequence…" Click="FindSequence_Click"/>
+              <MenuItem Header="Activity &amp; preview status…" Click="ActivityStatus_Click"/>
               <Separator/>
               <MenuItem Header="Global Resource Jobs…" Click="ResourceMonitor_Click"/>
                <MenuItem Header="GPU Rendering Diagnostics &amp; Benchmarks…" Click="RendererDiagnostics_Click"/>
@@ -142,7 +146,7 @@
         </StackPanel>
         <TextBlock x:Name="ProjectTitleLabel" Grid.Column="1" Text="Untitled Project" Foreground="#C0CEE2" FontSize="13" VerticalAlignment="Center" HorizontalAlignment="Center"/>
         <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-          <Border Background="#253A33" CornerRadius="5" Padding="9,4"><TextBlock Text="●  FFMPEG PREVIEW" Foreground="#73CCA6" FontSize="10" FontWeight="Bold"/></Border>
+          <Border Background="#253A33" CornerRadius="5" Padding="9,4"><TextBlock Text="PREVIEW" Foreground="#73CCA6" FontSize="10" FontWeight="Bold"/></Border>
           <Button Content="Save" Click="SaveProject_Click"/>
           <Button Content="Import Media" Classes="accent" Click="Import_Click"/>
           <Button Content="Deliver  ↗" Click="Export_Click"/>
@@ -294,9 +298,10 @@
 
     <!-- Status -->
     <Border Grid.Row="5" Background="#192331" BorderBrush="#465C78" BorderThickness="0,1,0,0">
-      <Grid ColumnDefinitions="*,Auto" Margin="12,0">
-        <TextBlock x:Name="StatusText" Text="Ready  •  File → Open/Save Project, or drag media from Explorer into the Media Bin." Foreground="#C0CEE2" FontSize="11" VerticalAlignment="Center"/>
-        <TextBlock Grid.Column="1" Text="CRYPTICVIDEO  0.25.0  •  WINDOWS" FontSize="10" Foreground="#C0CEE2" VerticalAlignment="Center"/>
+      <Grid ColumnDefinitions="*,Auto,Auto" Margin="12,0">
+        <TextBlock x:Name="StatusText" TextTrimming="CharacterEllipsis" Text="Ready  •  File → Open/Save Project, or drag media from Explorer into the Media Bin." Foreground="#C0CEE2" FontSize="11" VerticalAlignment="Center"/>
+        <Button Grid.Column="1" Content="Activity…" Classes="ghost" Padding="8,2" Click="ActivityStatus_Click" ToolTip.Tip="Recent messages and current preview/cache status"/>
+        <TextBlock Grid.Column="2" Text="CRYPTICVIDEO  0.25.0  •  WINDOWS" FontSize="10" Foreground="#C0CEE2" VerticalAlignment="Center"/>
       </Grid>
     </Border>
   </Grid>

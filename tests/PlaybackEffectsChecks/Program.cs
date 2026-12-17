@@ -20,7 +20,11 @@ if (NativeExportWorker.IsMode(args))
     return;
 }
 
-if (args.Length == 0) CrypticVideo.Tests.MotionCompositionChecks.Contracts();
+if (args.Length == 0)
+{
+    CrypticVideo.Tests.ProfessionalUsabilityChecks.Contracts();
+    CrypticVideo.Tests.MotionCompositionChecks.Contracts();
+}
 if (args.Length > 0 && args[0] == "--motion-graphics-smoke")
 {
     try

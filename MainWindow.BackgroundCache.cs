@@ -297,10 +297,12 @@ public partial class MainWindow
         if (_renderCacheButton is null) return;
         if (!_renderCache.Enabled)
         {
+            ToolTip.SetTip(_renderCacheButton, "Preview cache disabled. Click to enable background rendering.");
             _renderCacheButton.Content = "Cache: Off";
             return;
         }
         var manual = _renderCache.ManualStatus;
+        ToolTip.SetTip(_renderCacheButton, CurrentCacheSummary() + "\nClick to toggle caching; Activity shows more details.");
         if (manual.Total > 0)
         {
             _renderCacheButton.Content = $"Pre-render: {manual.Ready}/{manual.Total}" +

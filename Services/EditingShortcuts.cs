@@ -10,6 +10,7 @@ internal static class EditingShortcuts
     internal sealed record Command(string Id, string Label, string Default);
     internal static readonly IReadOnlyList<Command> Commands = new[]
     {
+        new Command("CommandPalette", "Open command palette", "Ctrl+Shift+P"),
         new Command("Save", "Save project", "Ctrl+S"),
         new Command("SaveAs", "Save project as", "Ctrl+Shift+S"),
         new Command("Open", "Open project", "Ctrl+O"),

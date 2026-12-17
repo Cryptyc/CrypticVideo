@@ -258,9 +258,11 @@ public partial class MainWindow
                 var preset = CaptureWorkspaceLayout(label);
                 var existing = presets.FindIndex(p =>
                     string.Equals(p.Name, label, StringComparison.OrdinalIgnoreCase));
-                if (existing >= 0) presets[existing] = preset;
-                else presets.Add(preset);
-                WorkspaceLayouts.Save(presets);
+                var updated = presets.ToList();
+                if (existing >= 0) updated[existing] = preset;
+                else updated.Add(preset);
+                WorkspaceLayouts.Save(updated);
+                presets = updated;
                 Refresh();
                 items.SelectedIndex = existing >= 0 ? existing : presets.Count - 1;
                 feedback.Text = $"Saved layout: {label}.";
@@ -279,8 +281,9 @@ public partial class MainWindow
         {
             var index = items.SelectedIndex;
             if (index < 0 || index >= presets.Count) return;
-            presets.RemoveAt(index);
-            try { WorkspaceLayouts.Save(presets); Refresh(); }
+            var updated = presets.ToList();
+            updated.RemoveAt(index);
+            try { WorkspaceLayouts.Save(updated); presets = updated; Refresh(); }
             catch (Exception ex) { feedback.Text = ex.Message; }
         };
         var reset = new Button { Content = "Standard layout" };
@@ -302,6 +305,7 @@ public partial class MainWindow
         if (DispatchKeyboardWorkflow(command)) return;
         switch (command)
         {
+            case "CommandPalette": CommandPalette_Click(null, e); break;
             case "Save": SaveProject_Click(null, e); break;
             case "SaveAs": SaveAsProject_Click(null, e); break;
             case "Open": OpenProject_Click(null, e); break;
