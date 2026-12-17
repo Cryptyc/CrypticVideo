@@ -82,6 +82,7 @@ internal static class NativeMotionResidentPlan
     {
         var result = media.ToList();
         var known = media.Select(m => m.FilePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        Span<byte> header = stackalloc byte[24];
         foreach (var leaf in scene.Clips.Where(c => c.NestedSequence?.TransparentComposition == true)
             .SelectMany(c => c.NestedSequence!.Clips))
         {
@@ -89,7 +90,6 @@ internal static class NativeMotionResidentPlan
             if (!GpuCompositePlan.SupportsHdrStill(leaf))
                 throw new NotSupportedException("Resident motion artwork is not an 8-bit PNG.");
             using var file = File.OpenRead(leaf.SourcePath);
-            Span<byte> header = stackalloc byte[24];
             file.ReadExactly(header);
             var width = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(header[16..20]);
             var height = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(header[20..24]);
