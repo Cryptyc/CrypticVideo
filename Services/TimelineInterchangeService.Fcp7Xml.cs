@@ -252,8 +252,8 @@ internal static partial class TimelineInterchangeService
             .Take(129).ToArray();
         if (sequences.Length == 0 || sequences.Length > 128)
             throw new InvalidDataException("FCP7 XML must contain between 1 and 128 readable top-level sequences.");
-        if (document.Descendants("clipitem").Take(100001).Count() > 100000)
-            throw new InvalidDataException("FCP7 XML contains more than 100,000 clip events across compositions.");
+        if (document.Descendants().Where(e => e.Name.LocalName is "clipitem" or "transitionitem").Take(100001).Count() > 100000)
+            throw new InvalidDataException("FCP7 XML contains more than 100,000 clip/transition events across compositions.");
         var filesById = document.Descendants("file")
             .Where(f => f.Attribute("id") is not null && f.Element("pathurl") is not null)
             .GroupBy(f => (string)f.Attribute("id")!, StringComparer.Ordinal)
@@ -358,16 +358,7 @@ internal static partial class TimelineInterchangeService
                         child.Elements("filter").Any())
                         unsupported++;
                     var sourceIn = ParseXmlLong(child, "in", 0);
-                    var sourceOut = ParseXmlLong(child, "out",
-                        sourceIn + endFrame - startFrame);
                     var frames = endFrame - startFrame;
-                    if (sourceIn < 0 || sourceOut < 0 ||
-                        sourceIn > 24L * 3600 * 60 ||
-                        sourceOut > 24L * 3600 * 60)
-                    {
-                        dropped++;
-                        continue;
-                    }
                     // Source in/out use the clipitem timebase, not necessarily
                     // the record timebase (e.g. 50 fps source in a 25 fps edit).
                     var sourceRateNode = child.Element("rate") ?? file?.Element("rate");
@@ -375,6 +366,17 @@ internal static partial class TimelineInterchangeService
                     var sourceNtsc = string.Equals(XmlText(sourceRateNode, "ntsc"), "TRUE", StringComparison.OrdinalIgnoreCase);
                     var sourceRate = sourceRateNode is null ? rate :
                         SequenceFrameRate.Nearest(sourceNtsc ? sourceBase * 1000.0 / 1001.0 : sourceBase) ?? rate;
+                    // Infer a unity-speed source out in SOURCE frames only
+                    // when it is absent, never when explicitly malformed.
+                    var sourceOut = child.Element("out") is null
+                        ? sourceIn + SequenceTimecode.FrameAt(frames / rate.Value, sourceRate)
+                        : ParseXmlLong(child, "out", -1);
+                    if (sourceIn < 0 || sourceOut < 0 ||
+                        sourceIn > 24L * 3600 * 60 || sourceOut > 24L * 3600 * 60)
+                    {
+                        dropped++;
+                        continue;
+                    }
                     var speed = ((sourceOut - sourceIn) / sourceRate.Value) / (frames / rate.Value);
                     var freeze = Math.Abs(speed) < 1e-9;
                     // The shared builder's reverse contract expects the
@@ -390,13 +392,24 @@ internal static partial class TimelineInterchangeService
                         // frame of the file, never from its start timecode.
                         AvailableStart: 0, AvailableDuration: null));
                 }
+                // Sort once, then locate each transition's incoming edit
+                // with a binary search. Do not rescan the complete track.
+                var byStart = plan.Items.Select((item, index) =>
+                    (Frame: SequenceTimecode.FrameAt(item.Start, rate), Index: index))
+                    .OrderBy(p => p.Frame).ThenBy(p => p.Index).ToArray();
                 foreach (var (start, end, kind) in transitions)
                 {
-                    var incoming = plan.Items.FindIndex(item =>
-                        Math.Abs(item.Start - start / rate.Value) <= 1 / rate.Value ||
-                        item.Start > start / rate.Value &&
-                        item.Start < end / rate.Value + 1 / rate.Value);
-                    if (incoming < 0) { unknownTransitions++; continue; }
+                    int lo = 0, hi = byStart.Length;
+                    long minimum = Math.Max(0, start - 1);
+                    while (lo < hi)
+                    {
+                        int mid = lo + (hi - lo) / 2;
+                        if (byStart[mid].Frame < minimum) lo = mid + 1;
+                        else hi = mid;
+                    }
+                    if (lo >= byStart.Length || byStart[lo].Frame > end)
+                    { unknownTransitions++; continue; }
+                    var incoming = byStart[lo].Index;
                     var clip = plan.Items[incoming];
                     var fade = Math.Min(clip.Duration, (end - start) / rate.Value);
                     var dissolve = kind.Contains("Dissolve",

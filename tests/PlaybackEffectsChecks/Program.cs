@@ -6409,6 +6409,10 @@ Check("FCP7 collections retain all top-level compositions and shared file defini
     Expect(items[0].MediaPath == items[1].MediaPath && items[1].Start == 2 &&
         items[1].Duration == 2 && items[1].SourceStart == 1 && items[1].Speed == 1,
         "FCP7 collection lost shared source definition or mixed-rate timing");
+    var inferred = TimelineInterchangeService.ParseFcp7Compositions(xml.Replace("<out>75</out>", ""),
+        Path.GetTempPath(), SequenceSettings.Default)[1].Root.Video.Single().Items.Single();
+    Expect(inferred.SourceStart == 1 && inferred.Duration == 2 && inferred.Speed == 1,
+        "Missing source-out was inferred in record frames instead of source frames");
     var one = TimelineInterchangeService.ParseFcp7Xml(xml, Path.GetTempPath(), SequenceSettings.Default);
     Expect(one.Warnings.Any(w => w.Contains("2 compositions")), "Single-plan API silently dropped compositions");
     bool conflict = false;
