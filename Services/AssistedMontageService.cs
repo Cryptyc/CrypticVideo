@@ -92,10 +92,15 @@ internal static class AssistedMontageService
                 });
             position += shot.FrameCount;
         }
+        return Publish(project, sequence);
+    }
+
+    internal static EditorSequence Publish(EditorProject project, EditorSequence sequence)
+    {
         ProjectFileService.ValidateInterchangeCounts(project.Sequences.Count + 1, project.Media.Count,
             project.Sequences.Sum(s => (long)s.Clips.Count) + sequence.Clips.Count);
         // Admission on a detached model, so no collection observer sees a failed sequence.
-        var prospective = new EditorProject();
+        var prospective = new EditorProject { ProjectName = project.ProjectName, ColourSettings = project.ColourSettings };
         prospective.Sequences.Clear();
         foreach (var asset in project.Media) prospective.Media.Add(asset);
         foreach (var existing in project.Sequences) prospective.Sequences.Add(existing);
