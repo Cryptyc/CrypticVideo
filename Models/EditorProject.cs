@@ -413,7 +413,7 @@ public sealed record MixerBusSettings(
          double.IsFinite(bus.EqHighDb) && bus.EqHighDb is >= -15 and <= 15 &&
          double.IsFinite(bus.ThresholdDb) && bus.ThresholdDb is >= -48 and <= 0 &&
          double.IsFinite(bus.Ratio) && bus.Ratio is >= 1 and <= 10 &&
-         bus.OutputBusId is { Length: > 0 and <= 128 } && Enum.IsDefined(bus.MasterSpeaker) && bus.MasterSpeaker != MixerSpeakerPosition.Source51 && SurroundPanSettings.Valid(bus.SurroundPan) && Vst3EffectRules.Valid(bus.Vst3Effects));
+         bus.OutputBusId is { Length: > 0 and <= 128 } && Enum.IsDefined(bus.MasterSpeaker) && SurroundPanSettings.Valid(bus.SurroundPan) && Vst3EffectRules.Valid(bus.Vst3Effects));
 }
 
 public sealed record CustomMixerBus(string Id, string Name, MixerBusSettings Settings);

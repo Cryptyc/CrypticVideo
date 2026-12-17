@@ -3,7 +3,7 @@ using CrypticVideo.Models;
 
 namespace CrypticVideo.Services;
 
-/// <summary>Bounded stereo routing DAG with independent sends and topologically ordered submixes.</summary>
+/// <summary>Bounded stereo/5.1 routing DAG with independent sends and topologically ordered submixes.</summary>
 internal static class AudioRoutingGraph
 {
     internal static bool ActiveHere(RenderSequence sequence) =>
@@ -123,13 +123,17 @@ internal static class AudioRoutingGraph
         var tapping = sequence.RoutingTap is not null || sequence.RoutingTrackTap.HasValue;
         bool wetTap = sequence.RoutingTap is { } tapId && sequence.RoutingTapPostFader &&
             sequence.PreparedBusTracks?.ContainsKey(tapId) == true;
-        void Deliver(string destination, string signal, MixerSpeakerPosition speaker, string label, SurroundPanSettings? pan)
+        var bed = surround ? NativeSurroundRouting.BedBuses(sequence) : new HashSet<string>();
+        bool BedDestination(string destination) => surround && (destination == "Master" || bed.Contains(destination));
+        void Deliver(string destination, string signal, MixerSpeakerPosition speaker, string label, SurroundPanSettings? pan, bool native)
         {
-            if (surround && !tapping && destination == "Master")
+            if (BedDestination(destination) && !native)
             {
-                output.Append(signal + SpeakerFilter(speaker, pan) + label + ";");
+                output.Append(signal + SpeakerFilter(speaker == MixerSpeakerPosition.Source51 ? MixerSpeakerPosition.FrontStereo : speaker, pan) + label + ";");
                 signal = label;
             }
+            if (native && !BedDestination(destination))
+                throw new InvalidOperationException("Native bed routed into a stereo destination.");
             destinations[destination].Add(signal);
         }
         string SplitSends(int track, string signal, bool pre)
@@ -145,7 +149,8 @@ internal static class AudioRoutingGraph
             {
                 var label = $"[routeSend{track}_{(pre ? 0 : 1)}_{i}]";
                 output.Append($"[{prefix}{track}_{i}]" + Gain(sends[i].GainDb) + label + ";");
-                destinations[sends[i].DestinationId].Add(label);
+                Deliver(sends[i].DestinationId, label, Route(track).MasterSpeaker, label.Insert(label.Length - 1, "Bed"), Route(track).SurroundPan,
+                    surround && NativeSurroundRouting.IsTrack(sequence, track));
             }
             return main;
         }
@@ -153,8 +158,7 @@ internal static class AudioRoutingGraph
         foreach (var (track, raw) in rawTracks.OrderBy(x => x.Key))
         {
             var route = Route(track);
-            var native = surround && NativeSurroundRouting.IsTrack(sequence, track) &&
-                (!tapping || sequence.RoutingTrackTap == track);
+            var native = surround && NativeSurroundRouting.IsTrack(sequence, track);
             var pre = $"[routePre{track}]";
             output.Append(raw + $"apad=pad_dur={seconds},atrim=duration={seconds},asetpts=PTS-STARTPTS," +
                 (native ? "aformat=channel_layouts=5.1" : ChannelFilter(route.ChannelMapping)) + "," +
@@ -193,7 +197,8 @@ internal static class AudioRoutingGraph
             if (sequence.RoutingTrackTap == track ||
                 wetTap && sequence.PreparedBusTracks![sequence.RoutingTap!] == track)
                 tap.Add(signal);
-            else Deliver(route.OutputId, signal, route.MasterSpeaker, $"[routeSpeakerTrack{track}]", route.SurroundPan);
+            else Deliver(route.OutputId, signal, route.MasterSpeaker, $"[routeSpeakerTrack{track}]", route.SurroundPan,
+                surround && NativeSurroundRouting.IsTrack(sequence, track));
         }
 
         var master = destinations["Master"];
@@ -228,7 +233,7 @@ internal static class AudioRoutingGraph
             else
             {
                 output.Append(AudioMixerFilterBuilder.TrackFilters(strip) + label + ";");
-                Deliver(bus.OutputBusId, label, bus.MasterSpeaker, $"[routeSpeakerBus{index}]", bus.SurroundPan);
+                Deliver(bus.OutputBusId, label, bus.MasterSpeaker, $"[routeSpeakerBus{index}]", bus.SurroundPan, bed.Contains(destination));
             }
         }
         if (!tapping) return master;

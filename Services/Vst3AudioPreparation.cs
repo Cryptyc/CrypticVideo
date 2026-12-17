@@ -152,7 +152,7 @@ internal static class Vst3AudioPreparation
                 prepareRestoration && HasStatefulRestoration(nested)))
             {
                 var prepared = await PrepareInnerAsync(nested, workspace,
-                    token, progress, prepareRestoration, false, recoverPreview, reportRecovery);
+                    token, progress, prepareRestoration, surround && NativeSurroundRouting.IsTrack(original, clip.TrackIndex), recoverPreview, reportRecovery);
                 clips.Add(clip with { NestedSequence = prepared });
             }
             else clips.Add(clip);
@@ -285,20 +285,21 @@ internal static class Vst3AudioPreparation
                 var chain = Vst3EffectRules.Active(settings.Vst3Effects);
                 if (settings.Mute || chain.Count == 0 || !AudioRoutingGraph.ConnectedBuses(source).Contains(id)) continue;
                 progress?.Report(new RenderProgress(0, "Preparing submix VST3 effects: " + bank.Name(id)));
+                var native = surround && NativeSurroundRouting.IsBus(source, id);
                 var dry = Temp("submix-dry");
                 var wet = Temp("submix-wet");
                 await MixToWavAsync(source with
                 {
                     RoutingTap = id, RoutingTapPostFader = false, RoutingTrackTap = null,
                     MasterAudio = NeutralMaster with { Buses = bank }
-                }, dry, token);
+                }, dry, token, native);
                 reportRecovery(await Vst3HostClient.ProcessWavAsync(dry, wet, chain, workspace,
-                    automationOrigin: source.AudioAutomationStart, source.DurationSeconds, token, recoverPreview: recoverPreview));
+                    automationOrigin: source.AudioAutomationStart, source.DurationSeconds, token, native ? 6 : 2, recoverPreview));
                 Vst3HostClient.SafeDelete(dry);
                 var index = strips.Length;
                 var solo = strips.Any(s => s.Solo);
                 strips = strips.Append(new AudioTrackSettings(Solo: solo, GainDb: settings.GainDb,
-                    Routing: new TrackAudioRouting(OutputBusId: settings.OutputBusId, MasterSpeaker: settings.MasterSpeaker,
+                    Routing: new TrackAudioRouting(OutputBusId: settings.OutputBusId, MasterSpeaker: native ? MixerSpeakerPosition.Source51 : settings.MasterSpeaker,
                         SurroundPan: settings.SurroundPan))).ToArray();
                 bank = bank.Set(id, settings with { Mute = true, Vst3Effects = null });
                 var wetTracks = (source.PreparedBusTracks ?? new Dictionary<string, int>())
@@ -306,7 +307,7 @@ internal static class Vst3AudioPreparation
                 wetTracks[id] = index;
                 source = source with
                 {
-                    Clips = source.Clips.Append(Stem(wet, index, 0, source.DurationSeconds)).ToArray(),
+                    Clips = source.Clips.Append(Stem(wet, index, 0, source.DurationSeconds) with { SourceAudioLayout = native ? "5.1" : "stereo" }).ToArray(),
                     AudioTracks = strips,
                     OriginalAudioStripCount = source.OriginalAudioStripCount ?? index,
                     PreparedBusTracks = wetTracks,

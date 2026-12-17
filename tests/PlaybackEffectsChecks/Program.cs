@@ -2694,6 +2694,27 @@ Check("six-channel VST3 delay preserves timing and bounded degraded recovery is 
     Expect(rejected, "oversized recovery gap accepted");
 });
 
+Check("native bed layout propagates through sends and nested submix buses", () =>
+{
+    var bank = new MixerBusBank().Set("Dialogue", new MixerBusSettings(OutputBusId: "Music"));
+    var strip = new AudioTrackSettings(Routing: new TrackAudioRouting(
+        OutputBusId: "Dialogue", MasterSpeaker: MixerSpeakerPosition.Source51,
+        SendEnabled: true, SendBusId: "Auxiliary"));
+    var clip = new RenderClip("native", "fixture.wav", 0, 0, 1, 0,
+        new ClipEffects(), true, true, "", Array.Empty<ClipKeyframe>(),
+        VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0, SourceAudioLayout: "5.1");
+    var child = new RenderSequence(new[] { clip }, 1, SequenceSettings.Default,
+        new[] { strip }, new MasterAudioSettings(LimiterEnabled: false, Buses: bank));
+    var beds = NativeSurroundRouting.BedBuses(child);
+    Expect(beds.SetEquals(new[] { "Dialogue", "Music", "Auxiliary" }), "native bed propagation failed");
+    var parent = child with { Clips = new[] { clip with { NestedSequence = child } } };
+    NativeSurroundRouting.Validate(parent);
+    var graph = TimelinePreviewGraph.AudioFilter(parent, true);
+    Expect(graph.Contains("BL-BL|BR-BR") && graph.Contains("routeBus"), "nested discrete routing missing");
+    Expect(AudioStemExportService.Plan(child, false, true, AudioDeliveryLayout.Surround51)
+        .Single(x => x.Bus == "Music").Channels == 6, "promoted bus stem lost channels");
+});
+
 Check("native 5.1 route preserves source layout and six-channel gain", () =>
 {
     var clip = new RenderClip("native", "fixture.wav", 0, 0, 1, 0,

@@ -267,7 +267,7 @@ internal sealed class MixerControls
                 (Bank.Set(destination(), Bank.Get(destination()) with { OutputBusId = id }).Ordered() is not null))
             .ToArray(), id => Bank.Name(id), () => Bank.Get(destination()).OutputBusId,
             id => _host.ChangeMasterMix(master => Edit(master, b => b with { OutputBusId = id }))));
-        panel.Children.Add(Choice("5.1 master speaker", () => Enum.GetValues<MixerSpeakerPosition>().Where(s => s != MixerSpeakerPosition.Source51).ToArray(),
+        panel.Children.Add(Choice("5.1 bus layout / speaker", Enum.GetValues<MixerSpeakerPosition>,
             s => s.ToString(), () => Bank.Get(destination()).MasterSpeaker,
             s => _host.ChangeMasterMix(master => Edit(master, b => b with { MasterSpeaker = s }))));
         var panPanel = new StackPanel { Spacing = 4 };

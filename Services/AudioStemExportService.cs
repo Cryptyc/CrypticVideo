@@ -35,7 +35,7 @@ internal static class AudioStemExportService
             {
                 var name = bank.Name(id);
                 result.Add(new($"bus-{++i:00}-{SafeName(name)}.wav", "submix",
-                    id, name, 2, Bus: id));
+                    id, name, layout == AudioDeliveryLayout.Surround51 && NativeSurroundRouting.IsBus(sequence, id) ? 6 : 2, Bus: id));
             }
         }
         return result;
