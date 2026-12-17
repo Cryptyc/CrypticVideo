@@ -32,6 +32,27 @@ internal static class MaskGeometry
             Value(ClipKeyframeProperty.PositionX),Value(ClipKeyframeProperty.PositionY));
     }
 
+    // Same positive AV_ROUND_NEAR_INF and force_divisible_by rule as
+    // FFmpeg CanvasScale. Shared with native delivery and reframe admission.
+    internal static (int Width, int Height) FittedRasterSize(CanvasFit fit,
+        int sourceWidth, int sourceHeight, int canvasWidth, int canvasHeight)
+    {
+        if (sourceWidth <= 0 || sourceHeight <= 0 || canvasWidth <= 0 || canvasHeight <= 0)
+            throw new ArgumentException("Invalid fitted raster dimensions.");
+        static int Rescale(int value, int numerator, int denominator, int divisible)
+        {
+            long d = (long)denominator * divisible;
+            return checked((int)(((long)value * numerator + d / 2) / d * divisible));
+        }
+        int divisible = fit == CanvasFit.Fill ? 2 : 1;
+        int fromHeight = Rescale(canvasHeight, sourceWidth, sourceHeight, divisible);
+        int fromWidth = Rescale(canvasWidth, sourceHeight, sourceWidth, divisible);
+        return (fit == CanvasFit.Stretch ? canvasWidth : fit == CanvasFit.Fill
+                ? Math.Max(canvasWidth, fromHeight) : Math.Min(canvasWidth, fromHeight),
+            fit == CanvasFit.Stretch ? canvasHeight : fit == CanvasFit.Fill
+                ? Math.Max(canvasHeight, fromWidth) : Math.Min(canvasHeight, fromWidth));
+    }
+
     internal static (double Width, double Height) RasterSize(CanvasFit fit,
         double sourceAspect, double canvasWidth, double canvasHeight)
     {

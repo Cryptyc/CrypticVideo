@@ -44,33 +44,41 @@ internal static class SmartEditingService
             .OrderBy(r=>r.Start).Take(5000).ToArray();
     }
 
-    internal static IReadOnlyList<SmartEditRange> Merge(
-        IEnumerable<SmartEditRange> selected, double duration, double fps,
-        double handles = 0, double joinGap = 0)
+    internal sealed record FrameRange(long First, long End, string Label)
     {
-        if (fps < 1 || fps > 240 || !double.IsFinite(duration) || duration <= 0 ||
-            !double.IsFinite(handles) || handles < 0 ||
+        internal long Count => End - First;
+    }
+
+    internal static FrameRange[] PlanFrames(IEnumerable<SmartEditRange> selected,
+        double duration, double fps, double handles = 0, double joinGap = 0)
+    {
+        if (!double.IsFinite(fps) || fps < 1 || fps > 240 || !double.IsFinite(duration) ||
+            duration <= 0 || duration > 14400 || !double.IsFinite(handles) || handles < 0 ||
             !double.IsFinite(joinGap) || joinGap < 0)
             throw new ArgumentException("Invalid range parameters.");
-        var ranges = selected.Select(c => new SmartEditRange(
-                Math.Max(0, Math.Floor(Math.Max(0,c.Start-handles)*fps)/fps),
-                Math.Min(duration,Math.Ceiling(Math.Min(duration,c.End+handles)*fps)/fps),
+        const double tolerance = 1e-7;
+        long last = (long)Math.Floor(duration * fps + tolerance);
+        long gap = (long)Math.Floor(Math.Min(duration, joinGap) * fps + tolerance);
+        var ranges = selected.Where(c => double.IsFinite(c.Start) && double.IsFinite(c.End) && c.End > c.Start)
+            .Select(c => new FrameRange(
+                Math.Clamp((long)Math.Floor(Math.Clamp(c.Start - handles, 0, duration) * fps + tolerance), 0, last),
+                Math.Clamp((long)Math.Ceiling(Math.Clamp(c.End + handles, 0, duration) * fps - tolerance), 0, last),
                 c.Label))
-            .Where(r => r.End - r.Start >= 1d/fps - 1e-7)
-            .OrderBy(r=>r.Start).ToArray();
-        var output = new List<SmartEditRange>();
-        foreach (var r in ranges)
+            .Where(r => r.Count > 0).OrderBy(r => r.First).ToArray();
+        var output = new List<FrameRange>();
+        foreach (var range in ranges)
         {
-            if (output.Count > 0 &&
-                r.Start <= output[^1].End + joinGap + .00001)
-            {
-                var prev = output[^1];
-                output[^1] = prev with { End = Math.Max(prev.End,r.End) };
-            }
-            else output.Add(r);
+            if (output.Count > 0 && range.First <= output[^1].End + gap)
+                output[^1] = output[^1] with { End = Math.Max(output[^1].End, range.End) };
+            else output.Add(range);
         }
-        return output;
+        return output.ToArray();
     }
+
+    internal static IReadOnlyList<SmartEditRange> Merge(IEnumerable<SmartEditRange> selected,
+        double duration, double fps, double handles = 0, double joinGap = 0) =>
+        PlanFrames(selected, duration, fps, handles, joinGap)
+            .Select(r => new SmartEditRange(r.First / fps, r.End / fps, r.Label)).ToArray();
 
     private static void CheckSource(MediaAsset media, TimelineClip clip, bool audio)
     {
@@ -94,7 +102,7 @@ internal static class SmartEditingService
             padding is < 0 or > 1)
             throw new ArgumentException("Invalid silence detection parameters.");
         var stderr = await RunAnalysisAsync(media.FilePath, clip,
-            new[] { "-vn", "-af",
+            new[] { "-map", "0:a:0", "-vn", "-af",
                 $"asetpts=PTS-STARTPTS,silencedetect=noise={N(noiseDb)}dB:d={N(minimumSilence)}",
                 "-f", "null", "-" }, token);
         var silence = new List<(double Start,double End)>();
@@ -137,7 +145,7 @@ internal static class SmartEditingService
         if (!double.IsFinite(threshold) || threshold is < .1 or > .9)
             throw new ArgumentException("Scene threshold must be 0.10–0.90.");
         var output = await RunAnalysisAsync(media.FilePath, clip,
-            new[] { "-an", "-vf",
+            new[] { "-map", "0:v:0", "-an", "-vf",
                 $"setpts=PTS-STARTPTS,select='gt(scene,{N(threshold)})',showinfo",
                 "-f", "null", "-" }, token);
         var cuts = new SortedSet<double> { 0,clip.Duration };
@@ -162,7 +170,7 @@ internal static class SmartEditingService
             var end=boundaries[i+1];
             if(end-from >= 1d/fps)
                 scenes.Add(new SmartEditRange(from,end,$"Scene {scenes.Count+1:00}"));
-            if(scenes.Count>=1000)break;
+            if(scenes.Count>1000) throw new InvalidOperationException("Too many scenes. Select a shorter clip.");
         }
         return scenes;
     }
@@ -190,11 +198,14 @@ internal static class SmartEditingService
         var sb=new StringBuilder();
         while(await process.StandardError.ReadLineAsync(token) is { } line)
         {
-            if (sb.Length < 2_000_000 &&
-                (line.Contains("silence_",StringComparison.Ordinal) ||
+            if ((line.Contains("silence_",StringComparison.Ordinal) ||
                  line.Contains("showinfo",StringComparison.OrdinalIgnoreCase) &&
                  line.Contains("pts_time:",StringComparison.Ordinal)))
+            {
+                if (sb.Length + line.Length > 2_000_000)
+                    throw new InvalidOperationException("Analysis exceeds the diagnostic limit. Select a shorter clip.");
                 sb.AppendLine(line);
+            }
         }
         await process.WaitForExitAsync(token);
         token.ThrowIfCancellationRequested();
@@ -214,38 +225,43 @@ internal static class SmartEditingService
             throw new InvalidOperationException("Source sequence changed.");
         var selected=source.Clips.FirstOrDefault(c=>c.Id==primaryClipId) ??
             throw new InvalidOperationException("Source clip no longer exists.");
-        var peers=source.Clips.Where(c=>c.Id==selected.Id ||
-            !string.IsNullOrEmpty(selected.LinkGroupId) &&
-            c.LinkGroupId==selected.LinkGroupId).ToArray();
-        if (peers.Any(c=>c.SourceSequenceId is not null || c.TimeRemap.Enabled ||
-            c.Start!=selected.Start || Math.Abs(c.Duration-selected.Duration)>.05 ||
-            Math.Abs(c.SourceIn-selected.SourceIn)>.05))
-            throw new InvalidOperationException(
-                "Linked clips must be aligned and free of time-remapping.");
-        if (ranges.Count==0 || ranges.Count>500)
-            throw new ArgumentException("Select between 1 and 500 ranges.");
-        var merged=Merge(ranges,selected.Duration,project.FrameRate);
-        if (merged.Count==0)throw new ArgumentException("No valid edit ranges.");
+        var fps=source.Settings.FrameRate.Value;
+        return AssembleFrames(project, originalSequenceId, primaryClipId,
+            PlanFrames(ranges, selected.Duration, fps), name);
+    }
+
+    internal static EditorSequence AssembleFrames(EditorProject project, string originalSequenceId,
+        string primaryClipId, IReadOnlyList<FrameRange> merged, string name)
+    {
+        var source = project.Sequences.Single(s => s.Id == originalSequenceId);
+        var selected = source.Clips.Single(c => c.Id == primaryClipId);
+        var fps = source.Settings.FrameRate.Value;
+        var peers = AssistedSourceGuard.Validate(project, source, selected);
+        long last = (long)Math.Floor(selected.Duration * fps + 1e-7);
+        if (merged.Count is < 1 or > 500 || merged.Any(r => r.First < 0 || r.End > last || r.Count <= 0) ||
+            merged.Zip(merged.Skip(1)).Any(p => p.First.End > p.Second.First))
+            throw new ArgumentException("Invalid final frame ranges.");
         // Construct each clip before modifying project state, so a failed
         // source trim cannot leave a half-created sequence behind.
         var prepared=new List<TimelineClip>();
-        var position=0d;
+        long position=0;
         foreach(var range in merged)
         {
             var link=!string.IsNullOrEmpty(selected.LinkGroupId)
                 ? Guid.NewGuid().ToString("N"):"";
             foreach(var peer in peers)
             {
-                var clone=peer.CopyTrimmed(position,range.Duration,range.Start);
-                clone.KeepKeyframesInRange(range.Start,range.End);
-                clone.ClampTransitionsToDuration(range.Duration);
+                double from = range.First / fps, to = range.End / fps, length = range.Count / fps;
+                var clone=peer.CopyTrimmed(position / fps,length,from);
+                clone.KeepKeyframesInRange(from,to);
+                clone.ClampTransitionsToDuration(length);
                 // Preserve a fade only when the source boundary is retained.
-                if(range.Start>1d/project.FrameRate)
+                if(range.First>0)
                 {
                     clone.VideoFadeIn=0;
                     clone.AudioFadeIn=0;
                 }
-                if(range.End<peer.Duration-1d/project.FrameRate)
+                if(to<peer.Duration-1e-7)
                 {
                     clone.VideoFadeOut=0;
                     clone.AudioFadeOut=0;
@@ -253,9 +269,9 @@ internal static class SmartEditingService
                 clone.LinkGroupId=link;
                 prepared.Add(clone);
             }
-            position+=range.Duration;
+            position+=range.Count;
         }
-        var result=project.CreateSequence(name, source.Settings);
+        var result=new EditorSequence { Name=name, Settings=source.Settings };
         // New sequences have default lanes; copy source lane names/settings
         // so overlay/audio track indices remain valid.
         result.Tracks=source.Tracks.ToList();
@@ -266,6 +282,6 @@ internal static class SmartEditingService
         foreach(var clip in prepared)result.Clips.Add(clip);
         result.Markers.Add(new TimelineMarker(Guid.NewGuid().ToString("N"),0,
             "AI-assisted rough cut • review cuts before export"));
-        return result;
+        return AssistedMontageService.Publish(project,result);
     }
 }

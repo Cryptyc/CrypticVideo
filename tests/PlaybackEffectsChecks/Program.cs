@@ -266,6 +266,391 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("assisted rough-cut frame plans are idempotent at fractional rates", () =>
+{
+    foreach (var fps in new[] { 24d, 25d, 30000d / 1001, 60000d / 1001, 60d })
+    {
+        var duration = 100.5 / fps;
+        var input = new[] { new SmartEditRange(3 / fps, 17 / fps, "first"),
+            new SmartEditRange(23 / fps, duration, "last") };
+        var frames = SmartEditingService.PlanFrames(input, duration, fps);
+        Expect(frames.Length == 2 && frames[0].First == 3 && frames[0].End == 17 &&
+            frames[1].First == 23 && frames[1].End == 100, "frame rounding or tail bounds");
+        var roundTrip = SmartEditingService.Merge(input, duration, fps);
+        Expect(SmartEditingService.PlanFrames(roundTrip, duration, fps).SequenceEqual(frames), "repeated rounding drift");
+    }
+});
+
+Check("assisted source snapshots reject changed linked media and offsets", () =>
+{
+    string path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".mp4");
+    string audioPath = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".wav");
+    try
+    {
+        File.WriteAllBytes(path, new byte[] { 1, 2, 3 });
+        File.WriteAllBytes(audioPath, new byte[] { 4, 5, 6 });
+        var project = new EditorProject();
+        var video = new MediaAsset { FilePath = path, HasVideo = true, DurationSeconds = 20 };
+        var audio = new MediaAsset { FilePath = audioPath, HasAudio = true, DurationSeconds = 20 };
+        project.Media.Add(video); project.Media.Add(audio);
+        var first = project.AddToTimeline(video, 2, 0);
+        var second = project.AddToTimeline(audio, 4, 0);
+        first.LinkGroupId = second.LinkGroupId = "linked";
+        first.Duration = second.Duration = 5;
+        var snapshot = new AssistedSourceGuard.Snapshot(project, project.ActiveSequence, first);
+        Expect(snapshot.Current(project), "valid group rejected");
+        var audioSnapshot = new AssistedSourceGuard.Snapshot(project, project.ActiveSequence, second);
+        audioSnapshot.RequireOriginalAudio(); // silent linked picture is compatible
+        video.HasAudio = true;
+        bool rejectedAudio = false;
+        try { audioSnapshot.RequireOriginalAudio(); }
+        catch (InvalidOperationException) { rejectedAudio = true; }
+        Expect(rejectedAudio, "independent embedded soundtrack accepted");
+        first.SuppressEmbeddedAudio = true;
+        audioSnapshot.RequireOriginalAudio();
+        first.SuppressEmbeddedAudio = false;
+        video.HasAudio = false;
+        second.SourceIn = .5;
+        Expect(!snapshot.Current(project), "changed linked offset accepted");
+        second.SourceIn = 0;
+        var frames = SmartEditingService.PlanFrames(new[] { new SmartEditRange(1, 2, "cut") }, 5, project.FrameRate);
+        var result = SmartEditingService.AssembleFrames(project, project.ActiveSequenceId, first.Id, frames, "Cut");
+        Expect(result.Clips.Count == 2 && result.Clips.All(c => Math.Abs(c.Duration - 1) < 1e-7), "linked assembly");
+        File.AppendAllText(audioPath, "changed");
+        Expect(!snapshot.Current(project), "changed linked recording accepted");
+    }
+    finally { File.Delete(path); File.Delete(audioPath); }
+});
+
+Check("visual candidate caps preserve separated shots and source windows", () =>
+{
+    var asset = new MediaAsset { DurationSeconds = 100, HasVideo = true };
+    var hits = Enumerable.Range(0, 20).Select(i =>
+        new IntelligentMediaSearch.Hit(asset, 5 + i * .01, "visual", "duplicate", 1 - i * .01))
+        .Append(new IntelligentMediaSearch.Hit(asset, 30, "visual", "separate", .5))
+        .Append(new IntelligentMediaSearch.Hit(asset, 80, "visual", "separate", .4)).ToArray();
+    var all = IntelligentMediaSearch.DiverseVisualCandidates(hits, 3, 3);
+    Expect(all.Length == 3, "nearby samples exhausted candidate limit");
+    var trimmed = IntelligentMediaSearch.DiverseVisualCandidates(hits, 3, 2, (25, 90));
+    Expect(trimmed.Length == 2 && trimmed.All(h => h.Time >= 25), "out-of-window samples retained");
+});
+
+Check("reframe position curves remain inside animated zoom envelopes between samples", () =>
+{
+    const double duration = 4;
+    var proposed = Enumerable.Range(0, 17)
+        .Select(i => new MaskTrackPoint(i / 4d, .9, -.8)).ToArray();
+    var variants = new[]
+    {
+        new[] { new ClipKeyframe(ClipKeyframeProperty.Zoom, 0, 2, KeyframeEasing.EaseIn),
+            new ClipKeyframe(ClipKeyframeProperty.Zoom, 1.13, 1, KeyframeEasing.EaseOut),
+            new ClipKeyframe(ClipKeyframeProperty.Zoom, duration, 2) },
+        new[] { new ClipKeyframe(ClipKeyframeProperty.Zoom, 0, 2, KeyframeEasing.Hold),
+            new ClipKeyframe(ClipKeyframeProperty.Zoom, 1.13, 1, KeyframeEasing.Hold),
+            new ClipKeyframe(ClipKeyframeProperty.Zoom, 1.19, 2) },
+        new[] { new ClipKeyframe(ClipKeyframeProperty.Zoom, 0, 2, KeyframeEasing.Bezier)
+            { BezierOut = -.35, BezierIn = -.35, BezierTimeOut = .1, BezierTimeIn = .8 },
+            new ClipKeyframe(ClipKeyframeProperty.Zoom, duration, 2) },
+        new[] { new ClipKeyframe(ClipKeyframeProperty.Zoom, .2, 2, KeyframeEasing.Hold),
+            new ClipKeyframe(ClipKeyframeProperty.Zoom, 1.130001, 1, KeyframeEasing.Hold),
+            new ClipKeyframe(ClipKeyframeProperty.Zoom, 1.130003, 2) },
+        Array.Empty<ClipKeyframe>()
+    };
+    foreach (var zoom in variants)
+    {
+        var plan = AutomaticReframePlanning.SafePanKeys(proposed, duration, 2, zoom,
+            960, 540, 540, 540, 24, 100);
+        var x = plan.Select(p => new ClipKeyframe(ClipKeyframeProperty.PositionX, p.Time, p.X)).ToArray();
+        var y = plan.Select(p => new ClipKeyframe(ClipKeyframeProperty.PositionY, p.Time, p.Y)).ToArray();
+        foreach (var key in zoom)
+            Expect(plan.Any(p => ClipKeyframeMath.TimeSlot(p.Time) == ClipKeyframeMath.TimeSlot(key.Time)),
+                "authored zoom boundary was discarded");
+        foreach (var key in zoom)
+        foreach (var time in new[] { Math.BitDecrement(key.Time), key.Time, Math.BitIncrement(key.Time) })
+        {
+            if (time < 0 || time > duration) continue;
+            double z = ClipKeyframeMath.EvaluateSorted(2, zoom, time);
+            Expect(Math.Abs(ClipKeyframeMath.EvaluateSorted(0, x, time)) <= (960 * z - 540) / 2 + 1e-6 &&
+                Math.Abs(ClipKeyframeMath.EvaluateSorted(0, y, time)) <= (540 * z - 540) / 2 + 1e-6,
+                "one-sided Hold boundary exposes canvas");
+        }
+        foreach (var rate in SequenceFrameRate.Standard)
+        for (long frame = 0; frame <= Math.Ceiling(duration * rate.Value); frame++)
+        {
+            double time = Math.Min(duration, frame / rate.Value);
+            double z = ClipKeyframeMath.EvaluateSorted(2, zoom, time);
+            double px = ClipKeyframeMath.EvaluateSorted(0, x, time);
+            double py = ClipKeyframeMath.EvaluateSorted(0, y, time);
+            Expect(Math.Abs(px) <= (960 * z - 540) / 2 + 1e-6 &&
+                Math.Abs(py) <= (540 * z - 540) / 2 + 1e-6, "interpolated pan exposes canvas");
+        }
+        Expect(plan.Any(p => Math.Abs(p.X) > 1), "useful horizontal pan discarded");
+    }
+
+    // A narrow Bezier trough exists between the ordinary quarter-second samples.
+    var narrow = new[]
+    {
+        new ClipKeyframe(ClipKeyframeProperty.Zoom, 0, 2),
+        new ClipKeyframe(ClipKeyframeProperty.Zoom, 1.01, 2, KeyframeEasing.Bezier)
+            { BezierOut = -.35, BezierIn = -.35 },
+        new ClipKeyframe(ClipKeyframeProperty.Zoom, 1.09, 2),
+        new ClipKeyframe(ClipKeyframeProperty.Zoom, duration, 2)
+    };
+    var safe = AutomaticReframePlanning.SafePanKeys(proposed, duration, 2, narrow,
+        960, 540, 540, 540, 24, 100);
+    Expect(safe.Any(p => p.Time > 1.01 && p.Time < 1.09), "Bezier extremum omitted");
+    var safeY = safe.Select(p => new ClipKeyframe(ClipKeyframeProperty.PositionY, p.Time, p.Y)).ToArray();
+    for (int i = 0; i <= 1000; i++)
+    {
+        double time = 1.01 + .08 * i / 1000;
+        double z = ClipKeyframeMath.EvaluateSorted(2, narrow, time);
+        Expect(Math.Abs(ClipKeyframeMath.EvaluateSorted(0, safeY, time)) <=
+            (540 * z - 540) / 2 + 1e-6, "subframe Bezier dip violated");
+    }
+    bool underfillRejected = false, budgetRejected = false;
+    try { AutomaticReframePlanning.SafePanKeys(proposed, duration, .75, Array.Empty<ClipKeyframe>(),
+        960, 540, 540, 540, 24, 100); }
+    catch (InvalidOperationException) { underfillRejected = true; }
+    try { AutomaticReframePlanning.SafePanKeys(proposed, duration, 2, narrow,
+        960, 540, 540, 540, 24, 2); }
+    catch (InvalidOperationException) { budgetRejected = true; }
+    Expect(underfillRejected && budgetRejected, "uncertifiable plan was admitted");
+});
+
+Check("reframe certificates use integer fit geometry and output pixel margins", () =>
+{
+    var proposed = new[] { new MaskTrackPoint(0, 1, -1), new MaskTrackPoint(2, 1, -1) };
+    foreach (var dimensions in new[] { (1080, 1920), (1002, 1334), (1920, 1080), (1080, 1080) })
+    {
+        var settings = new SequenceSettings { Width = dimensions.Item1, Height = dimensions.Item2 };
+        var space = settings.FitWithin(FfmpegMediaService.PreviewWidth, FfmpegMediaService.PreviewHeight);
+        var fit = MaskGeometry.FittedRasterSize(CanvasFit.Fill, 1918, 1082, space.Width, space.Height);
+        var envelopes = AutomaticReframePlanning.RenderEnvelopes(settings, 1918, 1082);
+        Expect(envelopes.Length >= 2, "preview and delivery geometries not checked");
+        foreach (var output in ExportProfiles.Resolutions.Append(new ExportResolution(settings.Width, settings.Height, "sequence")))
+        {
+            var canvas = settings.FitWithin(output.Width, output.Height);
+            var gpu = GpuDeliveryGeometry.Create(settings, output.Width, output.Height, 1918, 1082, CanvasFit.Fill);
+            var raster = envelopes.Single(e => e.Width == canvas.Width && e.Height == canvas.Height);
+            Expect(gpu.RasterWidth == raster.FillWidth && gpu.RasterHeight == raster.FillHeight,
+                "native and reframe fit diverged");
+        }
+        var zoom = new[] { new ClipKeyframe(ClipKeyframeProperty.Zoom, 0, 1.17, KeyframeEasing.EaseIn),
+            new ClipKeyframe(ClipKeyframeProperty.Zoom, .91, 1.003, KeyframeEasing.Hold),
+            new ClipKeyframe(ClipKeyframeProperty.Zoom, 1.04, 1.17) };
+        var plan = AutomaticReframePlanning.SafePanKeys(proposed, 2, 1.17, zoom,
+            fit.Width, fit.Height, space.Width, space.Height, 24, 100, renderEnvelopes: envelopes);
+        var x = plan.Select(p => new ClipKeyframe(ClipKeyframeProperty.PositionX, p.Time, p.X)).ToArray();
+        var y = plan.Select(p => new ClipKeyframe(ClipKeyframeProperty.PositionY, p.Time, p.Y)).ToArray();
+        foreach (var raster in envelopes)
+        for (int i = 0; i <= 240; i++)
+        {
+            double time = i / 120d;
+            double z = ClipKeyframeMath.EvaluateSorted(1.17, zoom, time);
+            double px = ClipKeyframeMath.EvaluateSorted(0, x, time) * raster.ScaleX;
+            double py = ClipKeyframeMath.EvaluateSorted(0, y, time) * raster.ScaleY;
+            int w = (int)Math.Floor(raster.FillWidth * z), h = (int)Math.Floor(raster.FillHeight * z);
+            // Simulate FFmpeg's truncated integer overlay and 4:2:0 alignment.
+            int ox = ((int)((raster.Width - w) / 2d + px)) & ~1;
+            int oy = ((int)((raster.Height - h) / 2d + py)) & ~1;
+            Expect(ox <= 0 && oy <= 0 && ox + w >= raster.Width && oy + h >= raster.Height,
+                "integer compositor exposes canvas");
+        }
+    }
+});
+
+Check("reframe rejects non-neutral rotation and corner pin and active motion transitions", () =>
+{
+    var clip = new TimelineClip { Duration = 4 };
+    Expect(AutomaticReframePlanning.IncompatibleTransform(clip) is null, "ordinary clip rejected");
+    clip.RotationDegrees = 10;
+    Expect(AutomaticReframePlanning.IncompatibleTransform(clip) is not null, "static rotation admitted");
+    clip.RotationDegrees = 0;
+    clip.Keyframes.Add(new ClipKeyframe(ClipKeyframeProperty.Rotation, 1, 10));
+    Expect(AutomaticReframePlanning.IncompatibleTransform(clip) is not null, "animated rotation admitted");
+    clip.Keyframes.Clear();
+    clip.Masks.Add(new ClipMask("pin", Application: MaskApplication.CornerPin));
+    Expect(AutomaticReframePlanning.IncompatibleTransform(clip) is not null, "corner pin admitted");
+    clip.Masks.Clear();
+    clip.VideoTransition = VideoTransitionKind.SlideLeft; clip.VideoFadeIn = .5;
+    Expect(AutomaticReframePlanning.IncompatibleTransform(clip) is not null, "motion transition admitted");
+});
+
+Check("rough-cut hidden selections require explicit approval and retain visible counts", () =>
+{
+    var a = new SmartEditRange(0, 1, "visible");
+    var b = new SmartEditRange(2, 3, "hidden");
+    var c = new SmartEditRange(4, 5, "unchecked");
+    var choices = new[] { (a, true, true), (b, true, false), (c, false, false) };
+    var counts = AssistedEditPlanning.SelectionCounts(choices);
+    Expect(counts.Visible == 1 && counts.Hidden == 1, "selection counts");
+    bool rejected = false;
+    try { AssistedEditPlanning.ReviewedSelection(choices, false); }
+    catch (InvalidOperationException) { rejected = true; }
+    Expect(rejected, "hidden selections silently admitted");
+    Expect(AssistedEditPlanning.ReviewedSelection(choices, true).SequenceEqual(new[] { a, b }),
+        "acknowledged selection differs");
+    Expect(AssistedEditPlanning.ReviewedSelection(new[] { (a, true, true), (b, false, false) }, false)
+        .SequenceEqual(new[] { a }), "visible-only creation blocked");
+});
+
+Check("tracking coverage excludes gaps, double-counting and out-of-bounds spans", () =>
+{
+    Near(AutomaticReframePlanning.Coverage(new[] { (-1d, 2d), (1d, 3d), (6d, 8d), (9d, 12d) }, 10),
+        .6, "tracked coverage");
+    foreach (var rate in new[] { new SequenceFrameRate(25, 1), new SequenceFrameRate(60000, 1001) })
+    {
+        var window = MaskMotionTracker.Window(60, 10, false, rate, MaskTrackingSampling.EveryFrame);
+        Expect(window.Count <= MaskMotionTracker.MaxAnalysisFrames && window.Rate == rate, "tracking clock");
+    }
+});
+
+Check("project montage diversifies sources, obeys frame budget and preserves original sequence", () =>
+{
+    var pathA = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".mp4");
+    var pathB = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".mp4");
+    try
+    {
+        File.WriteAllBytes(pathA, new byte[] { 1, 2, 3 });
+        File.WriteAllBytes(pathB, new byte[] { 4, 5, 6 });
+        var project = new EditorProject();
+        var a = new MediaAsset { FilePath = pathA, DurationSeconds = 20, HasVideo = true, HasAudio = true };
+        var b = new MediaAsset { FilePath = pathB, DurationSeconds = 20, HasVideo = true };
+        project.Media.Add(a); project.Media.Add(b);
+        var original = project.ActiveSequence;
+        var stampA = MediaSourceFileStamp.CapturePersistent(pathA);
+        var stampB = MediaSourceFileStamp.CapturePersistent(pathB);
+        var hits = new[]
+        {
+            new IntelligentMediaSearch.Hit(a, 3, "visual", "first", 2, stampA),
+            new IntelligentMediaSearch.Hit(a, 3.1, "visual", "overlap", 1.95, stampA),
+            new IntelligentMediaSearch.Hit(a, 10, "visual", "repeat", 1.9, stampA),
+            new IntelligentMediaSearch.Hit(b, 5, "visual", "diverse", 1.7, stampB),
+            new IntelligentMediaSearch.Hit(b, 19.9, "visual", "end", .5, stampB)
+        };
+        var fps = project.FrameRate;
+        var shots = AssistedMontageService.Plan(hits, fps, 3, 10, 7);
+        Expect(shots.Length == 3 && shots[0].Asset == a && shots[1].Asset == b, "source diversity");
+        Expect(shots.Sum(s => s.FrameCount) <= 7 * fps + 1e-7, "frame budget");
+        Expect(shots.All(s => s.FirstFrame + s.FrameCount <= 20 * fps + 1e-7), "source bounds");
+        var assembled = AssistedMontageService.Assemble(project, project.SequenceSettings, shots, true, "Montage");
+        Expect(project.ActiveSequence == original && original.Clips.Count == 0, "original timeline mutated");
+        var video = assembled.Clips.Where(c => !c.IsAudio).ToArray();
+        Expect(video.Length == 3 && video.All(c => c.SuppressEmbeddedAudio), "video audio policy");
+        Near(video[1].Start, video[0].Duration, "contiguous shots");
+        var linked = assembled.Clips.Single(c => c.IsAudio && c.LinkGroupId == video[0].LinkGroupId);
+        Near(linked.SourceIn, video[0].SourceIn, "linked source timing");
+        int count = project.Sequences.Count;
+        File.AppendAllText(pathA, "changed");
+        bool rejected = false;
+        try { AssistedMontageService.Assemble(project, project.SequenceSettings, shots, false, "Stale"); }
+        catch (InvalidOperationException) { rejected = true; }
+        Expect(rejected && project.Sequences.Count == count, "stale plan published");
+    }
+    finally { File.Delete(pathA); File.Delete(pathB); }
+});
+
+Check("montage ranking is bounded, deterministic and combines semantic evidence", () =>
+{
+    Expect(IntelligentMediaSearch.MontageScore(0, .45) >= .99, "strong semantic hit undervalued");
+    Expect(IntelligentMediaSearch.MontageScore(2, .45) >
+        IntelligentMediaSearch.MontageScore(2, -1), "corroborating evidence ignored");
+    Expect(IntelligentMediaSearch.MontageScore(0, .1) == 0, "weak similarity admitted");
+    var assets = Enumerable.Range(0, 40).Select(i =>
+        new MediaAsset { Id = "source-" + i, FilePath = $"source-{i}.mp4", DurationSeconds = 180, HasVideo = true }).ToArray();
+    var hits = assets.SelectMany(a => Enumerable.Range(0, 12).Select(j =>
+        new IntelligentMediaSearch.Hit(a, j * 10 + 1, "visual", "sample", 1 - j * .01,
+            new MediaSourceFileStamp(a.FilePath, 1, 1)))).ToArray();
+    var first = AssistedMontageService.Plan(hits, 30, 3, 100, 120);
+    var second = AssistedMontageService.Plan(hits.Reverse(), 30, 3, 100, 120);
+    Expect(first.Length == 40 && first.Select(s => s.Asset.Id).Distinct().Count() == 40, "diversity under load");
+    Expect(first.SequenceEqual(second), "ranking depends on enumeration order");
+    Expect(first.Sum(s => s.FrameCount) == 3600, "exact target budget");
+});
+
+Check("automatic foreground anchor favours the largest component and avoids holes", () =>
+{
+    var contour = new SubjectIsolationService.SubjectContour(new MaskVertex[]
+    {
+        new(.1,.1), new(.7,.1), new(.7,.7), new(.1,.7),
+        new(.3,.3), new(.3,.5), new(.5,.5), new(.5,.3),
+        new(.8,.8), new(.9,.8), new(.9,.9), new(.8,.9)
+    }, new[] { 4, 4, 4 });
+    var anchor = AutomaticReframePlanning.Anchor(contour);
+    Expect(anchor.X > .1 && anchor.X < .7 && anchor.Y > .1 && anchor.Y < .7, "wrong foreground component");
+    Expect(!(anchor.X > .3 && anchor.X < .5 && anchor.Y > .3 && anchor.Y < .5), "anchor inside hole");
+    bool rejected = false;
+    try { AutomaticReframePlanning.Anchor(new(Array.Empty<MaskVertex>(), Array.Empty<int>())); }
+    catch (InvalidOperationException) { rejected = true; }
+    Expect(rejected, "empty foreground accepted");
+});
+
+Check("assisted editing projects speaker and VAD evidence into trimmed clips", () =>
+{
+    var transcript = new SourceTranscript("recording", new[]
+    {
+        new TranscriptPassage("Welcome", 1, 3, "A", Array.Empty<TranscriptWord>()),
+        new TranscriptPassage("Second speaker", 4, 6, "B", Array.Empty<TranscriptWord>()),
+        new TranscriptPassage("Mixed", 7, 9, "A", new[]
+        {
+            new TranscriptWord("Mixed", 7, 8, false, "B"),
+            new TranscriptWord("guess", 8, 9, true, "B")
+        })
+    }, new[] { new TranscriptSpeechRegion(2, 2.5), new TranscriptSpeechRegion(5, 6) },
+        AnalyzedThroughSeconds: 10);
+    var passages = AssistedEditPlanning.Passages(transcript, 2, 6, "Welcome", "A");
+    Expect(passages.Length == 1, "speaker/query not applied");
+    Near(passages[0].Start, 0, "trimmed passage start");
+    Near(passages[0].End, 1, "trimmed passage end");
+    var speaker = AssistedEditPlanning.Passages(transcript, 2, 7, "", "B");
+    Expect(speaker.Length == 2, "mixed speaker or estimated word handling");
+    Near(speaker[1].End, 6, "estimated word included");
+    var alternating = new SourceTranscript("recording", new[]
+    {
+        new TranscriptPassage("mixed", 0, 1, "A", new[]
+        {
+            new TranscriptWord("one", .01, .19, false, "A"),
+            new TranscriptWord("two", .19, .24, false, "B"),
+            new TranscriptWord("three", .24, .49, false, "A")
+        }),
+        new TranscriptPassage("overlap", .35, .40, "B", Array.Empty<TranscriptWord>())
+    });
+    var isolated = AssistedEditPlanning.Passages(alternating, 0, 1, "", "A");
+    foreach (var fps in new[] { 25d, 30000d / 1001, 60d })
+    {
+        var safeFrames = AssistedEditPlanning.SpeakerFrames(isolated, 1, fps);
+        Expect(safeFrames.Length > 0, "speaker selection empty");
+        foreach (var frame in safeFrames)
+            Expect((frame.End / fps <= .19 + 1e-8 || frame.First / fps >= .24 - 1e-8) &&
+                (frame.End / fps <= .35 + 1e-8 || frame.First / fps >= .40 - 1e-8),
+                "speaker isolation admitted conflicting audio");
+    }
+    var speech = SmartEditingService.Merge(AssistedEditPlanning.Speech(transcript, 2, 6), 6, 25);
+    Expect(speech.Count == 3, "VAD must preserve transcript evidence");
+    bool rejected = false;
+    try { AssistedEditPlanning.Speech(transcript with { AnalyzedThroughSeconds = 5 }, 2, 6); }
+    catch (InvalidOperationException) { rejected = true; }
+    Expect(rejected, "incomplete speech analysis accepted");
+});
+
+Check("assisted footage ranks non-overlapping source-local samples", () =>
+{
+    var asset = new MediaAsset();
+    var hits = new[]
+    {
+        new IntelligentMediaSearch.Hit(asset, 1, "visual", "out of clip", 10),
+        new IntelligentMediaSearch.Hit(asset, 5, "visual", "best", 2),
+        new IntelligentMediaSearch.Hit(asset, 5.1, "visual", "duplicate", 1),
+        new IntelligentMediaSearch.Hit(asset, 8, "visual", "another", .5),
+        new IntelligentMediaSearch.Hit(asset, 9, "audio", "wrong kind", 5)
+    };
+    var ranges = AssistedEditPlanning.Footage(hits, 4, 6, 2, 10);
+    Expect(ranges.Length == 2 && ranges[0].Label.Contains("best"), "rank or overlap incorrect");
+    Near(ranges[0].Start, 0, "first source-local start");
+    Near(ranges[1].Start, 3, "second source-local start");
+    Expect(AssistedEditPlanning.Footage(hits, 4, 6, 2, 1).Length == 1, "limit ignored");
+});
+
 Check("persistent derived cache reuse, corruption, source identity and shared disk budget", () =>
     CrypticVideo.Tests.PersistentCacheChecks.RunAsync().GetAwaiter().GetResult());
 

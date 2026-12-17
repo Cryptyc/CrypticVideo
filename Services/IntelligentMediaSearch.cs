@@ -285,24 +285,46 @@ internal static class IntelligentMediaSearch
         return double.IsFinite(sum) ? Math.Clamp(sum, -1, 1) : -1;
     }
 
-    internal static async Task<Hit[]> SearchAsync(IReadOnlyList<MediaAsset> assets, string query,
-        string kind, (string Key, float[] Vector)? semantic, CancellationToken token)
+    internal static double MontageScore(double textScore, double similarity)
     {
+        // Put lexical and semantic evidence on comparable scales. Prefer
+        // corroborating labels without drowning out strong semantic-only hits.
+        var text = Math.Clamp(textScore / 2, 0, 1);
+        var semantic = similarity >= .20 ? Math.Clamp((similarity - .20) / .25 + .1, 0, 1) : 0;
+        return Math.Max(text, semantic) + .15 * Math.Min(text, semantic);
+    }
+
+    internal static async Task<Hit[]> SearchAsync(IReadOnlyList<MediaAsset> assets, string query,
+        string kind, (string Key, float[] Vector)? semantic, CancellationToken token, int perAssetLimit = 0,
+        double shotSeconds = 3, (double Start, double End)? sourceWindow = null)
+    {
+        if (perAssetLimit is < 0 or > 100 || (perAssetLimit > 0 || sourceWindow.HasValue) && kind != "visual" ||
+            !double.IsFinite(shotSeconds) || shotSeconds < .25 || shotSeconds > 30 ||
+            sourceWindow is { } w && (!double.IsFinite(w.Start) || !double.IsFinite(w.End) || w.Start < 0 || w.End <= w.Start))
+            throw new ArgumentException("Per-source candidate limits apply only to visual search.");
         query = query.Trim();
         if (query.Length is < 1 or > 512) return Array.Empty<Hit>();
         using var lease = await GlobalResourceManager.Shared.AcquireAsync(GlobalResourceManager.Priority.Normal,
             1, 1, token, "Search media index").ConfigureAwait(false);
         token = lease.Token;
         var hits = new List<Hit>();
+        var perAsset = new List<Hit>();
+        var tiers = Enumerable.Range(0, perAssetLimit).Select(_ => new List<Hit>()).ToArray();
         void Add(Hit hit)
         {
             if (hit.Score <= 0) return;
+            if (perAssetLimit > 0)
+            {
+                perAsset.Add(hit);
+                return;
+            }
             hits.Add(hit);
             if (hits.Count >= 2000) hits = hits.OrderByDescending(h => h.Score).Take(500).ToList();
         }
         foreach (var asset in assets)
         {
             token.ThrowIfCancellationRequested();
+            perAsset.Clear();
             if (kind is "all" or "metadata")
             {
                 var metadata = string.Join(" ", asset.Name, asset.Tags, asset.Notes, asset.Kind);
@@ -337,8 +359,15 @@ internal static class IntelligentMediaSearch
                 for (int i = 0; i < header.Items.Length; i++)
                 {
                     var item = header.Items[i];
+                    if (sourceWindow is { } bounds && (item.Time is not double t || t < bounds.Start || t >= bounds.End)) continue;
                     var score = TextScore(item.Text, query);
-                    if (semantic.HasValue && vectors is not null)
+                    if (perAssetLimit > 0 || sourceWindow.HasValue)
+                    {
+                        var similarity = semantic.HasValue && vectors is not null
+                            ? Similarity(vectors[i], semantic.Value.Vector) : -1;
+                        score = MontageScore(score, similarity);
+                    }
+                    else if (semantic.HasValue && vectors is not null)
                     {
                         var similarity = Similarity(vectors[i], semantic.Value.Vector);
                         if (similarity >= .20) score = Math.Max(score, similarity);
@@ -346,9 +375,46 @@ internal static class IntelligentMediaSearch
                     Add(new Hit(asset, item.Time, item.Kind, item.Text, score, stamp));
                 }
             }
+            if (perAssetLimit > 0)
+            {
+                var diverse = DiverseVisualCandidates(perAsset, shotSeconds, perAssetLimit, sourceWindow);
+                for (int i = 0; i < diverse.Length; i++)
+                {
+                    tiers[i].Add(diverse[i]);
+                    if (tiers[i].Count >= 1000)
+                        tiers[i] = RankVisual(tiers[i]).Take(500).ToList();
+                }
+            }
         }
+        if (perAssetLimit > 0) return tiers.SelectMany(tier => RankVisual(tier)).Take(500).ToArray();
         return hits.OrderByDescending(h => h.Score).ThenBy(h => h.Asset.Name, StringComparer.OrdinalIgnoreCase)
             .ThenBy(h => h.Time).Take(500).ToArray();
+    }
+
+    private static IOrderedEnumerable<Hit> RankVisual(IEnumerable<Hit> hits) =>
+        hits.OrderByDescending(h => h.Score).ThenBy(h => h.Asset.Id, StringComparer.Ordinal)
+            .ThenBy(h => h.Time).ThenBy(h => h.Text, StringComparer.Ordinal);
+
+    internal static Hit[] DiverseVisualCandidates(IEnumerable<Hit> hits, double seconds, int limit,
+        (double Start, double End)? sourceWindow = null)
+    {
+        var kept = new List<(Hit Hit, double Start, double End)>();
+        foreach (var hit in RankVisual(hits))
+        {
+            if (hit.Time is not double time || !double.IsFinite(time) || hit.Kind != "visual" ||
+                !double.IsFinite(hit.Score) || hit.Score <= 0) continue;
+            double lo = sourceWindow?.Start ?? 0;
+            double hi = Math.Min(sourceWindow?.End ?? hit.Asset.DurationSeconds, hit.Asset.DurationSeconds);
+            if (!double.IsFinite(hi) || hi <= lo || time < lo || time >= hi) continue;
+            double length = Math.Min(seconds, hi - lo);
+            double start = Math.Clamp(time - length / 2, lo, hi - length);
+            double end = start + length;
+            if (kept.Any(k => k.Hit.Asset.Id == hit.Asset.Id && k.Start < end - 1e-7 && start < k.End - 1e-7))
+                continue;
+            kept.Add((hit, start, end));
+            if (kept.Count >= limit) break;
+        }
+        return kept.Select(k => k.Hit).ToArray();
     }
 
     // CPU-only CLIP and AST on fixed, bounded source samples. Python and model

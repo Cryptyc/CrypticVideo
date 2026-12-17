@@ -338,6 +338,7 @@ public partial class MainWindow : Window
             _reverseScrubWarmCancellation?.Cancel();
             _effectRefreshCancellation?.Cancel();
             _maskTrackingCancellation?.Cancel();
+        _reframeCancellation?.Cancel();
             _stabilizationCancellation?.Cancel();
             _mediaOperationCancellation?.Cancel();
             _mediaIngestCancellation?.Cancel();
@@ -677,6 +678,7 @@ public partial class MainWindow : Window
         _professionalTranscriptCancellation?.Cancel();
         _dialogueAnalysisCancellation?.Cancel();
         _maskTrackingCancellation?.Cancel();
+        _reframeCancellation?.Cancel();
         _stabilizationCancellation?.Cancel();
         _mediaOperationCancellation?.Cancel();
         _mediaIngestCancellation?.Cancel();
@@ -789,6 +791,7 @@ public partial class MainWindow : Window
         double leftWidth, double rightWidth, bool isRecovery)
     {
         _maskTrackingCancellation?.Cancel();
+        _reframeCancellation?.Cancel();
         _effectHistoryTimer.Stop();
         _pendingEdit = null;
         _liveTimelineDirty = false;
