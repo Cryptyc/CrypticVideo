@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Avalonia.Controls;
 using Avalonia.Threading;
 using CrypticVideo.Models;
 using CrypticVideo.Services;

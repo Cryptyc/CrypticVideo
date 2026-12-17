@@ -359,7 +359,7 @@ internal static class IntelligentMediaSearch
                 for (int i = 0; i < header.Items.Length; i++)
                 {
                     var item = header.Items[i];
-                    if (sourceWindow is { } bounds && (item.Time is not double t || t < bounds.Start || t >= bounds.End)) continue;
+                    if (sourceWindow is { } bounds && (!double.IsFinite(item.Time) || item.Time < bounds.Start || item.Time >= bounds.End)) continue;
                     var score = TextScore(item.Text, query);
                     if (perAssetLimit > 0 || sourceWindow.HasValue)
                     {

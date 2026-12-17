@@ -118,10 +118,10 @@ internal static class GpuAdvancedContractTests
             var payload=GpuDenseMaskFrame.Get(evaluated.Layers,evaluated.Times);
             Require(payload?.Count==1 && evaluated.Layers[0].MaskBank[0].X==4 &&
                 payload.Pack().All(v=>v==32768),"Dense alpha plan packing and 16-bit interpolation.");
-            bool rejected=false;
+            bool denseCopyRejected=false;
             try { GpuDenseMaskFrame.Get(evaluated.Layers.ToArray(),evaluated.Times); }
-            catch(InvalidOperationException){rejected=true;}
-            Require(rejected,"Copied native constants cannot silently lose dense alpha.");
+            catch(InvalidOperationException){denseCopyRejected=true;}
+            Require(denseCopyRejected,"Copied native constants cannot silently lose dense alpha.");
         }
         var graph = GpuCompositePlan.Build(Sequence(adjustment),
             Array.Empty<MediaAsset>());
@@ -556,9 +556,9 @@ internal static class GpuAdvancedContractTests
                 foreach (var effects in new[] { new ClipEffects(Grade: secondaryHdr),
                     new ClipEffects(EffectStack: new[] { StackEffectRules.Create(StackEffectKind.ColourLook, secondaryHdr) }) })
                 {
-                    var candidate=Sequence(clip with {Effects=effects}) with {ColourSettings=sequence.ColourSettings};
+                    var secondaryCandidate=Sequence(clip with {Effects=effects}) with {ColourSettings=sequence.ColourSettings};
                     bool refused=false;
-                    try { GpuCompositePlan.Build(candidate,new[]{asset},nativeHdr:true,
+                    try { GpuCompositePlan.Build(secondaryCandidate,new[]{asset},nativeHdr:true,
                         deliveryCanvas:true,deliveryWidth:1920,deliveryHeight:1080); }
                     catch(NotSupportedException){refused=true;}
                     Require(refused,"Unqualified base and stacked HDR secondaries must fail closed.");
@@ -687,15 +687,15 @@ internal static class GpuAdvancedContractTests
                     try {GpuCompositePlan.BuildHdrMonitor(mixedSequence,new[]{mixedAsset},1920,1080);}
                     catch(NotSupportedException){mixedRefused=true;}
                     Require(mixedRefused,"Unqualified mixed transfer must not reach live HDR presentation");
-                    var mixed=GpuCompositePlan.Build(mixedSequence,new[]{mixedAsset},nativeHdr:true,deliveryCanvas:true,
+                    var mixedTransferPlan=GpuCompositePlan.Build(mixedSequence,new[]{mixedAsset},nativeHdr:true,deliveryCanvas:true,
                         deliveryWidth:1920,deliveryHeight:1080);
-                    Require(mixed.NativeHdrProfile==profile &&
-                        mixed.HdrSourceProfiles().SequenceEqual(new[]{(int)sourceInfo.Profile}),
+                    Require(mixedTransferPlan.NativeHdrProfile==profile &&
+                        mixedTransferPlan.HdrSourceProfiles().SequenceEqual(new[]{(int)sourceInfo.Profile}),
                         "explicit source transfer survives parity-gated HDR delivery planning");
-                    var header=NativeExportWorker.Header(mixed.SourcePaths,1920,1080,"fixture.mp4",
+                    var header=NativeExportWorker.Header(mixedTransferPlan.SourcePaths,1920,1080,"fixture.mp4",
                         true,sequence.FrameRate.Numerator,sequence.FrameRate.Denominator,20000,120,
-                        (int)profile,geometry:mixed.Layers.Select(l=>l.DeliveryGeometry).ToArray(),
-                        hdrSourceProfiles:mixed.HdrSourceProfiles(),hdrPeakNits:1000,sdrWhiteNits:203);
+                        (int)profile,geometry:mixedTransferPlan.Layers.Select(l=>l.DeliveryGeometry).ToArray(),
+                        hdrSourceProfiles:mixedTransferPlan.HdrSourceProfiles(),hdrPeakNits:1000,sdrWhiteNits:203);
                     Require(BitConverter.ToInt32(header,header.Length-12)==1000 &&
                         BitConverter.ToInt32(header,header.Length-8)==203 &&
                         BitConverter.ToInt32(header,header.Length-4)==(int)sourceInfo.Profile,

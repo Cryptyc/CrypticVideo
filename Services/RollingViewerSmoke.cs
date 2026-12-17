@@ -321,7 +321,7 @@ internal static class RollingViewerSmoke
             surface.FrameSubmitted += (t, _, _, current) =>
             {
                 if (!current) return;
-                int frame = SequenceTimecode.FrameAt(t, rate);
+                long frame = SequenceTimecode.FrameAt(t, rate);
                 for (int i = 0; i < rolling.Spans.Count; i++)
                 {
                     var span = rolling.Spans[i];

@@ -419,7 +419,7 @@ internal static partial class Vst3RealtimePreview
     // through the parent's existing clip filter graph, then place the result
     // on the parent sample clock. No child wet file or entire-sequence buffer.
     private static async IAsyncEnumerable<byte[]> NestedInput(RenderSequence isolated,
-        RenderClip clip, double origin, double end, long total, Func<string, SessionFactory> forStage,
+        RenderClip clip, double origin, double end, long total, Func<string, int, SessionFactory> forStage,
         [EnumeratorCancellation] CancellationToken token, CancellationTokenSource owner, int channels = 2)
     {
         var first = Math.Clamp(Samples(clip.Start) - Samples(origin), 0, total);
