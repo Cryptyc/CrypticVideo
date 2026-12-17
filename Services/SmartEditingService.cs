@@ -48,11 +48,12 @@ internal static class SmartEditingService
         IEnumerable<SmartEditRange> selected, double duration, double fps,
         double handles = 0, double joinGap = 0)
     {
-        if (fps < 1 || fps > 240 || !double.IsFinite(duration) || duration <= 0 ||
+        if (!double.IsFinite(fps) || fps < 1 || fps > 240 || !double.IsFinite(duration) || duration <= 0 ||
             !double.IsFinite(handles) || handles < 0 ||
             !double.IsFinite(joinGap) || joinGap < 0)
             throw new ArgumentException("Invalid range parameters.");
-        var ranges = selected.Select(c => new SmartEditRange(
+        var ranges = selected.Where(c => double.IsFinite(c.Start) && double.IsFinite(c.End) && c.End > c.Start)
+            .Select(c => new SmartEditRange(
                 Math.Max(0, Math.Floor(Math.Max(0,c.Start-handles)*fps)/fps),
                 Math.Min(duration,Math.Ceiling(Math.Min(duration,c.End+handles)*fps)/fps),
                 c.Label))
@@ -162,7 +163,7 @@ internal static class SmartEditingService
             var end=boundaries[i+1];
             if(end-from >= 1d/fps)
                 scenes.Add(new SmartEditRange(from,end,$"Scene {scenes.Count+1:00}"));
-            if(scenes.Count>=1000)break;
+            if(scenes.Count>1000) throw new InvalidOperationException("Too many scenes. Select a shorter clip.");
         }
         return scenes;
     }
@@ -190,11 +191,14 @@ internal static class SmartEditingService
         var sb=new StringBuilder();
         while(await process.StandardError.ReadLineAsync(token) is { } line)
         {
-            if (sb.Length < 2_000_000 &&
-                (line.Contains("silence_",StringComparison.Ordinal) ||
+            if ((line.Contains("silence_",StringComparison.Ordinal) ||
                  line.Contains("showinfo",StringComparison.OrdinalIgnoreCase) &&
                  line.Contains("pts_time:",StringComparison.Ordinal)))
+            {
+                if (sb.Length + line.Length > 2_000_000)
+                    throw new InvalidOperationException("Analysis exceeds the diagnostic limit. Select a shorter clip.");
                 sb.AppendLine(line);
+            }
         }
         await process.WaitForExitAsync(token);
         token.ThrowIfCancellationRequested();
@@ -217,14 +221,15 @@ internal static class SmartEditingService
         var peers=source.Clips.Where(c=>c.Id==selected.Id ||
             !string.IsNullOrEmpty(selected.LinkGroupId) &&
             c.LinkGroupId==selected.LinkGroupId).ToArray();
-        if (peers.Any(c=>c.SourceSequenceId is not null || c.TimeRemap.Enabled ||
+        if (peers.Any(c=>c.SourceSequenceId is not null || c.TimeRemap.Enabled || c.MulticamGroupId.Length>0 ||
             c.Start!=selected.Start || Math.Abs(c.Duration-selected.Duration)>.05 ||
             Math.Abs(c.SourceIn-selected.SourceIn)>.05))
             throw new InvalidOperationException(
                 "Linked clips must be aligned and free of time-remapping.");
         if (ranges.Count==0 || ranges.Count>500)
             throw new ArgumentException("Select between 1 and 500 ranges.");
-        var merged=Merge(ranges,selected.Duration,project.FrameRate);
+        var fps=source.Settings.FrameRate.Value;
+        var merged=Merge(ranges,selected.Duration,fps);
         if (merged.Count==0)throw new ArgumentException("No valid edit ranges.");
         // Construct each clip before modifying project state, so a failed
         // source trim cannot leave a half-created sequence behind.
@@ -240,12 +245,12 @@ internal static class SmartEditingService
                 clone.KeepKeyframesInRange(range.Start,range.End);
                 clone.ClampTransitionsToDuration(range.Duration);
                 // Preserve a fade only when the source boundary is retained.
-                if(range.Start>1d/project.FrameRate)
+                if(range.Start>1d/fps)
                 {
                     clone.VideoFadeIn=0;
                     clone.AudioFadeIn=0;
                 }
-                if(range.End<peer.Duration-1d/project.FrameRate)
+                if(range.End<peer.Duration-1d/fps)
                 {
                     clone.VideoFadeOut=0;
                     clone.AudioFadeOut=0;
