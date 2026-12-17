@@ -3,7 +3,7 @@
 CrypticVideo's **native project format** remains the only full-fidelity source
 of truth. Interchange exports contain portable editorial timelines; effects
 which other editors cannot interpret are **reported, not silently claimed to
-be transferred**. The File menu offers three distinct formats.
+be transferred**. The File menu offers four distinct formats.
 
 ## Supported interchange formats
 
@@ -11,10 +11,10 @@ be transferred**. The File menu offers three distinct formats.
 | --- | --- | --- | --- | --- |
 | **OpenTimelineIO** (`.otio`) | Yes | Yes | Named video/audio tracks, media paths, gaps, markers, nested stacks, constant speed/freeze | Standard overlapping dissolve via `Transition.1` with rational `in_offset`/`out_offset` |
 | **Final Cut Pro 7 XML** (`.xml`, `.xmeml`) | Yes | Yes | FCP7 `xmeml` v1–v5, named video/audio tracks, media `file/pathurl`, clip in/out/start/end, markers and constant forward speed | Video Cross Dissolve and audio Cross Fade `transitionitem`; advanced transitions reported |
+| **Modern Final Cut Pro FCPXML** (`.fcpxml`) | Yes (media cuts) | Yes (connected media lanes) | Rational times, source timecode, original media references, markers, explicit picture/audio | Effects, transitions and retimes require manual conform |
 | **CMX3600 EDL** (`.edl`) | Yes | Yes | One V1 picture track, cuts, file-path comments, clip names and timecode; `B` events carry linked source audio | `D NNN` dissolve duration, compatible `M2` speed lines; wipes are imported as cuts with warnings |
 
-**Not supported:** modern Final Cut Pro X **FCPXML** (an unrelated XML
-schema), AAF, Premiere's proprietary XML extensions, native effect plugins,
+**Not supported:** binary AAF, FCPXML bundles/compound and multicam edits, Premiere's proprietary XML extensions, native effect plugins,
 masks, grading, most advanced transitions, nested FCP7 XML references and
 round-tripping complex titles/graphics without a rendered intermediate.
 
@@ -26,8 +26,8 @@ as constant speeds for portable formats and reported.
 ## Export
 
 1. Open the sequence to hand off.
-2. Choose **File → Export Timeline (OTIO / FCP7 XML / EDL)…**.
-3. Select `.otio`, `.xml`/`.xmeml`, or `.edl` in the save picker.
+2. Choose **File → Export Timeline (OTIO / FCP7 XML / FCPXML / EDL)…**.
+3. Select `.otio`, `.xml`/`.xmeml`, `.fcpxml`, or `.edl` in the save picker.
 4. A compatibility report appears if unsupported material is detected.
    It is also written to `<export_filename>.report.txt`, next to the
    exported file, when writable.
@@ -45,7 +45,7 @@ overlaps stay in the same track with a native dissolve element.
 
 ## Import
 
-1. Choose **File → Import Timeline (OTIO / FCP7 XML / EDL)…**.
+1. Choose **File → Import Timeline (OTIO / FCP7 XML / FCPXML / EDL)…**.
 2. Choose a file. Imported edits become a **new sequence**, never replace
    your active sequence.
 3. Existing project media are reused by path; supported online sources
@@ -152,3 +152,7 @@ The harness now has **24 checks**, including six interchange cases:
 No CI workflows or build checks were added. Run Windows/.NET compilation
 and the above manual tests on a real workstation before merging; the
 source-only changes cannot guarantee 1:1 interpretation by every NLE.
+
+## Modern FCPXML (PR 18 initial implementation)
+
+The new adapter targets the media-cut subset of FCPXML 1.10. It reads original-media URLs (and legacy asset src), rational source and record times, nonzero sequence timecode, connected asset-clip offsets, media component selection and markers. Export uses a gap-based spine with separate connected picture and sound lanes, with compatibility notes. It does not claim a faithful native FCP magnetic storyline, retiming, dissolves, compound clips, multicam, roles or effect mapping. Inspect every reported loss. No third-party AAF adapter is bundled. The new tests exercise a rational-frame round trip and independent external XML coordinates; Windows compilation and real Final Cut Pro/Resolve exchange are still required.

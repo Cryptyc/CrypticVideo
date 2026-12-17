@@ -1134,14 +1134,14 @@ internal static partial class TimelineInterchangeService
 
             var video = stack.Video.ToList();
             var audio = stack.Audio.ToList();
+            if (video.Count == 0) video.Add(new TrackPlan { Name = "V1" });
+            if (audio.Count == 0) audio.Add(new TrackPlan { Name = "A1" });
             while (video.Count + audio.Count > EditorProject.MaxTracks)
             {
                 if (audio.Count > 1 && audio.Count >= video.Count) audio.RemoveAt(audio.Count - 1);
                 else video.RemoveAt(video.Count - 1);
                 Warnings.Add($"{{0}} track(s) beyond the {EditorProject.MaxTracks}-track limit were left out.");
             }
-            if (video.Count == 0) video.Add(new TrackPlan { Name = "V1" });
-            if (audio.Count == 0) audio.Add(new TrackPlan { Name = "A1" });
 
             // Editor order: video top-first (Vn…V1), then audio An…A1.
             var ordered = Enumerable.Range(0, video.Count).Reverse()

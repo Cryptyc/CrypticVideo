@@ -6315,6 +6315,68 @@ Check("OTIO round-trip retains tracks, media, markers and overlapping dissolve",
         "OTIO built clips without the dissolve");
 });
 
+Check("FCPXML round-trip preserves rational frames, media components and markers", () =>
+{
+    var project = new EditorProject();
+    var sequence = project.ActiveSequence;
+    sequence.Settings = SequenceSettings.Default with
+    {
+        FrameRate = SequenceFrameRate.Fps29_97, DropFrame = true
+    };
+    var media = new MediaAsset
+    {
+        FilePath = Path.Combine(Path.GetTempPath(), "FCPXML # camera.mov"),
+        DurationSeconds = 60, HasVideo = true, HasAudio = true
+    };
+    project.Media.Add(media);
+    var rate = sequence.Settings.FrameRate;
+    sequence.Clips.Add(new TimelineClip
+    {
+        Name = "Picture", MediaId = media.Id, TrackIndex = 2,
+        Start = SequenceTimecode.SecondsAt(30, rate),
+        Duration = SequenceTimecode.SecondsAt(90, rate),
+        SourceIn = SequenceTimecode.SecondsAt(15, rate)
+    });
+    sequence.Markers.Add(new TimelineMarker("m1", SequenceTimecode.SecondsAt(42, rate), "Note"));
+    var exported = TimelineInterchangeService.ExportFcpxml(project, sequence);
+    var plan = TimelineInterchangeService.ParseFcpxml(exported.Text, Path.GetTempPath(),
+        SequenceSettings.Default);
+    Expect(plan.FrameRate == rate && plan.DropFrame, "FCPXML lost rational rate");
+    var picture = plan.Root.Video.SelectMany(t => t.Items).Single();
+    var sound = plan.Root.Audio.SelectMany(t => t.Items).Single();
+    Expect(SequenceTimecode.FrameAt(picture.Start, rate) == 30 &&
+        SequenceTimecode.FrameAt(picture.Duration, rate) == 90 &&
+        SequenceTimecode.FrameAt(picture.SourceStart, rate) == 15 &&
+        sound.Start == picture.Start, "FCPXML lost clip geometry");
+    Expect(TimelineInterchangeService.MediaNeeds(plan).Single().Path == media.FilePath,
+        "FCPXML lost encoded media path");
+    Expect(plan.Root.Markers.Any(m => m.Name == "Note" &&
+        SequenceTimecode.FrameAt(m.Time, rate) == 42), "FCPXML lost marker");
+});
+
+Check("FCPXML external connected clip coordinates and loss warnings", () =>
+{
+    var xml = """
+        <fcpxml version="1.10"><resources>
+          <format id="f" frameDuration="1/25s" width="1920" height="1080"/>
+          <asset id="a" start="100s" duration="30s" hasVideo="1" hasAudio="1">
+            <media-rep kind="original-media" src="source.mov"/>
+          </asset>
+        </resources><event><project name="External"><sequence format="f" tcStart="3600s">
+          <spine><asset-clip ref="a" offset="3602s" start="104s" duration="8s">
+            <asset-clip ref="a" lane="1" offset="106s" start="110s" duration="2s" srcEnable="video">
+              <adjust-transform/>
+            </asset-clip><marker start="107s" value="Review"/>
+          </asset-clip></spine>
+        </sequence></project></event></fcpxml>
+        """;
+    var plan = TimelineInterchangeService.ParseFcpxml(xml, Path.GetTempPath(), SequenceSettings.Default);
+    Expect(plan.Root.Video.Count == 2 && plan.Root.Audio.Count == 1, "FCPXML component routing");
+    Expect(plan.Root.Video[1].Items.Single().Start == 4, "Connected clip offset");
+    Expect(plan.Root.Markers.Single().Time == 5, "Source-relative marker offset");
+    Expect(plan.Warnings.Count > 0, "Unsupported transform not reported");
+});
+
 Check("FCP7 XML round-trip retains rational fps, tracks and dissolves", () =>
 {
     var project = new EditorProject();

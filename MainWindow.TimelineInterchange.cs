@@ -6,7 +6,7 @@ using CrypticVideo.Services;
 
 namespace CrypticVideo;
 
-/// <summary>File ▸ Import/Export Timeline (OTIO, FCP7 XML and CMX3600 EDL).</summary>
+/// <summary>File ▸ Import/Export Timeline (OTIO, FCP7 XML, FCPXML and CMX3600 EDL).</summary>
 public partial class MainWindow
 {
     private const string InterchangeScopeNote =
@@ -42,6 +42,10 @@ public partial class MainWindow
                     {
                         Patterns = new[] { "*.xml", "*.xmeml" }
                     },
+                    new FilePickerFileType("Final Cut Pro FCPXML (.fcpxml)")
+                    {
+                        Patterns = new[] { "*.fcpxml" }
+                    },
                     new FilePickerFileType("CMX3600 EDL — V1 picture track (.edl)")
                     {
                         Patterns = new[] { "*.edl" }
@@ -57,14 +61,16 @@ public partial class MainWindow
                 ".otio" => "OpenTimelineIO",
                 ".xml" or ".xmeml" => "Final Cut Pro 7 XML",
                 ".edl" => "CMX3600 EDL",
+                ".fcpxml" => "Final Cut Pro FCPXML",
                 _ => throw new InvalidDataException(
-                    "Export timeline as .otio, .xml/.xmeml or .edl.")
+                    "Export timeline as .otio, .xml/.xmeml, .fcpxml or .edl.")
             };
             var result = extension switch
             {
                 ".xml" or ".xmeml" =>
                     TimelineInterchangeService.ExportFcp7Xml(_project, sequence),
                 ".edl" => TimelineInterchangeService.ExportEdl(_project, sequence),
+                ".fcpxml" => TimelineInterchangeService.ExportFcpxml(_project, sequence),
                 _ => TimelineInterchangeService.ExportOtio(_project, sequence)
             };
             await AtomicFile.WriteAllTextAsync(path, result.Text,
@@ -115,7 +121,7 @@ public partial class MainWindow
     {
         var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
         {
-            Title = "Import a timeline as a new sequence (OTIO / FCP7 XML / EDL)",
+            Title = "Import a timeline as a new sequence (OTIO / FCP7 XML / FCPXML / EDL)",
             AllowMultiple = false,
             FileTypeFilter = new[]
             {
@@ -126,6 +132,10 @@ public partial class MainWindow
                 new FilePickerFileType("Final Cut Pro 7 XML (.xml, .xmeml)")
                 {
                     Patterns = new[] { "*.xml", "*.xmeml" }
+                },
+                new FilePickerFileType("Final Cut Pro FCPXML (.fcpxml)")
+                {
+                    Patterns = new[] { "*.fcpxml" }
                 },
                 new FilePickerFileType("CMX3600 EDL (.edl)")
                 {
@@ -168,10 +178,11 @@ public partial class MainWindow
                 ".otio" => TimelineInterchangeService.ParseOtio(text, directory),
                 ".xml" or ".xmeml" => TimelineInterchangeService.ParseFcp7Xml(
                     text, directory, _project.SequenceSettings),
+                ".fcpxml" => TimelineInterchangeService.ParseFcpxml(text, directory, _project.SequenceSettings),
                 ".edl" => TimelineInterchangeService.ParseEdl(
                     text, directory, _project.SequenceSettings),
                 _ => throw new InvalidDataException(
-                    "Unsupported timeline format. Choose .otio, .xml/.xmeml or .edl.")
+                    "Unsupported timeline format. Choose .otio, .xml/.xmeml, .fcpxml or .edl.")
             };
             var warnings = new List<string>(plan.Warnings);
 

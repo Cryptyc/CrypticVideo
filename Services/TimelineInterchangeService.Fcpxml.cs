@@ -1,0 +1,314 @@
+using System.Globalization;
+using System.Text;
+using System.Xml;
+using System.Xml.Linq;
+using CrypticVideo.Models;
+
+namespace CrypticVideo.Services;
+
+internal static partial class TimelineInterchangeService
+{
+    // FCPXML is not xmeml. Keep its magnetic-timeline coordinate conversion
+    // at the adapter boundary; the existing plan owns native sequence creation.
+    public static InterchangeExport ExportFcpxml(EditorProject project, EditorSequence sequence)
+    {
+        var warnings = new Warnings();
+        var settings = sequence.Settings;
+        var rate = settings.FrameRate;
+        string Time(long frames) => FormattableString.Invariant(
+            $"{checked(frames * (long)rate.Denominator)}/{rate.Numerator}s");
+        long Frame(double seconds) => SequenceTimecode.FrameAt(seconds, rate);
+        var assets = project.Media.GroupBy(a => a.Id).ToDictionary(g => g.Key, g => g.First());
+        var resources = new XElement("resources", new XElement("format",
+            new XAttribute("id", "r1"), new XAttribute("frameDuration", Time(1)),
+            new XAttribute("width", settings.Width), new XAttribute("height", settings.Height)));
+        var ids = new Dictionary<string, string>(StringComparer.Ordinal);
+        var gap = new XElement("gap", new XAttribute("name", "Timeline"),
+            new XAttribute("offset", "0s"), new XAttribute("start", "0s"));
+        long end = 0;
+        int count = 0, nextVideo = 1, nextAudio = -1;
+
+        string Resource(MediaAsset asset)
+        {
+            if (ids.TryGetValue(asset.Id, out var id)) return id;
+            id = "r" + (ids.Count + 2).ToString(CultureInfo.InvariantCulture);
+            ids.Add(asset.Id, id);
+            var element = new XElement("asset", new XAttribute("id", id),
+                new XAttribute("name", asset.Name ?? Path.GetFileName(asset.FilePath)),
+                new XAttribute("start", Time(SourceTimecodeFrames(asset, settings))),
+                new XAttribute("duration", Time(Math.Max(1, Frame(asset.DurationSeconds)))),
+                new XAttribute("hasVideo", asset.HasVideo ? "1" : "0"),
+                new XAttribute("hasAudio", asset.HasAudio ? "1" : "0"),
+                new XElement("media-rep", new XAttribute("kind", "original-media"),
+                    new XAttribute("src", FileUrl(asset.FilePath))));
+            resources.Add(element);
+            return id;
+        }
+
+        void WriteTrack(int track, bool audio, bool embedded)
+        {
+            var clips = sequence.Clips.Where(c => c.TrackIndex == track &&
+                (embedded ? assets.TryGetValue(c.MediaId, out var a) &&
+                    PlaysEmbeddedAudio(sequence, c, a) : c.IsAudio == audio));
+            foreach (var lane in Lanes(clips, rate, warnings))
+            {
+                int number = audio ? nextAudio-- : nextVideo++;
+                foreach (var placed in lane)
+                {
+                    var clip = placed.Clip;
+                    if (clip.Title is not null || clip.IsAdjustmentLayer ||
+                        !string.IsNullOrEmpty(clip.SourceSequenceId) ||
+                        !assets.TryGetValue(clip.MediaId, out var asset) ||
+                        string.IsNullOrWhiteSpace(asset.FilePath))
+                    {
+                        warnings.Add("{0} generated, nested or unreferenced clip(s) omitted from FCPXML.");
+                        continue;
+                    }
+                    var frames = placed.End - placed.Start;
+                    var timing = ClipTiming(clip, frames, rate, warnings);
+                    if (timing.Freeze || Math.Abs(timing.Speed - 1) > 1e-6)
+                        warnings.Add("{0} retimed clip(s) exported as unretimed reference edits; reconform required.");
+                    if (HasTransitionOrFade(clip))
+                        warnings.Add("{0} clip(s) with fades or dissolves require manual transition recreation in FCPXML.");
+                    // Absolute source time includes the asset's declared timecode.
+                    var source = SourceTimecodeFrames(asset, settings) + timing.SourceStart;
+                    gap.Add(new XElement("asset-clip",
+                        new XAttribute("name", clip.Name ?? ""),
+                        new XAttribute("ref", Resource(asset)),
+                        new XAttribute("lane", number),
+                        new XAttribute("offset", Time(placed.Start)),
+                        new XAttribute("start", Time(source)),
+                        new XAttribute("duration", Time(frames)),
+                        new XAttribute("srcEnable", audio ? "audio" : "video")));
+                    end = Math.Max(end, placed.End);
+                    count++;
+                }
+            }
+        }
+
+        for (int i = sequence.VideoTrackCount - 1; i >= 0; i--)
+        {
+            if (!sequence.Tracks[i].Visible)
+            {
+                warnings.Add("{0} hidden picture track(s) omitted from FCPXML.");
+                // Hidden video does not necessarily mute its embedded audio.
+            }
+            else WriteTrack(i, false, false);
+        }
+        for (int i = sequence.Tracks.Count - 1; i >= sequence.VideoTrackCount; i--)
+        {
+            if (i < sequence.AudioTracks.Length && sequence.AudioTracks[i].Mute)
+                warnings.Add("{0} muted audio track(s) omitted from FCPXML.");
+            else WriteTrack(i, true, false);
+        }
+        for (int i = sequence.VideoTrackCount - 1; i >= 0; i--)
+            WriteTrack(i, true, true);
+
+        foreach (var marker in sequence.Markers.OrderBy(m => m.Time))
+        {
+            var frame = Frame(marker.Time);
+            end = Math.Max(end, frame + 1);
+            gap.Add(new XElement("marker", new XAttribute("start", Time(frame)),
+                new XAttribute("duration", Time(1)), new XAttribute("value", marker.Name)));
+        }
+        if (count == 0) throw new InvalidDataException("No portable FCPXML clip events to export.");
+        gap.SetAttributeValue("duration", Time(end));
+        var document = new XElement("fcpxml", new XAttribute("version", "1.10"), resources,
+            new XElement("event", new XAttribute("name", "CrypticVideo"),
+                new XElement("project", new XAttribute("name", sequence.Name),
+                    new XElement("sequence", new XAttribute("format", "r1"),
+                        new XAttribute("duration", Time(end)), new XAttribute("tcStart", "0s"),
+                        new XAttribute("tcFormat", settings.UsesDropFrame ? "DF" : "NDF"),
+                        new XElement("spine", gap)))));
+        AddUnsupportedFeatureWarnings(sequence, warnings, "FCPXML");
+        warnings.Add("FCPXML uses a gap-based spine with connected media lanes; verify lane layout and source formats in the receiving editor.");
+        return new InterchangeExport("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<!DOCTYPE fcpxml>\n" +
+            document.ToString(), count, warnings.ToList());
+    }
+
+    public static ImportPlan ParseFcpxml(string xml, string? baseDirectory, SequenceSettings fallback)
+    {
+        if (Encoding.UTF8.GetByteCount(xml) > MaxImportBytes)
+            throw new InvalidDataException("FCPXML timeline is larger than 64 MB.");
+        XDocument document;
+        try
+        {
+            using var reader = XmlReader.Create(new StringReader(xml), new XmlReaderSettings
+            {
+                DtdProcessing = DtdProcessing.Ignore, XmlResolver = null,
+                MaxCharactersInDocument = MaxImportBytes
+            });
+            document = XDocument.Load(reader, LoadOptions.None);
+        }
+        catch (XmlException ex)
+        {
+            throw new InvalidDataException("Invalid FCPXML document.", ex);
+        }
+
+        var doc = document.Root;
+        if (doc?.Name != "fcpxml")
+            throw new InvalidDataException("Expected a modern FCPXML document.");
+        var projects = doc.Descendants("project").Take(2).ToArray();
+        var sequence = projects.FirstOrDefault()?.Element("sequence");
+        var spine = sequence?.Element("spine");
+        if (spine is null)
+            throw new InvalidDataException("FCPXML contains no readable project sequence.");
+        var warnings = new Warnings();
+        if (projects.Length > 1)
+            warnings.Add("FCPXML contains multiple projects; only the first is imported.");
+        var resources = doc.Element("resources")?.Elements()
+            .Where(e => e.Attribute("id") is not null).ToArray() ?? Array.Empty<XElement>();
+        var byId = new Dictionary<string, XElement>(StringComparer.Ordinal);
+        foreach (var element in resources)
+            if (!byId.TryAdd((string)element.Attribute("id")!, element))
+                throw new InvalidDataException("Duplicate FCPXML resource identifier.");
+        XElement? Resource(string? id) =>
+            id is not null && byId.TryGetValue(id, out var element) ? element : null;
+        var format = Resource((string?)sequence!.Attribute("format"));
+        var frameDuration = FcpSeconds((string?)format?.Attribute("frameDuration"));
+        var rate = frameDuration is > 0 ? SequenceFrameRate.Nearest(1 / frameDuration.Value) : null;
+        if (rate is null)
+            warnings.Add("FCPXML frame duration is missing or unsupported; active sequence rate is used.");
+        int Dimension(string key) => int.TryParse((string?)format?.Attribute(key),
+            NumberStyles.Integer, CultureInfo.InvariantCulture, out int n) ? n : 0;
+        var root = new StackPlan { Name = (string?)projects[0].Attribute("name") ?? "FCPXML timeline" };
+        var video = new SortedDictionary<int, TrackPlan>();
+        // Keep embedded sound in dedicated lanes even when independent audio
+        // exists: the shared sequence builder suppresses implicit audio then.
+        var audio = new SortedDictionary<(int Lane, bool Embedded), TrackPlan>();
+        int events = 0;
+        double origin = FcpSeconds((string?)sequence.Attribute("tcStart")) ?? 0;
+
+        void Add(ItemPlan item, int lane, bool sound, bool embedded)
+        {
+            TrackPlan track;
+            if (sound)
+            {
+                var key = (Math.Abs(lane), embedded);
+                if (!audio.TryGetValue(key, out track!))
+                    audio.Add(key, track = new TrackPlan { Name = embedded ?
+                        "Embedded audio " + lane : "Audio " + key.Item1 });
+            }
+            else
+            {
+                if (!video.TryGetValue(lane, out track!))
+                    video.Add(lane, track = new TrackPlan { Name = "Video " + lane });
+            }
+            track.Items.Add(item);
+            track.Duration = Math.Max(track.Duration, item.Start + item.Duration);
+        }
+
+        void Read(XElement container, double parentPosition, double parentSource, int depth,
+            int parentLane)
+        {
+            if (depth > MaxNestingDepth)
+                throw new InvalidDataException("FCPXML connected clip nesting exceeds the limit.");
+            double cursor = parentSource;
+            foreach (var node in container.Elements())
+            {
+                string kind = node.Name.LocalName;
+                if (kind == "marker")
+                {
+                    var marker = FcpSeconds((string?)node.Attribute("start"));
+                    if (marker.HasValue && root.Markers.Count < 10000)
+                    {
+                        var at = parentPosition + marker.Value - parentSource;
+                        if (at is >= 0 and <= 86400)
+                            root.Markers.Add((at, (string?)node.Attribute("value") ?? "Marker"));
+                    }
+                    continue;
+                }
+                if (kind is not ("asset-clip" or "gap"))
+                {
+                    if (kind is not ("note" or "metadata"))
+                        warnings.Add("{0} unsupported FCPXML element(s), including transitions/effects or compound clips, require manual conform.");
+                    continue;
+                }
+                if (++events > 100000)
+                    throw new InvalidDataException("FCPXML contains more than 100,000 events.");
+                var offset = FcpSeconds((string?)node.Attribute("offset")) ?? cursor;
+                var duration = FcpSeconds((string?)node.Attribute("duration"));
+                var resource = Resource((string?)node.Attribute("ref"));
+                var assetStart = FcpSeconds((string?)resource?.Attribute("start")) ?? 0;
+                var source = FcpSeconds((string?)node.Attribute("start")) ??
+                    (kind == "gap" ? 0 : assetStart);
+                var position = parentPosition + offset - parentSource;
+                if (!duration.HasValue || duration.Value <= 0 ||
+                    position < -1e-6 || position + duration.Value > 86400 ||
+                    source < 0 || source > 86400)
+                {
+                    warnings.Add("{0} invalid or out-of-range FCPXML event(s) omitted.");
+                    continue;
+                }
+                position = Math.Max(0, position);
+                cursor = Math.Max(cursor, offset + duration.Value);
+                int.TryParse((string?)node.Attribute("lane"), NumberStyles.Integer,
+                    CultureInfo.InvariantCulture, out var relativeLane);
+                if (relativeLane is < -1024 or > 1024)
+                    throw new InvalidDataException("FCPXML lane is outside the supported range.");
+                var lane = parentLane + relativeLane;
+                if (kind == "asset-clip")
+                {
+                    var representation = resource?.Elements("media-rep")
+                        .FirstOrDefault(e => (string?)e.Attribute("kind") == "original-media");
+                    var url = (string?)representation?.Attribute("src") ??
+                        (string?)resource?.Attribute("src") ?? "";
+                    var path = LocalPathFromUrl(url, baseDirectory);
+                    if (resource?.Name != "asset" || path is null)
+                        warnings.Add("{0} FCPXML clip(s) without a usable original media path omitted.");
+                    else if ((string?)node.Attribute("enabled") == "0")
+                        warnings.Add("{0} disabled FCPXML clip(s) omitted.");
+                    else if (source + 1e-6 < assetStart)
+                        warnings.Add("{0} FCPXML clip(s) start before the available source range and were omitted.");
+                    else
+                    {
+                        if (node.Element("timeMap") is not null)
+                            warnings.Add("{0} FCPXML retime(s) imported as unretimed reference edits; reconform required.");
+                        var item = new ItemPlan((string?)node.Attribute("name") ?? Path.GetFileName(path),
+                            position, duration.Value, source, path, null, 1, false,
+                            assetStart, FcpSeconds((string?)resource.Attribute("duration")));
+                        var enable = (string?)node.Attribute("srcEnable") ?? "all";
+                        bool picture = enable != "audio" && (string?)resource.Attribute("hasVideo") != "0";
+                        bool sound = enable != "video" && (string?)resource.Attribute("hasAudio") == "1";
+                        if (picture) Add(item, lane, false, false);
+                        if (sound) Add(item, lane, true, picture);
+                        if (!picture && !sound)
+                            warnings.Add("{0} FCPXML clip(s) have no enabled media component.");
+                    }
+                }
+                Read(node, position, source, depth + 1, lane);
+            }
+        }
+        Read(spine, 0, origin, 0, 0);
+        // A lane is a stacking relationship, not necessarily an overlap-free track.
+        root.Video.AddRange(video.Values);
+        root.Audio.AddRange(audio.Values);
+        if (root.Video.Count + root.Audio.Count == 0)
+            throw new InvalidDataException("FCPXML contains no portable media edits.");
+        var plan = new ImportPlan
+        {
+            Name = root.Name, FrameRate = rate, Width = Dimension("width"),
+            Height = Dimension("height"), Root = root,
+            DropFrame = rate?.SupportsDropFrame == true && (string?)sequence.Attribute("tcFormat") == "DF"
+        };
+        plan.Warnings.AddRange(warnings.ToList());
+        return plan;
+    }
+
+    // FCPXML time values are rational seconds, not locale-sensitive decimals.
+    private static double? FcpSeconds(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text) || !text.EndsWith("s", StringComparison.Ordinal))
+            return null;
+        var parts = text[..^1].Split('/');
+        if (parts.Length is < 1 or > 2 ||
+            !long.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var n))
+            return null;
+        int d = 1;
+        if (parts.Length == 2 && (!int.TryParse(parts[1], NumberStyles.Integer,
+                CultureInfo.InvariantCulture, out d) || d <= 0))
+            return null;
+        var seconds = n / (double)d;
+        return Math.Abs(seconds) <= 172800 ? seconds : null;
+    }
+}
