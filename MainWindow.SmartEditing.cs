@@ -441,6 +441,7 @@ public partial class MainWindow
                 var created=SmartEditingService.Assemble(_project,
                     originSequence,sourceId,merged,
                     "AI Rough Cut "+(_project.Sequences.Count+1).ToString("00"));
+                MarkDirty();
                 SwitchToSequence(created.Id);
                 status.Text=$"Created {created.Name}: {merged.Count} ranges. " +
                     "Review cuts before export.";
