@@ -324,6 +324,76 @@ Check("visual candidate caps preserve separated shots and source windows", () =>
     Expect(trimmed.Length == 2 && trimmed.All(h => h.Time >= 25), "out-of-window samples retained");
 });
 
+Check("reframe position curves remain inside animated zoom envelopes between samples", () =>
+{
+    const double duration = 4;
+    var proposed = Enumerable.Range(0, 17)
+        .Select(i => new MaskTrackPoint(i / 4d, .9, -.8)).ToArray();
+    var variants = new[]
+    {
+        new[] { new ClipKeyframe(ClipKeyframeProperty.Zoom, 0, 2, KeyframeEasing.EaseIn),
+            new ClipKeyframe(ClipKeyframeProperty.Zoom, 1.13, 1, KeyframeEasing.EaseOut),
+            new ClipKeyframe(ClipKeyframeProperty.Zoom, duration, 2) },
+        new[] { new ClipKeyframe(ClipKeyframeProperty.Zoom, 0, 2, KeyframeEasing.Hold),
+            new ClipKeyframe(ClipKeyframeProperty.Zoom, 1.13, 1, KeyframeEasing.Hold),
+            new ClipKeyframe(ClipKeyframeProperty.Zoom, 1.19, 2) },
+        new[] { new ClipKeyframe(ClipKeyframeProperty.Zoom, 0, 2, KeyframeEasing.Bezier)
+            { BezierOut = -.35, BezierIn = -.35, BezierTimeOut = .1, BezierTimeIn = .8 },
+            new ClipKeyframe(ClipKeyframeProperty.Zoom, duration, 2) },
+        Array.Empty<ClipKeyframe>()
+    };
+    foreach (var zoom in variants)
+    {
+        var plan = AutomaticReframePlanning.SafePanKeys(proposed, duration, 2, zoom,
+            960, 540, 540, 540, 24, 100);
+        var x = plan.Select(p => new ClipKeyframe(ClipKeyframeProperty.PositionX, p.Time, p.X)).ToArray();
+        var y = plan.Select(p => new ClipKeyframe(ClipKeyframeProperty.PositionY, p.Time, p.Y)).ToArray();
+        foreach (var key in zoom)
+            Expect(plan.Any(p => ClipKeyframeMath.TimeSlot(p.Time) == ClipKeyframeMath.TimeSlot(key.Time)),
+                "authored zoom boundary was discarded");
+        foreach (var rate in SequenceFrameRate.Standard)
+        for (long frame = 0; frame <= Math.Ceiling(duration * rate.Value); frame++)
+        {
+            double time = Math.Min(duration, frame / rate.Value);
+            double z = ClipKeyframeMath.EvaluateSorted(2, zoom, time);
+            double px = ClipKeyframeMath.EvaluateSorted(0, x, time);
+            double py = ClipKeyframeMath.EvaluateSorted(0, y, time);
+            Expect(Math.Abs(px) <= (960 * z - 540) / 2 + 1e-6 &&
+                Math.Abs(py) <= (540 * z - 540) / 2 + 1e-6, "interpolated pan exposes canvas");
+        }
+        Expect(plan.Any(p => Math.Abs(p.X) > 1), "useful horizontal pan discarded");
+    }
+
+    // A narrow Bezier trough exists between the ordinary quarter-second samples.
+    var narrow = new[]
+    {
+        new ClipKeyframe(ClipKeyframeProperty.Zoom, 0, 2),
+        new ClipKeyframe(ClipKeyframeProperty.Zoom, 1.01, 2, KeyframeEasing.Bezier)
+            { BezierOut = -.35, BezierIn = -.35 },
+        new ClipKeyframe(ClipKeyframeProperty.Zoom, 1.09, 2),
+        new ClipKeyframe(ClipKeyframeProperty.Zoom, duration, 2)
+    };
+    var safe = AutomaticReframePlanning.SafePanKeys(proposed, duration, 2, narrow,
+        960, 540, 540, 540, 24, 100);
+    Expect(safe.Any(p => p.Time > 1.01 && p.Time < 1.09), "Bezier extremum omitted");
+    var safeY = safe.Select(p => new ClipKeyframe(ClipKeyframeProperty.PositionY, p.Time, p.Y)).ToArray();
+    for (int i = 0; i <= 1000; i++)
+    {
+        double time = 1.01 + .08 * i / 1000;
+        double z = ClipKeyframeMath.EvaluateSorted(2, narrow, time);
+        Expect(Math.Abs(ClipKeyframeMath.EvaluateSorted(0, safeY, time)) <=
+            (540 * z - 540) / 2 + 1e-6, "subframe Bezier dip violated");
+    }
+    bool underfillRejected = false, budgetRejected = false;
+    try { AutomaticReframePlanning.SafePanKeys(proposed, duration, .75, Array.Empty<ClipKeyframe>(),
+        960, 540, 540, 540, 24, 100); }
+    catch (InvalidOperationException) { underfillRejected = true; }
+    try { AutomaticReframePlanning.SafePanKeys(proposed, duration, 2, narrow,
+        960, 540, 540, 540, 24, 2); }
+    catch (InvalidOperationException) { budgetRejected = true; }
+    Expect(underfillRejected && budgetRejected, "uncertifiable plan was admitted");
+});
+
 Check("tracking coverage excludes gaps, double-counting and out-of-bounds spans", () =>
 {
     Near(AutomaticReframePlanning.Coverage(new[] { (-1d, 2d), (1d, 3d), (6d, 8d), (9d, 12d) }, 10),
