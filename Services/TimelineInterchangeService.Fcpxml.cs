@@ -199,6 +199,7 @@ internal static partial class TimelineInterchangeService
         // exists: the shared sequence builder suppresses implicit audio then.
         var audio = new SortedDictionary<(int Lane, bool Embedded), TrackPlan>();
         int events = 0;
+        double maximumRecordEnd = 0;
         double origin = FcpSeconds((string?)sequence.Attribute("tcStart")) ?? 0;
 
         void Add(ItemPlan item, int lane, bool sound, bool embedded)
@@ -240,12 +241,14 @@ internal static partial class TimelineInterchangeService
                     }
                     continue;
                 }
-                if (kind is not ("asset-clip" or "gap"))
-                {
-                    if (kind is not ("note" or "metadata" or "adjust-blend" or "adjust-volume" or "timeMap" or "adjust-transform"))
-                        warnings.Add("{0} unsupported FCPXML element(s), including transitions/effects or compound clips, require manual conform.");
-                    continue;
-                }
+                if (kind is "note" or "metadata" or "adjust-blend" or "adjust-volume" or
+                    "timeMap" or "adjust-transform" or "audio-channel-source") continue;
+                bool transition = kind == "transition";
+                bool portable = kind is "asset-clip" or "gap";
+                if (!portable)
+                    warnings.Add("{0} unsupported FCPXML element(s), including transitions/effects or compound clips, require manual conform.");
+                if (!portable && !transition && node.Attribute("duration") is null &&
+                    node.Attribute("ref") is null) continue;
                 if (++events > 100000)
                     throw new InvalidDataException("FCPXML contains more than 100,000 events.");
                 var offset = FcpSeconds((string?)node.Attribute("offset")) ?? cursor;
@@ -254,6 +257,10 @@ internal static partial class TimelineInterchangeService
                 var assetStart = FcpSeconds((string?)resource?.Attribute("start")) ?? 0;
                 var source = FcpSeconds((string?)node.Attribute("start")) ??
                     (kind == "gap" ? 0 : assetStart);
+                var availableDuration = FcpSeconds((string?)resource?.Attribute("duration"));
+                if (duration is null && node.Attribute("duration") is null &&
+                    availableDuration.HasValue)
+                    duration = availableDuration.Value - Math.Max(0, source - assetStart);
                 var position = parentPosition + offset - parentSource;
                 if (!duration.HasValue || duration.Value <= 0 ||
                     position < -1e-6 || position + duration.Value > 86400 ||
@@ -264,7 +271,17 @@ internal static partial class TimelineInterchangeService
                 }
                 position = Math.Max(0, position);
                 if (node.Attribute("lane") is null || (string?)node.Attribute("lane") == "0")
-                    cursor = Math.Max(cursor, offset + duration.Value);
+                {
+                    if (transition)
+                    {
+                        if (node.Attribute("offset") is null)
+                            throw new InvalidDataException("FCPXML transition without explicit offset cannot be conformed safely.");
+                        cursor = offset;
+                    }
+                    else cursor = Math.Max(cursor, offset + duration.Value);
+                }
+                maximumRecordEnd = Math.Max(maximumRecordEnd, position + duration.Value);
+                if (transition) continue;
                 int.TryParse((string?)node.Attribute("lane"), NumberStyles.Integer,
                     CultureInfo.InvariantCulture, out var relativeLane);
                 if (relativeLane is < -1024 or > 1024)
@@ -281,7 +298,7 @@ internal static partial class TimelineInterchangeService
                         warnings.Add("{0} FCPXML clip(s) without a usable original media path omitted.");
                     else if ((string?)node.Attribute("enabled") == "0")
                         warnings.Add("{0} disabled FCPXML clip(s) omitted.");
-                    else if (source + 1e-6 < assetStart)
+                    else if (source + 1e-6 < assetStart && node.Element("timeMap") is null)
                         warnings.Add("{0} FCPXML clip(s) start before the available source range and were omitted.");
                     else
                     {
@@ -290,7 +307,7 @@ internal static partial class TimelineInterchangeService
                         var transform = ReadFcpTransform(node.Element("adjust-transform"), warnings);
                         var item = new ItemPlan((string?)node.Attribute("name") ?? Path.GetFileName(path),
                             position, duration.Value, mappedStart, path, null, speed, freeze,
-                            assetStart, FcpSeconds((string?)resource.Attribute("duration")),
+                            assetStart, availableDuration,
                             Opacity: StaticAdjustment(node.Element("adjust-blend"), 1, 0, 1, warnings),
                             VolumeDb: StaticAdjustment(node.Element("adjust-volume"), 0, -96, 24, warnings),
                             SuppressEmbeddedAudio: true, Zoom: transform.Zoom, Rotation: transform.Rotation,
@@ -299,18 +316,56 @@ internal static partial class TimelineInterchangeService
                         bool picture = enable != "audio" && (string?)resource.Attribute("hasVideo") != "0";
                         bool sound = enable != "video" && (string?)resource.Attribute("hasAudio") == "1";
                         if (picture) Add(item, lane, false, false);
-                        if (sound) Add(item, lane, true, picture);
+                        if (sound)
+                        {
+                            var channels = node.Elements("audio-channel-source").ToArray();
+                            if (channels.Length > 0)
+                            {
+                                // A partial channel selection cannot be reproduced by the whole-source audio model.
+                                bool disabled = channels.Any(ch => (string?)ch.Attribute("enabled") == "0");
+                                bool custom = channels.Any(ch => ch.Attribute("srcCh") is not null ||
+                                    ch.Attribute("outCh") is not null || ch.HasElements);
+                                if (disabled || custom)
+                                {
+                                    sound = false;
+                                    warnings.Add("{0} FCPXML audio component selection(s) cannot be represented; audio left muted for manual conform.");
+                                }
+                            }
+                            if (sound)
+                            {
+                                var audioStart = FcpSeconds((string?)node.Attribute("audioStart")) ?? source;
+                                var audioDuration = FcpSeconds((string?)node.Attribute("audioDuration")) ?? duration.Value;
+                                var audioPosition = position + audioStart - source;
+                                var trim = Math.Max(0, -audioPosition);
+                                audioPosition += trim;
+                                audioStart += trim;
+                                audioDuration -= trim;
+                                var (audioSource, audioSpeed, audioFreeze) = ReadFcpTimeMap(
+                                    node.Element("timeMap"), audioStart, audioDuration, assetStart, warnings);
+                                if (audioDuration > 0 && audioPosition + audioDuration <= 86400 &&
+                                    audioSource >= assetStart - 1e-6 &&
+                                    (availableDuration is null || audioSource - assetStart +
+                                        (audioFreeze ? 0 : audioDuration * Math.Abs(audioSpeed)) <= availableDuration + 1e-6))
+                                    Add(item with { Start = audioPosition, Duration = audioDuration,
+                                        SourceStart = audioSource, Speed = audioSpeed, Freeze = audioFreeze },
+                                        lane, true, picture);
+                                else warnings.Add("{0} FCPXML split audio range(s) were outside the source and left muted.");
+                            }
+                        }
                         if (!picture && !sound)
                             warnings.Add("{0} FCPXML clip(s) have no enabled media component.");
                     }
                 }
-                Read(node, position, source, depth + 1, lane);
+                if (portable || node.Elements().Any(e => e.Attribute("lane") is not null))
+                    Read(node, position, source, depth + 1, lane);
             }
         }
         Read(spine, 0, origin, 0, 0);
         // A lane is a stacking relationship, not necessarily an overlap-free track.
         root.Video.AddRange(video.Values);
         root.Audio.AddRange(audio.Values);
+        foreach (var track in root.Video.Concat(root.Audio))
+            track.Duration = Math.Max(track.Duration, maximumRecordEnd);
         if (root.Video.Count + root.Audio.Count == 0)
             throw new InvalidDataException("FCPXML contains no portable media edits.");
         var plan = new ImportPlan
@@ -379,12 +434,19 @@ internal static partial class TimelineInterchangeService
         if (element is null) return fallback;
         var text = ((string?)element.Attribute("amount") ?? "").Trim();
         if (text.EndsWith("dB", StringComparison.OrdinalIgnoreCase)) text = text[..^2];
-        if (element.HasElements || (string?)element.Attribute("mode") is { } mode && mode != "normal")
+        var mode = ((string?)element.Attribute("mode") ?? "0").Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+        if (mode is not ("0" or "normal" or "Normal"))
+            warnings.Add("{0} unsupported FCPXML blend mode(s) were replaced with normal; static opacity retained.");
+        if (element.HasElements)
         {
             warnings.Add("{0} animated or nonstandard FCPXML adjustment(s) require manual recreation.");
             return fallback;
         }
-        if (!double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) || !double.IsFinite(value)) return fallback;
+        if (!double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) || !double.IsFinite(value))
+        {
+            warnings.Add("{0} invalid FCPXML adjustment(s) were reset.");
+            return fallback;
+        }
         if (value < min || value > max) warnings.Add("{0} FCPXML adjustment(s) were clamped.");
         return Math.Clamp(value, min, max);
     }

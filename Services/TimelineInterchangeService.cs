@@ -57,11 +57,15 @@ internal static partial class TimelineInterchangeService
     {
         var text = asset.SourceTimecode?.Trim() ?? "";
         if (text.Length == 0) return 0;
+        var native = SequenceFrameRate.Nearest(asset.NominalFramesPerSecond) ??
+            SequenceFrameRate.Nearest(asset.FramesPerSecond) ?? settings.FrameRate;
         var parse = settings with
         {
-            DropFrame = text.Contains(';') && settings.FrameRate.SupportsDropFrame
+            FrameRate = native,
+            DropFrame = text.Contains(';') && native.SupportsDropFrame
         };
-        return SequenceTimecode.TryParseFrame(text, parse, out var frame) ? frame : 0;
+        return SequenceTimecode.TryParseFrame(text, parse, out var frame)
+            ? SequenceTimecode.FrameAt(SequenceTimecode.SecondsAt(frame, native), settings.FrameRate) : 0;
     }
 
     /// <summary>
@@ -669,12 +673,21 @@ internal static partial class TimelineInterchangeService
         AudioTransitionKind AudioTransition = AudioTransitionKind.None,
         double AudioFadeIn = 0, double Opacity = 1, double VolumeDb = 0,
         bool? SuppressEmbeddedAudio = null, double Zoom = 1, double Rotation = 0,
-        double XHeightFraction = 0, double YHeightFraction = 0);
+        double XHeightFraction = 0, double YHeightFraction = 0, string? OfflineIdentity = null);
 
     internal sealed record MediaNeed(string Path, bool OnVideo, bool OnAudio,
-        double RequiredSeconds, double? SourceTimecodeSeconds = null);
+        double RequiredSeconds, double? SourceTimecodeSeconds = null, string? OfflineIdentity = null);
 
     public static ImportPlan ParseOtio(string json, string? baseDirectory)
+    {
+        var plans = ParseOtioCompositions(json, baseDirectory);
+        if (plans.Count > 1)
+            plans[0].Warnings.Add($"OTIO contains {plans.Count} compositions; this single-plan caller selected the first.");
+        return plans[0];
+    }
+
+    public static IReadOnlyList<ImportPlan> ParseOtioCompositions(string json, string? baseDirectory,
+        bool preserveAafOffline = false, string? sourceDocument = null)
     {
         if (Encoding.UTF8.GetByteCount(json) > MaxImportBytes)
             throw new InvalidDataException("The OTIO file is larger than 64 MB.");
@@ -691,9 +704,21 @@ internal static partial class TimelineInterchangeService
         {
             throw new InvalidDataException("The file is not valid OTIO JSON: " + ex.Message);
         }
-        var timeline = FindTimeline(root as JsonObject) ??
-            throw new InvalidDataException("The file contains no OTIO timeline.");
-        var reader = new OtioReader(baseDirectory);
+        var timelines = FindTimelines(root as JsonObject).Take(129).ToArray();
+        if (timelines.Length == 0 || timelines.Length > 128)
+            throw new InvalidDataException("The file must contain between 1 and 128 OTIO compositions.");
+        var reader = new OtioReader(baseDirectory, preserveAafOffline, sourceDocument);
+        var plans = new List<ImportPlan>();
+        foreach (var timeline in timelines)
+        {
+            reader.BeginComposition();
+            plans.Add(ParseComposition(timeline, reader));
+        }
+        return plans;
+    }
+
+    private static ImportPlan ParseComposition(JsonObject timeline, OtioReader reader)
+    {
         JsonObject? tracks;
         string name;
         if (Schema(timeline) == "Stack")
@@ -735,16 +760,16 @@ internal static partial class TimelineInterchangeService
         return plan;
     }
 
-    private static JsonObject? FindTimeline(JsonObject? node, int depth = 0)
+    private static IEnumerable<JsonObject> FindTimelines(JsonObject? node, int depth = 0)
     {
         if (depth > MaxNestingDepth) throw new InvalidDataException("OTIO collection is nested too deeply.");
-        if (node is null) return null;
+        if (node is null) yield break;
         var schema = Schema(node);
-        if (schema is "Timeline" or "Stack") return node;
+        if (schema is "Timeline" or "Stack") { yield return node; yield break; }
         if (schema == "SerializableCollection" && node["children"] is JsonArray children)
             foreach (var child in children)
-                if (FindTimeline(child as JsonObject, depth + 1) is { } found) return found;
-        return null;
+                foreach (var timeline in FindTimelines(child as JsonObject, depth + 1))
+                    yield return timeline;
     }
 
     private static string Schema(JsonObject? node)
@@ -770,12 +795,47 @@ internal static partial class TimelineInterchangeService
     private sealed class OtioReader
     {
         private readonly string? _baseDirectory;
-        public Warnings Warnings { get; } = new();
+        public Warnings Warnings { get; private set; } = new();
         public double? FirstRate { get; private set; }
         private int _stacks;
         private int _events;
 
-        public OtioReader(string? baseDirectory) => _baseDirectory = baseDirectory;
+        private readonly bool _preserveAafOffline;
+        private readonly string _sourceDocument;
+        private int _offlineSerial;
+        public OtioReader(string? baseDirectory, bool preserveAafOffline, string? sourceDocument)
+        {
+            _baseDirectory = baseDirectory;
+            _preserveAafOffline = preserveAafOffline;
+            _sourceDocument = sourceDocument ?? Guid.NewGuid().ToString("N");
+        }
+
+        public void BeginComposition()
+        {
+            Warnings = new Warnings();
+            FirstRate = null;
+        }
+
+        private (string Path, string Identity) OfflineReference(JsonObject clip, JsonObject? reference)
+        {
+            var metadata = (reference?["metadata"] as JsonObject)?["AAF"] as JsonObject;
+            var clipMetadata = (clip["metadata"] as JsonObject)?["AAF"] as JsonObject;
+            string Identity(JsonObject? m) => new[] { "MobID", "MobId", "SourceID", "SourceMobID" }
+                .Select(key => Text(m, key)).FirstOrDefault(v => !string.IsNullOrWhiteSpace(v)) ?? "";
+            var identity = Identity(metadata);
+            if (identity.Length == 0) identity = Identity(clipMetadata);
+            var name = Text(reference, "name");
+            if (name.Length == 0) name = Text(clip, "name");
+            var key = identity.Length > 0 ? identity : "unidentified-" + (++_offlineSerial);
+            var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                Encoding.UTF8.GetBytes(_sourceDocument + "|" + key)));
+            var safeName = new string(name.Where(ch => !char.IsControl(ch) &&
+                !Path.GetInvalidFileNameChars().Contains(ch)).Take(100).ToArray()).Trim(' ', '.');
+            if (safeName.Length == 0) safeName = "AAF source";
+            var path = Path.Combine(_baseDirectory ?? Path.GetTempPath(), ".cryptic-aaf-offline",
+                digest, safeName + ".offline");
+            return (path, "AAF source: " + name + "; MobID: " + key);
+        }
 
         private double? Seconds(JsonNode? time)
         {
@@ -929,6 +989,12 @@ internal static partial class TimelineInterchangeService
                             break;
                         }
                         var path = ReferencePath(reference);
+                        string? offlineIdentity = null;
+                        if (path is null && _preserveAafOffline && Schema(reference) != "GeneratorReference")
+                        {
+                            (path, offlineIdentity) = OfflineReference(item, reference);
+                            Warnings.Add("{0} AAF clip(s) without usable media locators retained as offline edits.");
+                        }
                         if (path is null)
                         {
                             Warnings.Add(Schema(reference) == "GeneratorReference"
@@ -949,7 +1015,7 @@ internal static partial class TimelineInterchangeService
                             VideoFadeIn: pendingDissolve ? pendingOverlap : 0,
                             AudioTransition: pendingDissolve && pendingOverlap > 0
                                 ? AudioTransitionKind.Crossfade : AudioTransitionKind.None,
-                            AudioFadeIn: pendingDissolve ? pendingOverlap : 0));
+                            AudioFadeIn: pendingDissolve ? pendingOverlap : 0, OfflineIdentity: offlineIdentity));
                         break;
                     }
                     default:
@@ -1060,7 +1126,7 @@ internal static partial class TimelineInterchangeService
                     }
                     if (item.MediaPath is null) continue;
                     var end = item.SourceStart - (item.AvailableStart ?? 0) +
-                        (item.Freeze ? 0 : item.Duration * Math.Abs(item.Speed));
+                        (item.Freeze ? 1 / (plan.FrameRate ?? SequenceFrameRate.Fps25).Value : item.Duration * Math.Abs(item.Speed));
                     var required = Math.Max(end, item.AvailableDuration ?? 0);
                     needs[item.MediaPath] = needs.TryGetValue(item.MediaPath, out var old)
                         ? old with
@@ -1071,7 +1137,7 @@ internal static partial class TimelineInterchangeService
                             SourceTimecodeSeconds = old.SourceTimecodeSeconds == item.AvailableStart
                                 ? old.SourceTimecodeSeconds : null
                         }
-                        : new MediaNeed(item.MediaPath, video, !video, required, item.AvailableStart);
+                        : new MediaNeed(item.MediaPath, video, !video, required, item.AvailableStart, item.OfflineIdentity);
                 }
         }
         Visit(plan.Root);
