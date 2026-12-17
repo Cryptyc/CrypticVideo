@@ -5,7 +5,7 @@ namespace CrypticVideo.Services;
 internal static class AssistedSourceGuard
 {
     private sealed record Entry(TimelineClip Clip, string MediaId, string Link, int Track,
-        double Start, double Duration, double In, MediaAsset Asset, string Path, string Generation,
+        double Start, double Duration, double In, bool SuppressedAudio, MediaAsset Asset, string Path, string Generation,
         SourceMediaSettings Settings, MediaSourceFileStamp Stamp);
 
     internal static TimelineClip[] Validate(EditorProject project, EditorSequence sequence, TimelineClip selected)
@@ -53,7 +53,7 @@ internal static class AssistedSourceGuard
                 var stamp = IntelligentMediaSearch.TryStamp(asset) ??
                     throw new InvalidOperationException("Cannot verify a linked recording.");
                 return new Entry(c, c.MediaId, c.LinkGroupId, c.TrackIndex, c.Start, c.Duration, c.SourceIn,
-                    asset, asset.FilePath, asset.SourceGeneration, asset.SourceSettings, stamp);
+                    c.SuppressEmbeddedAudio, asset, asset.FilePath, asset.SourceGeneration, asset.SourceSettings, stamp);
             }).ToArray();
         }
 
@@ -61,7 +61,7 @@ internal static class AssistedSourceGuard
         {
             var selected = entries.Single(e => ReferenceEquals(e.Clip, primary));
             if (!selected.Asset.HasAudio || selected.Settings.AudioMapping != SourceAudioMapping.Original ||
-                (!primary.IsAudio && (primary.SuppressEmbeddedAudio || entries.Any(e => e.Clip.IsAudio &&
+                (!primary.IsAudio && (selected.SuppressedAudio || entries.Any(e => e.Clip.IsAudio &&
                     (e.MediaId != selected.MediaId || Math.Abs(e.In - selected.In) > 1e-7)))))
                 throw new InvalidOperationException("Speech analysis requires original audio on the selected source. Select its linked audio clip instead if the soundtrack differs.");
         }
@@ -76,6 +76,7 @@ internal static class AssistedSourceGuard
                 return peers.Length == entries.Length && entries.All(e => peers.Contains(e.Clip) &&
                     e.Clip.MediaId == e.MediaId && e.Clip.LinkGroupId == e.Link && e.Clip.TrackIndex == e.Track &&
                     e.Clip.Start == e.Start && e.Clip.Duration == e.Duration && e.Clip.SourceIn == e.In &&
+                    e.Clip.SuppressEmbeddedAudio == e.SuppressedAudio &&
                     current.Media.Contains(e.Asset) && e.Asset.FilePath == e.Path &&
                     e.Asset.SourceGeneration == e.Generation && ReferenceEquals(e.Asset.SourceSettings, e.Settings) &&
                     e.Stamp.Matches(e.Path));
