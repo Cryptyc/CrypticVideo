@@ -991,6 +991,17 @@ public partial class MainWindow : Window
                     throw new InvalidOperationException("Source or destination changed before relink commit.");
                 updated = MediaLibraryService.WithRelinkedFile(original, probed);
             }
+            if (original.InterchangeUnresolvedTimecode &&
+                TimelineInterchangeService.TryRelinkOrigin(original, updated, out var sourceOffset) && sourceOffset > 0)
+            {
+                var confirm = await AskAsync("Resolve source timecode",
+                    $"The recording starts at {updated.SourceTimecode}. Existing EDL edits will be converted from absolute timecode to file-relative positions; record timing is unchanged. Incompatible history will be discarded.",
+                    "Relink", "Cancel");
+                if (confirm != "Relink") return;
+                if (!_project.Media.Contains(original) || !original.IsMissing || !stamp.Matches(probed.FilePath))
+                    throw new InvalidOperationException("Source or destination changed before relink commit.");
+                updated = MediaLibraryService.WithRelinkedFile(original, probed);
+            }
             var result = PublishMediaSourceSwitch(original, updated);
             RefreshAfterMediaSourceSwitch();
             if (_mediaList is not null) _mediaList.SelectedItem = updated;

@@ -15,6 +15,12 @@ internal static class MediaSourceTransaction
         if (!project.Media.Contains(current) || target.Id != current.Id)
             return "The source changed before commit.";
         var changed = RecordingChanged(current, target);
+        if (!TimelineInterchangeService.TryRelinkOrigin(current, target, out var offset))
+            return "The replacement source timecode does not match the interchange reference.";
+        if (offset > 0 && (current.SourceSettings.RequiredEnd > 0 || current.SourceSettings.Transcript is not null ||
+            project.Sequences.Any(s => s.MulticamGroups.Any(g => g.AudioMediaId == current.Id ||
+                g.Angles.Any(a => a.MediaId == current.Id)))))
+            return "Remove source annotations or multicam references before resolving an unknown source timecode origin.";
         if (changed && current.SourceSettings.Transcript is not null &&
             target.SourceSettings.Transcript is { } stale && stale.Generation != target.SourceGeneration)
             return "Clear the source transcript explicitly before switching to an unverified recording.";
@@ -24,18 +30,23 @@ internal static class MediaSourceTransaction
             !SourceMediaSettings.IsValid(target.SourceSettings, target.DurationSeconds,
                 target.HasVideo, target.HasAudio, target.AudioChannelLayout))
             return "The current source annotations or settings do not fit the target.";
-        if (current.HasVideo != target.HasVideo || current.HasAudio != target.HasAudio ||
+        if ((current.InterchangeOffline
+                ? current.HasVideo && !target.HasVideo || current.HasAudio && !target.HasAudio
+                : current.HasVideo != target.HasVideo || current.HasAudio != target.HasAudio) ||
             current.IsStillImage != target.IsStillImage ||
-            target.DurationSeconds + .05 < MediaLibraryService.RequiredSourceEnd(project, current) ||
+            target.DurationSeconds + .05 < Math.Max(0, MediaLibraryService.RequiredSourceEnd(project, current) - offset) ||
             MediaLibraryService.HasConflictingPath(project, current, target.FilePath))
             return "The target has incompatible streams, source ranges or a conflicting media path.";
 
         foreach (var sequence in project.Sequences)
         foreach (var clip in sequence.Clips.Where(c => c.MediaId == current.Id))
         {
-            if (!target.IsStillImage && (clip.SourceRange().Minimum < -.02 ||
-                clip.SourceRange().Maximum > target.DurationSeconds + .05))
+            if (!target.IsStillImage && (clip.SourceRange().Minimum - offset < -.02 ||
+                clip.SourceRange().Maximum - offset > target.DurationSeconds + .05))
                 return "An existing clip would extend outside the new recording.";
+            if (offset > 0 && (clip.TrackIndex < 0 || clip.TrackIndex >= sequence.LockedTracks.Length ||
+                sequence.LockedTracks[clip.TrackIndex]))
+                return "Unlock tracks containing unresolved interchange edits before relinking.";
             if (!changed) continue;
             // Never silently delete motion/roto/stabilization work. An exact
             // fingerprint-verified relink may retain it; an unverified file

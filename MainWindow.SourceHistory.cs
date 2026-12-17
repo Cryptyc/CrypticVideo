@@ -165,9 +165,13 @@ public partial class MainWindow
         _dialogueAnalysisCancellation?.Cancel();
         _colourMatchCancellation?.Cancel();
         var changed = MediaSourceTransaction.RecordingChanged(current, target);
+        if (!TimelineInterchangeService.TryRelinkOrigin(current, target, out var sourceOffset))
+            throw new InvalidOperationException("Cannot resolve interchange source timecode.");
+        var rebased = sourceOffset > 0;
         var removed = _sequenceHistories.Values.Append(_editHistory).Distinct()
-            .Sum(h => h.PruneForSource(target, changed));
-        var unsafeCopies = _clipClipboard.Where(c => !SourceReplacementPolicy.SnapshotCompatible(c, target, changed)).ToArray();
+            .Sum(h => h.PruneForSource(target, changed, rebased));
+        var unsafeCopies = _clipClipboard.Where(c => (rebased && c.MediaId == current.Id) ||
+            !SourceReplacementPolicy.SnapshotCompatible(c, target, changed)).ToArray();
         var unsafeGroups = unsafeCopies.Where(c => c.LinkGroupId.Length > 0)
             .Select(c => c.LinkGroupId).ToHashSet(StringComparer.Ordinal);
         _clipClipboard = _clipClipboard.Where(c => !unsafeCopies.Contains(c) &&
@@ -176,7 +180,20 @@ public partial class MainWindow
             _attributeClipboard = attributes.WithoutSourceAnalysis();
         var invalidated = MediaSourceTransaction.InvalidateAudioAnalysis(_project, current, target);
         _applyingSourceReplacement = preserveSourceHistory;
-        try { _project.Media[_project.Media.IndexOf(current)] = target; }
+        var rebasedClips = rebased ? _project.Sequences.SelectMany(s => s.Clips)
+            .Where(c => c.MediaId == current.Id).Select(c => (Clip: c, Before: c.SourceIn)).ToArray()
+            : Array.Empty<(TimelineClip Clip, double Before)>();
+        try
+        {
+            foreach (var entry in rebasedClips)
+                entry.Clip.SourceIn = Math.Max(0, entry.Before - sourceOffset);
+            _project.Media[_project.Media.IndexOf(current)] = target;
+        }
+        catch
+        {
+            foreach (var entry in rebasedClips) entry.Clip.SourceIn = entry.Before;
+            throw;
+        }
         finally { _applyingSourceReplacement = false; }
         if (invalidated > 0) UpdateInspector();
         return (removed, invalidated);
