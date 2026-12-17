@@ -268,8 +268,7 @@ public partial class MainWindow
 
         async Task<SourceTranscript> ReadTranscript(CancellationToken token)
         {
-            if (originalSettings.AudioMapping != SourceAudioMapping.Original)
-                throw new InvalidOperationException("Transcript-based editing requires original source audio channel mapping.");
+            sourceGuard.RequireOriginalAudio();
             var snapshot=MediaLibraryService.Snapshot(media);
             var transcript=originalSettings.Transcript ??
                 await Task.Run(()=>IntelligentMediaSearch.GeneratedTranscriptAsync(snapshot,token),token);
@@ -327,6 +326,7 @@ public partial class MainWindow
         };
         silence.Click+=async(_,_)=>await AnalyzeAsync(token=>
         {
+            sourceGuard.RequireOriginalAudio();
             status.Text="FFmpeg is scanning selected clip audio for silence…";
             return SmartEditingService.DetectSilenceAsync(analysisClip,media,
                 Read(threshold,-75,-15,"Noise threshold"),
@@ -413,6 +413,7 @@ public partial class MainWindow
             picking=false;
             await AnalyzeAsync(async token=>
             {
+                sourceGuard.RequireOriginalAudio();
                 var p=new Progress<string>(message=>status.Text=message);
                 var cues=await LocalTranscriptionService.TranscribeAsync(
                     analysisClip,media,tool,model,p,token);
@@ -470,6 +471,7 @@ public partial class MainWindow
             }
             var success=await AnalyzeAsync(token=>
             {
+                sourceGuard.RequireOriginalAudio();
                 status.Text="Detecting speech regions for an automatic rough cut…";
                 return SmartEditingService.DetectSilenceAsync(analysisClip,media,
                     Read(threshold,-75,-15,"Noise threshold"),
