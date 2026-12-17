@@ -48,7 +48,7 @@ public partial class MainWindow
     {
         var clip = SelectedClip();
         if (clip is null || clip.IsAudio || clip.IsAdjustmentLayer || _reframeCancellation is not null) return;
-        if (clip.TimeRemap.Enabled || clip.MulticamGroupId.Length > 0 || clip.SourceSequenceId is not null ||
+        if (clip.TimeRemap.Enabled || clip.Stabilization.Enabled || clip.MulticamGroupId.Length > 0 || clip.SourceSequenceId is not null ||
             !double.IsFinite(clip.Duration) || clip.Duration <= 0 || clip.Duration > 14400)
         { SetStatus("Reframe requires an ordinary, forward-playing video clip of up to four hours."); return; }
         if (_project.LockedTracks[clip.TrackIndex])
@@ -88,6 +88,9 @@ public partial class MainWindow
         var originSettings = _project.SequenceSettings;
         var stamp = IntelligentMediaSearch.TryStamp(asset);
         if (stamp is null) { SetStatus("Cannot verify source recording."); return; }
+        var request = new MaskGeometry.AnalysisRequest(_project, clip, asset);
+        var originalPath = asset.FilePath;
+        var generation = asset.SourceGeneration;
         var previousKeys = clip.Keyframes.ToArray();
         var previousEffects = clip.GetEffects();
         var previousFit = clip.Fit;
@@ -101,7 +104,9 @@ public partial class MainWindow
         var sourceIn = clip.SourceIn;
         var duration = clip.Duration;
         var subject = automaticSubject ? null : SelectedMask(clip);
-        var from = ClipRelativeTime(clip);
+        var rate = originSettings.FrameRate;
+        var lastFrame = Math.Max(0, (long)Math.Ceiling(duration * rate.Value - 1e-7) - 1);
+        var from = Math.Clamp(Math.Round(ClipRelativeTime(clip) * rate.Value), 0, lastFrame) / rate.Value;
         using var cancellation = new CancellationTokenSource();
         _reframeCancellation = cancellation;
         if (_autoReframeButton is not null) _autoReframeButton.Content = "Cancel reframe";
@@ -109,23 +114,29 @@ public partial class MainWindow
         {
             Func<double, (double X, double Y)> subjectAt;
             string source;
+            double coverage;
+            double confidence;
+            int reacquired = 0;
             if (subject?.Track is { Count: > 1 })
             {
                 var tracked = subject;
                 subjectAt = time => SubjectCentre(tracked, time);
                 source = $"the existing track of {subject.Name}";
+                coverage = Math.Clamp((subject.Track.Max(p => p.Time) - subject.Track.Min(p => p.Time)) / duration, 0, 1);
+                confidence = double.NaN;
             }
             else
             {
                 var anchor = subject is null ? (X: .5, Y: .5) : SubjectCentre(subject, from);
                 var label = subject?.Name ?? "the frame centre";
+                SubjectModelSettings? model = null;
                 if (automaticSubject)
                 {
-                    var model = SubjectModelPreferences.Load() ?? await PickSubjectModelAsync(cancellation.Token);
+                    model = SubjectModelPreferences.Load() ?? await PickSubjectModelAsync(cancellation.Token);
                     if (model is null) return;
                     var sampleTime = Math.Clamp(from, 0, Math.Max(0, duration - 1 / originSettings.FrameRate.Value));
                     SetStatus("Auto-reframe: detecting foreground subject using local ONNX model…");
-                    var contour = await SubjectIsolationService.IsolateAsync(asset.FilePath,
+                    var contour = await SubjectIsolationService.IsolateAsync(originalPath,
                         sourceIn + sampleTime, model, cancellation.Token);
                     anchor = AutomaticReframePlanning.Anchor(contour);
                     from = sampleTime;
@@ -133,17 +144,29 @@ public partial class MainWindow
                 }
                 SetStatus($"Auto-reframe: tracking {label} " +
                     "through the clip…");
-                var points = await TrackWholeClipAsync(asset.FilePath, sourceIn, duration,
-                    from, anchor, cancellation.Token);
-                var probe = new ClipMask("reframe", Track: points);
+                var result = await TrackWholeClipAsync(originalPath, sourceIn, duration,
+                    from, anchor, rate, model, cancellation.Token);
+                coverage = result.Coverage;
+                confidence = result.Confidence;
+                reacquired = result.Reacquired;
+                var probe = new ClipMask("reframe", Track: result.Points);
                 subjectAt = time => probe.CenterAt(time);
                 source = label;
             }
 
             cancellation.Token.ThrowIfCancellationRequested();
+            // No silent partial application. Existing tracks and reacquired tracks
+            // have the same explicit review requirement when coverage is incomplete.
+            if (coverage < .98 || reacquired > 0 || (double.IsFinite(confidence) && confidence < .65))
+            {
+                var proceed = await ConfirmPartialReframeAsync(coverage, confidence, reacquired, cancellation.Token);
+                if (!proceed) { SetStatus("Reframe not applied; review tracking or split the clip."); return; }
+            }
+            cancellation.Token.ThrowIfCancellationRequested();
             if (_closing || _loadingProject || !ReferenceEquals(originProject, _project) ||
                 _project.ActiveSequenceId != originSequence || !Equals(_project.SequenceSettings, originSettings) ||
-                !_project.Media.Contains(asset) || !stamp.Value.Matches(asset.FilePath) ||
+                !request.Current(_project) || asset.FilePath != originalPath || asset.SourceGeneration != generation ||
+                !stamp.Value.Matches(originalPath) ||
                 clip.MediaId != asset.Id || clip.Start != previousStart || !clip.Masks.SequenceEqual(previousMasks) || clip.TrackIndex != trackIndex || clip.TimeRemap.Enabled ||
                 clip.MulticamGroupId.Length > 0 || clip.Fit != previousFit || clip.PositionX != previousX ||
                 clip.PositionY != previousY || !clip.Keyframes.SequenceEqual(previousKeys) ||
@@ -167,7 +190,7 @@ public partial class MainWindow
             clip.Keyframes.AddRange(prepared.Keyframes);
             CommitEdit();
             QueueEffectRefresh(clip);
-            SetStatus($"Reframed {clip.Name} on {source} with {keys} position keys" +
+            SetStatus($"Reframed {clip.Name} on {source} with {keys} position keys; {coverage:P0} tracked coverage" +
                 (Math.Abs(clip.RotationDegrees) > .01 ? " (clip rotation is not compensated)" : "") +
                 ". Ctrl+Z to undo.");
         }
@@ -195,52 +218,111 @@ public partial class MainWindow
             : (vertices.Average(v => v.X), vertices.Average(v => v.Y));
     }
 
-    /// <summary>
-    /// Track forward and backward from the playhead in successive passes so
-    /// clips longer than one tracker pass are covered. A lost track ends that
-    /// direction; the reframe then holds the last known position.
-    /// </summary>
-    private static async Task<MaskTrackPoint[]> TrackWholeClipAsync(string path,
-        double sourceIn, double duration, double from, (double X, double Y) anchor,
+    private async Task<bool> ConfirmPartialReframeAsync(double coverage, double confidence, int reacquired,
         CancellationToken token)
     {
+        token.ThrowIfCancellationRequested();
+        var dialog = new Window { Title = "Review partial subject tracking", Width = 480, Height = 230,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        var accept = new Button { Content = "Apply approximate reframe" };
+        var reject = new Button { Content = "Cancel" };
+        accept.Click += (_, _) => dialog.Close(true);
+        reject.Click += (_, _) => dialog.Close(false);
+        dialog.Content = new StackPanel { Margin = new Avalonia.Thickness(16), Spacing = 12,
+            Children = { new TextBlock { Text = $"Tracked coverage: {coverage:P0}. " +
+                (double.IsFinite(confidence) ? $"Mean measured confidence: {confidence:P0}. " : "") +
+                $"Reacquisitions: {reacquired}. Untracked regions use interpolated or held positions; " +
+                "a reacquired foreground may be a different subject.", TextWrapping = Avalonia.Media.TextWrapping.Wrap },
+                accept, reject } };
+        using var registration = token.Register(() => Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+        { if (dialog.IsVisible) dialog.Close(false); }));
+        return await dialog.ShowDialog<bool>(this);
+    }
+
+    private sealed record ReframeTrack(MaskTrackPoint[] Points, double Coverage, double Confidence, int Reacquired);
+
+    private static async Task<ReframeTrack> TrackWholeClipAsync(string path,
+        double sourceIn, double duration, double from, (double X, double Y) anchor,
+        SequenceFrameRate rate, SubjectModelSettings? model, CancellationToken token)
+    {
         var points = new List<MaskTrackPoint>();
-        string? firstError = null;
+        var measured = new List<(double Start, double End)>();
+        var confidence = new List<double>();
+        int reacquired = 0;
+        var last = Math.Max(0, (long)Math.Ceiling(duration * rate.Value - 1e-7) - 1);
+        double lastTime = last / rate.Value;
         foreach (var backwards in new[] { false, true })
         {
-            var time = from;
+            double time = from;
             var at = anchor;
             while (true)
             {
-                MaskTrackPoint[] pass;
-                try
+                token.ThrowIfCancellationRequested();
+                var mask = new ClipMask("reframe", CenterX: at.X, CenterY: at.Y);
+                var window = MaskMotionTracker.Window(duration, time, backwards, rate, mask.TrackingSampling);
+                if (window.Count < 2)
                 {
-                    var mask = new ClipMask("reframe", CenterX: at.X, CenterY: at.Y);
-                    pass = await MaskMotionTracker.TrackAsync(path, sourceIn, duration,
-                        time, mask, backwards, token);
-                }
-                catch (InvalidOperationException ex)
-                {
-                    firstError ??= ex.Message;
+                    // A stride can leave a few unsampled frames at the end.
+                    if (backwards ? time <= window.Stride / rate.Value : lastTime - time <= window.Stride / rate.Value)
+                        break;
                     break;
                 }
-                points.AddRange(pass);
-                var edge = backwards ? pass.MinBy(p => p.Time)! : pass.MaxBy(p => p.Time)!;
-                var expected = backwards
-                    ? Math.Max(0, time - MaskMotionTracker.MaxPassSeconds)
-                    : Math.Min(duration, time + MaskMotionTracker.MaxPassSeconds);
-                var reachedEnd = backwards ? edge.Time <= .2 : edge.Time >= duration - .2;
-                var lost = Math.Abs(edge.Time - expected) > .5;
-                if (reachedEnd || lost || Math.Abs(edge.Time - time) < .25) break;
-                time = edge.Time;
-                at = (edge.X, edge.Y);
+                var expected = window.TimeAt(backwards ? 0 : window.Count - 1);
+                double edgeTime = time;
+                bool lost = true;
+                try
+                {
+                    var pass = await MaskMotionTracker.TrackAsync(path, sourceIn, duration,
+                        time, mask, backwards, token, rate);
+                    var reliable = pass.Keys.Where(k => pass.Report.At(k.Time) is { } s &&
+                        s.State != MaskMotionTracker.TrackingState.Lost &&
+                        s.State != MaskMotionTracker.TrackingState.Offscreen && s.Confidence >= .5)
+                        .OrderBy(k => k.Time).ToArray();
+                    // Only take the contiguous reliable prefix in the tracking direction.
+                    var ordered = backwards ? reliable.Reverse() : reliable.AsEnumerable();
+                    var contiguous = new List<MaskTrackPoint>();
+                    foreach (var key in ordered)
+                    {
+                        if (Math.Abs(key.Time - (contiguous.Count == 0 ? time : contiguous[^1].Time)) >
+                            pass.Report.SampleSpacing * 1.1 + 1e-6) break;
+                        contiguous.Add(key);
+                    }
+                    if (contiguous.Count > 0)
+                    {
+                        points.AddRange(contiguous);
+                        var edge = contiguous[^1];
+                        edgeTime = edge.Time;
+                        at = (edge.X, edge.Y);
+                        measured.Add((Math.Min(time, edgeTime), Math.Max(time, edgeTime) + 1 / rate.Value));
+                        confidence.AddRange(contiguous.Select(k => pass.Report.At(k.Time)!.Confidence));
+                        lost = Math.Abs(edgeTime - expected) > .5 / rate.Value;
+                    }
+                }
+                catch (InvalidOperationException) { token.ThrowIfCancellationRequested(); }
+                if (!lost && Math.Abs(edgeTime - time) >= .5 / rate.Value)
+                { time = edgeTime; continue; }
+                // Try a fresh local foreground anchor beyond a lost interval.
+                if (model is null || reacquired >= 24) break;
+                bool found = false;
+                for (int attempt = 1; attempt <= 3; attempt++)
+                {
+                    double next = Math.Round((edgeTime + (backwards ? -1 : 1) * attempt * .5) * rate.Value) / rate.Value;
+                    if (next < 0 || next > lastTime || Math.Abs(next - time) < .5 / rate.Value) continue;
+                    try
+                    {
+                        var contour = await SubjectIsolationService.IsolateAsync(path, sourceIn + next, model, token);
+                        at = AutomaticReframePlanning.Anchor(contour);
+                        time = next; reacquired++; found = true; break;
+                    }
+                    catch (InvalidOperationException) { token.ThrowIfCancellationRequested(); }
+                }
+                if (!found) break;
             }
         }
         var merged = MaskMotionTracker.Simplify(points, ClipMask.MaxTrackingPoints);
-        if (merged.Length < 2)
-            throw new InvalidOperationException(firstError ??
-                "Tracking found no usable motion in this clip.");
-        return merged;
+        if (merged.Length < 2) throw new InvalidOperationException("Tracking found no usable motion in this clip.");
+        var coverage = AutomaticReframePlanning.Coverage(measured, duration);
+        return new(merged, coverage, confidence.Count == 0 ? 0 : confidence.Average(), reacquired);
     }
 
     /// <summary>
