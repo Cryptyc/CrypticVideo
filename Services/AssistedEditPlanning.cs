@@ -5,6 +5,25 @@ namespace CrypticVideo.Services;
 /// <summary>Advisory, source-relative plans. No analysis mutates the project.</summary>
 internal static class AssistedEditPlanning
 {
+    internal static (int Visible, int Hidden) SelectionCounts(
+        IEnumerable<(SmartEditRange Range, bool Selected, bool Visible)> choices)
+    {
+        int visible = 0, hidden = 0;
+        foreach (var choice in choices.Where(c => c.Selected))
+            if (choice.Visible) visible++; else hidden++;
+        return (visible, hidden);
+    }
+
+    internal static SmartEditRange[] ReviewedSelection(
+        IEnumerable<(SmartEditRange Range, bool Selected, bool Visible)> choices,
+        bool acknowledgeHidden)
+    {
+        var selected = choices.Where(c => c.Selected).ToArray();
+        if (selected.Any(c => !c.Visible) && !acknowledgeHidden)
+            throw new InvalidOperationException("Review the hidden selected ranges or explicitly acknowledge their inclusion.");
+        return selected.Select(c => c.Range).ToArray();
+    }
+
     internal static SmartEditRange[] Passages(SourceTranscript transcript, double sourceIn,
         double duration, string query, string speaker)
     {
