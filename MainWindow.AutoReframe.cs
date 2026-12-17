@@ -51,6 +51,8 @@ public partial class MainWindow
         if (clip.TimeRemap.Enabled || clip.Stabilization.Enabled || clip.MulticamGroupId.Length > 0 || clip.SourceSequenceId is not null ||
             !double.IsFinite(clip.Duration) || clip.Duration <= 0 || clip.Duration > 14400)
         { SetStatus("Reframe requires an ordinary, forward-playing video clip of up to four hours."); return; }
+        if (AutomaticReframePlanning.IncompatibleTransform(clip) is { } incompatibility)
+        { SetStatus(incompatibility); return; }
         if (_project.LockedTracks[clip.TrackIndex])
         {
             SetStatus("Unlock the track before reframing its clip.");
@@ -71,12 +73,13 @@ public partial class MainWindow
         var sourceHeight = rotated ? asset.Width : asset.Height;
         var (spaceWidth, spaceHeight) = _project.SequenceSettings.FitWithin(
             FfmpegMediaService.PreviewWidth, FfmpegMediaService.PreviewHeight);
-        var fillScale = Math.Max(spaceWidth / (double)sourceWidth, spaceHeight / (double)sourceHeight);
+        var fitted = MaskGeometry.FittedRasterSize(CanvasFit.Fill, sourceWidth, sourceHeight, spaceWidth, spaceHeight);
+        var renderEnvelopes = AutomaticReframePlanning.RenderEnvelopes(_project.SequenceSettings, sourceWidth, sourceHeight);
         var maxZoom = Math.Max(clip.Zoom, clip.Keyframes
             .Where(k => k.Property == ClipKeyframeProperty.Zoom)
             .Select(k => k.Value).DefaultIfEmpty(clip.Zoom).Max());
-        if (sourceWidth * fillScale * maxZoom - spaceWidth < 2 &&
-            sourceHeight * fillScale * maxZoom - spaceHeight < 2)
+        if (fitted.Width * maxZoom - spaceWidth < 2 &&
+            fitted.Height * maxZoom - spaceHeight < 2)
         {
             SetStatus("Nothing to reframe: the clip already matches the sequence shape. " +
                 "Raise Zoom to make room to pan.");
@@ -179,9 +182,11 @@ public partial class MainWindow
                 return;
             }
 
+            if (AutomaticReframePlanning.IncompatibleTransform(clip) is { } changedTransform)
+            { SetStatus(changedTransform); return; }
             var prepared = clip.Copy(clip.Start, clip.Duration, clip.SourceIn);
-            var keys = WriteReframeKeys(prepared, subjectAt, sourceWidth * fillScale,
-                sourceHeight * fillScale, spaceWidth, spaceHeight, cancellation.Token);
+            var keys = WriteReframeKeys(prepared, subjectAt, fitted.Width,
+                fitted.Height, spaceWidth, spaceHeight, renderEnvelopes, cancellation.Token);
             BeginEdit();
             clip.Fit = CanvasFit.Fill;
             clip.PositionX = prepared.PositionX;
@@ -191,7 +196,6 @@ public partial class MainWindow
             CommitEdit();
             QueueEffectRefresh(clip);
             SetStatus($"Reframed {clip.Name} on {source} with {keys} position keys; {coverage:P0} tracked coverage" +
-                (Math.Abs(clip.RotationDegrees) > .01 ? " (clip rotation is not compensated)" : "") +
                 ". Ctrl+Z to undo.");
         }
         catch (OperationCanceledException)
@@ -322,10 +326,11 @@ public partial class MainWindow
     /// <summary>
     /// Sample the subject, smooth it like a camera operator would, and convert
     /// it to linear Position keys certified against the animated zoom envelope.
-    /// Existing rotation is not compensated.
+    /// Incompatible geometric transformations are rejected before analysis.
     /// </summary>
     private static int WriteReframeKeys(TimelineClip clip, Func<double, (double X, double Y)> subjectAt,
-        double fillWidth, double fillHeight, double spaceWidth, double spaceHeight, CancellationToken token)
+        double fillWidth, double fillHeight, double spaceWidth, double spaceHeight,
+        IReadOnlyList<AutomaticReframePlanning.RasterEnvelope> renderEnvelopes, CancellationToken token)
     {
         var duration = clip.Duration;
         var count = Math.Max(2, (int)Math.Ceiling(duration / ReframeSampleSeconds) + 1);
@@ -364,7 +369,7 @@ public partial class MainWindow
             k.Property != ClipKeyframeProperty.PositionY).ToList();
         var keys = AutomaticReframePlanning.SafePanKeys(samples, duration, clip.Zoom, zoomKeys,
             fillWidth, fillHeight, spaceWidth, spaceHeight, ReframeKeyLimit,
-            (2048 - retained.Count) / 2, token);
+            (2048 - retained.Count) / 2, token, renderEnvelopes);
         foreach (var key in keys)
         {
             retained.Add(new ClipKeyframe(ClipKeyframeProperty.PositionX, key.Time, key.X, KeyframeEasing.Linear));
