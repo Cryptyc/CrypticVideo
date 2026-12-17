@@ -61,9 +61,11 @@ internal static class AssistedSourceGuard
         {
             var selected = entries.Single(e => ReferenceEquals(e.Clip, primary));
             if (!selected.Asset.HasAudio || selected.Settings.AudioMapping != SourceAudioMapping.Original ||
-                (!primary.IsAudio && (selected.SuppressedAudio || entries.Any(e => e.Clip.IsAudio &&
-                    (e.MediaId != selected.MediaId || Math.Abs(e.In - selected.In) > 1e-7)))))
-                throw new InvalidOperationException("Speech analysis requires original audio on the selected source. Select its linked audio clip instead if the soundtrack differs.");
+                (!primary.IsAudio && selected.SuppressedAudio) ||
+                entries.Any(e => (e.Clip.IsAudio || (!e.SuppressedAudio && e.Asset.HasAudio)) &&
+                    (e.MediaId != selected.MediaId || e.Settings.AudioMapping != SourceAudioMapping.Original ||
+                     Math.Abs(e.In - selected.In) > 1e-7)))
+                throw new InvalidOperationException("Speech analysis requires original audio on the selected source. Unlink or remove incompatible audible recordings before speech analysis.");
         }
 
         internal bool Current(EditorProject current)

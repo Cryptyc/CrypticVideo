@@ -299,6 +299,17 @@ Check("assisted source snapshots reject changed linked media and offsets", () =>
         first.Duration = second.Duration = 5;
         var snapshot = new AssistedSourceGuard.Snapshot(project, project.ActiveSequence, first);
         Expect(snapshot.Current(project), "valid group rejected");
+        var audioSnapshot = new AssistedSourceGuard.Snapshot(project, project.ActiveSequence, second);
+        audioSnapshot.RequireOriginalAudio(); // silent linked picture is compatible
+        video.HasAudio = true;
+        bool rejectedAudio = false;
+        try { audioSnapshot.RequireOriginalAudio(); }
+        catch (InvalidOperationException) { rejectedAudio = true; }
+        Expect(rejectedAudio, "independent embedded soundtrack accepted");
+        first.SuppressEmbeddedAudio = true;
+        audioSnapshot.RequireOriginalAudio();
+        first.SuppressEmbeddedAudio = false;
+        video.HasAudio = false;
         second.SourceIn = .5;
         Expect(!snapshot.Current(project), "changed linked offset accepted");
         second.SourceIn = 0;
@@ -340,6 +351,9 @@ Check("reframe position curves remain inside animated zoom envelopes between sam
         new[] { new ClipKeyframe(ClipKeyframeProperty.Zoom, 0, 2, KeyframeEasing.Bezier)
             { BezierOut = -.35, BezierIn = -.35, BezierTimeOut = .1, BezierTimeIn = .8 },
             new ClipKeyframe(ClipKeyframeProperty.Zoom, duration, 2) },
+        new[] { new ClipKeyframe(ClipKeyframeProperty.Zoom, .2, 2, KeyframeEasing.Hold),
+            new ClipKeyframe(ClipKeyframeProperty.Zoom, 1.130001, 1, KeyframeEasing.Hold),
+            new ClipKeyframe(ClipKeyframeProperty.Zoom, 1.130003, 2) },
         Array.Empty<ClipKeyframe>()
     };
     foreach (var zoom in variants)
@@ -351,6 +365,15 @@ Check("reframe position curves remain inside animated zoom envelopes between sam
         foreach (var key in zoom)
             Expect(plan.Any(p => ClipKeyframeMath.TimeSlot(p.Time) == ClipKeyframeMath.TimeSlot(key.Time)),
                 "authored zoom boundary was discarded");
+        foreach (var key in zoom)
+        foreach (var time in new[] { Math.BitDecrement(key.Time), key.Time, Math.BitIncrement(key.Time) })
+        {
+            if (time < 0 || time > duration) continue;
+            double z = ClipKeyframeMath.EvaluateSorted(2, zoom, time);
+            Expect(Math.Abs(ClipKeyframeMath.EvaluateSorted(0, x, time)) <= (960 * z - 540) / 2 + 1e-6 &&
+                Math.Abs(ClipKeyframeMath.EvaluateSorted(0, y, time)) <= (540 * z - 540) / 2 + 1e-6,
+                "one-sided Hold boundary exposes canvas");
+        }
         foreach (var rate in SequenceFrameRate.Standard)
         for (long frame = 0; frame <= Math.Ceiling(duration * rate.Value); frame++)
         {
@@ -582,6 +605,26 @@ Check("assisted editing projects speaker and VAD evidence into trimmed clips", (
     var speaker = AssistedEditPlanning.Passages(transcript, 2, 7, "", "B");
     Expect(speaker.Length == 2, "mixed speaker or estimated word handling");
     Near(speaker[1].End, 6, "estimated word included");
+    var alternating = new SourceTranscript("recording", new[]
+    {
+        new TranscriptPassage("mixed", 0, 1, "A", new[]
+        {
+            new TranscriptWord("one", .01, .19, false, "A"),
+            new TranscriptWord("two", .19, .24, false, "B"),
+            new TranscriptWord("three", .24, .49, false, "A")
+        }),
+        new TranscriptPassage("overlap", .35, .40, "B", Array.Empty<TranscriptWord>())
+    });
+    var isolated = AssistedEditPlanning.Passages(alternating, 0, 1, "", "A");
+    foreach (var fps in new[] { 25d, 30000d / 1001, 60d })
+    {
+        var safeFrames = AssistedEditPlanning.SpeakerFrames(isolated, 1, fps);
+        Expect(safeFrames.Length > 0, "speaker selection empty");
+        foreach (var frame in safeFrames)
+            Expect((frame.End / fps <= .19 + 1e-8 || frame.First / fps >= .24 - 1e-8) &&
+                (frame.End / fps <= .35 + 1e-8 || frame.First / fps >= .40 - 1e-8),
+                "speaker isolation admitted conflicting audio");
+    }
     var speech = SmartEditingService.Merge(AssistedEditPlanning.Speech(transcript, 2, 6), 6, 25);
     Expect(speech.Count == 3, "VAD must preserve transcript evidence");
     bool rejected = false;

@@ -100,6 +100,13 @@ internal static class AutomaticReframePlanning
                 if (point.Time > to) break;
                 if (point.Time > from) value = Math.Min(value, point.Value);
             }
+            // At a Hold jump the exact right key evaluates to the new
+            // value. Include the old value whenever its half-open segment
+            // intersects this interval, independent of critical-time sampling.
+            for (int i = 1; i < zoom.Length; i++)
+                if (zoom[i - 1].Easing == KeyframeEasing.Hold &&
+                    zoom[i - 1].Time < to && zoom[i].Time > from)
+                    value = Math.Min(value, zoom[i - 1].Value);
             return value;
         }
         var rasters = renderEnvelopes ?? new[] { new RasterEnvelope((int)Math.Ceiling(canvasWidth),

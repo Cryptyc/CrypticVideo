@@ -161,6 +161,7 @@ public partial class MainWindow
         root.Children.Add(note);
 
         var current=new List<(SmartEditRange Range,CheckBox Choice)>();
+        var speakerIsolation=false;
         var busyFlag=false;
         var picking=false;
         var resultsWithinLimit=false;
@@ -202,8 +203,9 @@ public partial class MainWindow
             }
             finally { updatingSelection=false; }
         }
-        void Show(IReadOnlyList<SmartEditRange> ranges)
+        void Show(IReadOnlyList<SmartEditRange> ranges, bool isolateSpeaker = false)
         {
+            speakerIsolation=isolateSpeaker;
             updatingSelection=true;
             try
             {
@@ -225,6 +227,7 @@ public partial class MainWindow
                     list.Children.Add(choice);
                 }
                 status.Text=$"{current.Count} ranges detected. Review and uncheck unwanted sections; then create your rough cut.";
+                if(speakerIsolation) status.Text+=" Speaker isolation uses only complete frames inside selected evidence; handles are disabled and short words may be omitted.";
                 if(ranges.Count>500)
                     status.Text+=" Display limited to 500; creation blocked. Narrow the source clip or query.";
             }
@@ -253,7 +256,7 @@ public partial class MainWindow
         none.Click+=(_,_)=>SetSelection(_=>false);
         matches.Click+=(_,_)=>SetSelection(c=>c.IsVisible);
 
-        async Task<bool> AnalyzeAsync(Func<CancellationToken,Task<IReadOnlyList<SmartEditRange>>> job)
+        async Task<bool> AnalyzeAsync(Func<CancellationToken,Task<IReadOnlyList<SmartEditRange>>> job, bool isolateSpeaker = false)
         {
             if(busyFlag || picking || Stale()) { status.Text="Source changed. Reopen the workspace."; return false; }
             busyFlag=true;
@@ -272,7 +275,7 @@ public partial class MainWindow
                 cancel.Token.ThrowIfCancellationRequested();
                 if(Stale())throw new InvalidOperationException(
                     "Project or source sequence changed during analysis. Reopen the workspace.");
-                Show(ranges);
+                Show(ranges, isolateSpeaker);
                 return true;
             }
             catch(OperationCanceledException)
@@ -311,12 +314,15 @@ public partial class MainWindow
                 throw new InvalidOperationException("No current transcript. Analyze or import in Professional Transcript Editing first.");
             return transcript;
         }
-        useTranscript.Click+=async(_,_)=>await AnalyzeAsync(async token=>
+        useTranscript.Click+=async(_,_) =>
         {
             var q=search.Text??""; var who=speaker.Text??"";
-            var transcript=await ReadTranscript(token);
-            return await Task.Run(()=>AssistedEditPlanning.Passages(transcript,analysisClip.SourceIn,analysisClip.Duration,q,who),token);
-        });
+            await AnalyzeAsync(async token=>
+            {
+                var transcript=await ReadTranscript(token);
+                return await Task.Run(()=>AssistedEditPlanning.Passages(transcript,analysisClip.SourceIn,analysisClip.Duration,q,who),token);
+            }, !string.IsNullOrWhiteSpace(who));
+        };
         speech.Click+=async(_,_)=>await AnalyzeAsync(async token=>
         {
             var transcript=await ReadTranscript(token);
@@ -475,10 +481,13 @@ public partial class MainWindow
                 // accidentally adding the requested handles twice.
                 var alreadyPadded=current.Count>0 &&
                     current.All(x=>x.Range.Label=="Speech / sound");
-                var editHandles=alreadyPadded ? 0 :
+                var editHandles=alreadyPadded || speakerIsolation ? 0 :
                     Read(handles,0,1,"Edit handles");
-                var merged=SmartEditingService.PlanFrames(selectedRanges,
-                    selected.Duration,_project.FrameRate,editHandles);
+                var merged=speakerIsolation
+                    ? AssistedEditPlanning.SpeakerFrames(selectedRanges,selected.Duration,_project.FrameRate)
+                    : SmartEditingService.PlanFrames(selectedRanges,selected.Duration,_project.FrameRate,editHandles);
+                if(merged.Length==0)
+                    throw new InvalidOperationException("No complete frames fit the selected ranges. Speaker isolation cannot retain subframe words without including adjacent speech.");
                 if(merged.Length>500)
                     throw new InvalidOperationException("Reduce selection to at most 500 cuts.");
                 var created=SmartEditingService.AssembleFrames(_project,
