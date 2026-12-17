@@ -4,6 +4,144 @@ namespace CrypticVideo.Services;
 
 internal static class AutomaticReframePlanning
 {
+    // Positions are in the same fitted preview coordinate space as the
+    // existing affine renderer. The caller proposes normalized camera pans;
+    // this method supplies linear keys whose entire intervals are safe.
+    internal static MaskTrackPoint[] SafePanKeys(IReadOnlyList<MaskTrackPoint> proposed,
+        double duration, double baseZoom, IReadOnlyList<ClipKeyframe> zoomKeys,
+        double fillWidth, double fillHeight, double canvasWidth, double canvasHeight,
+        int preferredLimit, int availablePairs, CancellationToken token = default)
+    {
+        if (!double.IsFinite(duration) || duration <= 0 || proposed.Count < 2 ||
+            !double.IsFinite(baseZoom) || !double.IsFinite(fillWidth) || !double.IsFinite(fillHeight) ||
+            !double.IsFinite(canvasWidth) || !double.IsFinite(canvasHeight) ||
+            fillWidth <= 0 || fillHeight <= 0 || canvasWidth <= 0 || canvasHeight <= 0 ||
+            availablePairs < 2 || preferredLimit < 2 ||
+            proposed.Any(p => !double.IsFinite(p.Time) || !double.IsFinite(p.X) || !double.IsFinite(p.Y)))
+            throw new InvalidOperationException("Invalid reframe geometry or insufficient position keyframe budget.");
+        var zoom = zoomKeys.OrderBy(k => k.Time).ToArray();
+        double ZoomAt(double time) => ClipKeyframeMath.EvaluateSorted(baseZoom, zoom, time);
+
+        // Eased/linear/Hold segments are monotone between their endpoint
+        // values. Bezier segments can overshoot: preserve their interior
+        // extrema as well as every authored zoom boundary.
+        var critical = new SortedSet<double> { 0, duration };
+        foreach (var key in zoom)
+            if (key.Time > 0 && key.Time < duration) critical.Add(key.Time);
+        for (int i = 1; i < zoom.Length; i++)
+        {
+            var left = zoom[i - 1]; var right = zoom[i];
+            foreach (var fraction in ClipKeyframeMath.BezierExtrema(left, right))
+            {
+                var time = left.Time + (right.Time - left.Time) * fraction;
+                if (time > 0 && time < duration) critical.Add(time);
+            }
+        }
+        var extrema = critical.Select(t => (Time: t, Value: ZoomAt(t))).ToArray();
+        // The previous value of a Hold is already represented at the
+        // preceding key or interval start, including a jump at clip end.
+        double Minimum(double from, double to)
+        {
+            var value = Math.Min(ZoomAt(from), ZoomAt(to));
+            foreach (var point in extrema)
+            {
+                if (point.Time > to) break;
+                if (point.Time > from) value = Math.Min(value, point.Value);
+            }
+            return value;
+        }
+        var minimum = Minimum(0, duration);
+        if (!double.IsFinite(minimum) || fillWidth * minimum < canvasWidth - 1e-7 ||
+            fillHeight * minimum < canvasHeight - 1e-7)
+            throw new InvalidOperationException("Existing zoom exposes canvas edges even at zero pan. Raise the minimum zoom or remove the zoom animation before auto-reframing.");
+
+        // Key slots match project persistence. Preserve authored zoom
+        // boundaries first; optional subject motion samples never displace
+        // them. If they cannot fit the project limit, fail without editing.
+        var times = new SortedDictionary<long, double>();
+        void Put(double t)
+        {
+            if (t >= 0 && t <= duration) times.TryAdd(ClipKeyframeMath.TimeSlot(t), t);
+        }
+        Put(0); Put(duration);
+        foreach (var time in critical) Put(time);
+        if (times.Count < 2 || times.Count > availablePairs)
+            throw new InvalidOperationException("Zoom animation exceeds the available reframe keyframe budget. Split the clip or simplify zoom keys.");
+        int limit = Math.Min(availablePairs, Math.Max(preferredLimit, times.Count));
+        var samples = proposed.OrderBy(p => p.Time).ToArray();
+        var simplified = MaskMotionTracker.Simplify(samples, preferredLimit);
+        // Add neighbouring motion samples to preserve more useful pan near
+        // sharp zoom changes, then retain the ordinary simplified motion.
+        foreach (var time in critical)
+        {
+            if (times.Count >= limit) break;
+            int index = LowerBound(samples, time);
+            if (index > 0) Put(samples[index - 1].Time);
+            if (index < samples.Length && times.Count < limit) Put(samples[index].Time);
+        }
+        foreach (var sample in simplified)
+        {
+            if (times.Count >= limit) break;
+            Put(sample.Time);
+        }
+        var clock = times.Values.OrderBy(t => t).ToArray();
+        var bounds = new double[clock.Length - 1];
+        for (int i = 0; i < bounds.Length; i++)
+        {
+            token.ThrowIfCancellationRequested();
+            bounds[i] = Minimum(clock[i], clock[i + 1]);
+        }
+        (double X, double Y) Room(double z) => (
+            Math.Max(0, (fillWidth * z - canvasWidth) / 2 - 1e-7),
+            Math.Max(0, (fillHeight * z - canvasHeight) / 2 - 1e-7));
+        var result = new MaskTrackPoint[clock.Length];
+        for (int i = 0; i < clock.Length; i++)
+        {
+            token.ThrowIfCancellationRequested();
+            var lower = Math.Min(bounds[Math.Max(0, i - 1)], bounds[Math.Min(i, bounds.Length - 1)]);
+            var room = Room(lower);
+            var desired = Interpolate(samples, clock[i]);
+            result[i] = new MaskTrackPoint(clock[i],
+                ClipKeyframeMath.ClampValue(ClipKeyframeProperty.PositionX,
+                    Math.Clamp(desired.X * canvasWidth, -room.X, room.X)),
+                ClipKeyframeMath.ClampValue(ClipKeyframeProperty.PositionY,
+                    Math.Clamp(desired.Y * canvasHeight, -room.Y, room.Y)));
+        }
+        // Continuous interval certificate: linear interpolation is a convex
+        // combination of endpoints. Both endpoints must lie inside the
+        // smallest envelope across the interval, including eased/Bezier
+        // extrema and Hold jumps. This proves safety at subframes too.
+        for (int i = 0; i < bounds.Length; i++)
+        {
+            var room = Room(bounds[i]);
+            if (Math.Max(Math.Abs(result[i].X), Math.Abs(result[i + 1].X)) > room.X + 1e-8 ||
+                Math.Max(Math.Abs(result[i].Y), Math.Abs(result[i + 1].Y)) > room.Y + 1e-8)
+                throw new InvalidOperationException("Unable to certify reframe pan bounds.");
+        }
+        return result;
+    }
+
+    private static int LowerBound(IReadOnlyList<MaskTrackPoint> points, double time)
+    {
+        int lo = 0, hi = points.Count;
+        while (lo < hi)
+        {
+            int mid = lo + (hi - lo) / 2;
+            if (points[mid].Time < time) lo = mid + 1; else hi = mid;
+        }
+        return lo;
+    }
+
+    private static (double X, double Y) Interpolate(IReadOnlyList<MaskTrackPoint> points, double time)
+    {
+        int index = LowerBound(points, time);
+        if (index == 0) return (points[0].X, points[0].Y);
+        if (index == points.Count) return (points[^1].X, points[^1].Y);
+        var a = points[index - 1]; var b = points[index];
+        double t = (time - a.Time) / (b.Time - a.Time);
+        return (a.X + (b.X - a.X) * t, a.Y + (b.Y - a.Y) * t);
+    }
+
     internal static double Coverage(IEnumerable<(double Start, double End)> intervals, double duration)
     {
         if (!double.IsFinite(duration) || duration <= 0) return 0;
