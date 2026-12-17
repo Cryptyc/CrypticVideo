@@ -285,9 +285,20 @@ internal static class IntelligentMediaSearch
         return double.IsFinite(sum) ? Math.Clamp(sum, -1, 1) : -1;
     }
 
+    internal static double MontageScore(double textScore, double similarity)
+    {
+        // Put lexical and semantic evidence on comparable scales. Prefer
+        // corroborating labels without drowning out strong semantic-only hits.
+        var text = Math.Clamp(textScore / 2, 0, 1);
+        var semantic = similarity >= .20 ? Math.Clamp((similarity - .20) / .25 + .1, 0, 1) : 0;
+        return Math.Max(text, semantic) + .15 * Math.Min(text, semantic);
+    }
+
     internal static async Task<Hit[]> SearchAsync(IReadOnlyList<MediaAsset> assets, string query,
         string kind, (string Key, float[] Vector)? semantic, CancellationToken token, int perAssetLimit = 0)
     {
+        if (perAssetLimit is < 0 or > 100 || perAssetLimit > 0 && kind != "visual")
+            throw new ArgumentException("Per-source candidate limits apply only to visual search.");
         query = query.Trim();
         if (query.Length is < 1 or > 512) return Array.Empty<Hit>();
         using var lease = await GlobalResourceManager.Shared.AcquireAsync(GlobalResourceManager.Priority.Normal,
@@ -347,7 +358,13 @@ internal static class IntelligentMediaSearch
                 {
                     var item = header.Items[i];
                     var score = TextScore(item.Text, query);
-                    if (semantic.HasValue && vectors is not null)
+                    if (perAssetLimit > 0)
+                    {
+                        var similarity = semantic.HasValue && vectors is not null
+                            ? Similarity(vectors[i], semantic.Value.Vector) : -1;
+                        score = MontageScore(score, similarity);
+                    }
+                    else if (semantic.HasValue && vectors is not null)
                     {
                         var similarity = Similarity(vectors[i], semantic.Value.Vector);
                         if (similarity >= .20) score = Math.Max(score, similarity);
