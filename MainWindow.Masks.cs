@@ -25,7 +25,11 @@ public partial class MainWindow
     Task IClipEditHost.RotoscopeSubjectAsync() => IsolateSubjectAsync(temporal:true);
     Task IClipEditHost.DenseSubjectAsync() => IsolateSubjectAsync(temporal:true,dense:true);
     Task IClipEditHost.ConfigureSubjectModelAsync() => ConfigureSubjectModelAsync();
-    void IClipEditHost.CancelMaskTracking() => _maskTrackingCancellation?.Cancel();
+    void IClipEditHost.CancelMaskTracking()
+    {
+        _maskTrackingCancellation?.Cancel();
+        _reframeCancellation?.Cancel();
+    }
     void IClipEditHost.RefreshMaskOverlay() => UpdateMaskOverlay();
 
     private ClipMask? SelectedMask(TimelineClip? clip = null) =>
@@ -57,7 +61,7 @@ public partial class MainWindow
         _maskOverlay.TrackingSample = MaskTrackingReports.Get(mask,_project)?.At(local);
         _maskOverlay.Show(mask, local,
             !_project.LockedTracks[clip.TrackIndex] &&
-            _maskTrackingCancellation is null && mask is not null &&
+            _maskTrackingCancellation is null && _reframeCancellation is null && mask is not null &&
             (mask.Application != MaskApplication.CornerPin || CornerPinFilter.NeutralTarget(clip)));
         // Transform mode and key-colour sampling own the viewer pointer.
         _maskOverlay.IsHitTestVisible =
