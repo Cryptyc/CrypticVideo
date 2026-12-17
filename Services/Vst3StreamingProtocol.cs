@@ -8,7 +8,10 @@ namespace CrypticVideo.Services;
 internal static class Vst3StreamingProtocol
 {
     public const int Magic = 0x43563333; // CV33: indexed parameter deltas and per-block latency
+    public const int SurroundMagic = 0x43563334; // CV34: explicit channel count and speaker mask
+    public const int SurroundMask = 0x3f;
     public const int ParametersCommand = -1;
+    public static int BytesPerFrame(int channels) => channels is 2 or 6 ? channels * 4 : throw new ArgumentOutOfRangeException(nameof(channels));
     public sealed record ParameterDelta(int Index, Vst3ParameterSetting[] Settings);
 
     public static bool SameParameters(IReadOnlyList<Vst3ParameterSetting>? a,

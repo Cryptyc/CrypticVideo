@@ -77,7 +77,7 @@ try
             }
             break;
         case "stream":
-            if (args.Length != 3 ||
+            if (args.Length is < 3 or > 4 || (args.Length == 4 && args[3] != "6") ||
                 !double.TryParse(args[2], System.Globalization.NumberStyles.Float,
                     System.Globalization.CultureInfo.InvariantCulture, out var streamStart) ||
                 !double.IsFinite(streamStart) || streamStart < 0)
@@ -86,7 +86,7 @@ try
                 File.ReadAllText(args[1])) ?? throw new InvalidDataException("Invalid chain JSON");
             if (!Vst3EffectRules.Valid(streamChain) || !streamChain.Any(e => e.Active))
                 throw new InvalidDataException("Invalid streaming VST3 chain");
-            StreamChain(streamChain, streamStart);
+            StreamChain(streamChain, streamStart, args.Length == 4 ? 6 : 2);
             break;
         case "process":
             if (args.Length is < 5 or > 7)
@@ -246,8 +246,9 @@ static void ProcessFile(string source, string destination,
 
 /// <summary>One worker/chain for a playback generation. All vendor calls
 /// (including creation and destruction) run on this same synchronous thread.</summary>
-static void StreamChain(IReadOnlyList<Vst3EffectInstance> chain, double origin)
+static void StreamChain(IReadOnlyList<Vst3EffectInstance> chain, double origin, int channels)
 {
+    var frameBytes = Vst3StreamingProtocol.BytesPerFrame(channels);
     using var input = Console.OpenStandardInput();
     using var output = Console.OpenStandardOutput();
     // Managed plug-in logging must not corrupt the binary protocol.
@@ -264,7 +265,7 @@ static void StreamChain(IReadOnlyList<Vst3EffectInstance> chain, double origin)
             Vst3Plugin? plugin = null;
             try
             {
-                plugin = Open(module, effect.ClassId);
+                plugin = Open(module, effect.ClassId, channels);
                 if (effect.StateBase64.Length > 0)
                     plugin.LoadState(Convert.FromBase64String(effect.StateBase64));
                 defaults.Add(plugin.Parameters.Where(p => !p.IsReadOnly)
@@ -284,14 +285,15 @@ static void StreamChain(IReadOnlyList<Vst3EffectInstance> chain, double origin)
 
         var settings = opened.Select(item => item.Config.Parameters?.ToArray() ??
             Array.Empty<Vst3ParameterSetting>()).ToArray();
-        var prefix = InitialLatencies(opened);
-        writer.Write(Vst3StreamingProtocol.Magic);
+        var prefix = InitialLatencies(opened, channels);
+        writer.Write(channels == 6 ? Vst3StreamingProtocol.SurroundMagic : Vst3StreamingProtocol.Magic);
         writer.Write(prefix[^1]);
+        if (channels == 6) { writer.Write(channels); writer.Write(Vst3StreamingProtocol.SurroundMask); }
         writer.Flush();
 
-        var a = new float[Vst3StreamingProtocol.BlockFrames * 2];
+        var a = new float[Vst3StreamingProtocol.BlockFrames * channels];
         var b = new float[a.Length];
-        var bytes = new byte[Vst3StreamingProtocol.BlockFrames * Vst3StreamingProtocol.FrameBytes];
+        var bytes = new byte[Vst3StreamingProtocol.BlockFrames * frameBytes];
         long processed = 0;
         while (true)
         {
@@ -329,13 +331,13 @@ static void StreamChain(IReadOnlyList<Vst3EffectInstance> chain, double origin)
             }
             if (frames < 0 || frames > Vst3StreamingProtocol.BlockFrames)
                 throw new InvalidDataException("Invalid VST3 streaming block length");
-            var length = frames * Vst3StreamingProtocol.FrameBytes;
+            var length = frames * frameBytes;
             input.ReadExactly(bytes.AsSpan(0, length));
             MemoryMarshal.Cast<byte, float>(bytes.AsSpan(0, length)).CopyTo(a);
-            ProcessNativeBlock(opened, settings, ref a, ref b, frames, origin, processed, prefix);
+            ProcessNativeBlock(opened, settings, ref a, ref b, frames, origin, processed, prefix, channels);
             writer.Write(frames);
             writer.Write(prefix[^1]);
-            output.Write(MemoryMarshal.AsBytes(a.AsSpan(0, frames * 2)));
+            output.Write(MemoryMarshal.AsBytes(a.AsSpan(0, frames * channels)));
             output.Flush();
             processed += frames;
         }
