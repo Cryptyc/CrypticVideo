@@ -667,7 +667,8 @@ internal static partial class TimelineInterchangeService
         VideoTransitionKind VideoTransition = VideoTransitionKind.None,
         double VideoFadeIn = 0,
         AudioTransitionKind AudioTransition = AudioTransitionKind.None,
-        double AudioFadeIn = 0, double Opacity = 1, double VolumeDb = 0);
+        double AudioFadeIn = 0, double Opacity = 1, double VolumeDb = 0,
+        bool? SuppressEmbeddedAudio = null);
 
     internal sealed record MediaNeed(string Path, bool OnVideo, bool OnAudio,
         double RequiredSeconds, double? SourceTimecodeSeconds = null);
@@ -733,14 +734,15 @@ internal static partial class TimelineInterchangeService
         return plan;
     }
 
-    private static JsonObject? FindTimeline(JsonObject? node)
+    private static JsonObject? FindTimeline(JsonObject? node, int depth = 0)
     {
+        if (depth > MaxNestingDepth) throw new InvalidDataException("OTIO collection is nested too deeply.");
         if (node is null) return null;
         var schema = Schema(node);
         if (schema is "Timeline" or "Stack") return node;
         if (schema == "SerializableCollection" && node["children"] is JsonArray children)
             foreach (var child in children)
-                if (FindTimeline(child as JsonObject) is { } found) return found;
+                if (FindTimeline(child as JsonObject, depth + 1) is { } found) return found;
         return null;
     }
 
@@ -1297,7 +1299,7 @@ internal static partial class TimelineInterchangeService
                 AudioFadeIn = audioTrack ? Math.Clamp(item.AudioFadeIn, 0, duration) : 0,
                 // Explicit audio tracks carry the sound in OTIO; a video
                 // clip's own soundtrack would otherwise play twice.
-                SuppressEmbeddedAudio = !audioTrack && hasAudioClips,
+                SuppressEmbeddedAudio = !audioTrack && (item.SuppressEmbeddedAudio ?? hasAudioClips),
                 Opacity = audioTrack ? 1 : item.Opacity,
                 VolumeDb = audioTrack ? item.VolumeDb : 0,
                 Fit = audioTrack ? CanvasFit.Fit : EditorProject.DefaultCanvasFit(asset, _settings)

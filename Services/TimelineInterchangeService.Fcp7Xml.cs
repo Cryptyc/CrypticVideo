@@ -249,10 +249,10 @@ internal static partial class TimelineInterchangeService
         var properties = video?.Element("format")?.Element("samplecharacteristics");
         var root = new StackPlan { Name = XmlText(sequence, "name") };
         var warnings = new List<string>();
-        var filePaths = document.Descendants("file")
+        var filesById = document.Descendants("file")
             .Where(f => f.Attribute("id") is not null && f.Element("pathurl") is not null)
             .GroupBy(f => (string)f.Attribute("id")!, StringComparer.Ordinal)
-            .ToDictionary(g => g.Key, g => XmlText(g.First(), "pathurl"),
+            .ToDictionary(g => g.Key, g => g.First(),
                 StringComparer.Ordinal);
         var dropped = 0;
         var unlinked = 0;
@@ -318,11 +318,10 @@ internal static partial class TimelineInterchangeService
                         continue;
                     }
                     var file = child.Element("file");
-                    var pathUrl = XmlText(file, "pathurl");
-                    if (pathUrl.Length == 0 &&
-                        (string?)file?.Attribute("id") is { } fileId)
-                        filePaths.TryGetValue(fileId, out pathUrl);
-                    var path = LocalPathFromUrl(pathUrl ?? "", baseDirectory);
+                    if (XmlText(file, "pathurl").Length == 0 &&
+                        (string?)file?.Attribute("id") is { } fileId && filesById.TryGetValue(fileId, out var definition))
+                        file = definition;
+                    var path = LocalPathFromUrl(XmlText(file, "pathurl"), baseDirectory);
                     if (path is null)
                     {
                         unlinked++;
@@ -342,7 +341,14 @@ internal static partial class TimelineInterchangeService
                         dropped++;
                         continue;
                     }
-                    var speed = (sourceOut - sourceIn) / (double)frames;
+                    // Source in/out use the clipitem timebase, not necessarily
+                    // the record timebase (e.g. 50 fps source in a 25 fps edit).
+                    var sourceRateNode = child.Element("rate") ?? file?.Element("rate");
+                    var sourceBase = ParseXmlInt(sourceRateNode, "timebase", rate.TimecodeBase);
+                    var sourceNtsc = string.Equals(XmlText(sourceRateNode, "ntsc"), "TRUE", StringComparison.OrdinalIgnoreCase);
+                    var sourceRate = sourceRateNode is null ? rate :
+                        SequenceFrameRate.Nearest(sourceNtsc ? sourceBase * 1000.0 / 1001.0 : sourceBase) ?? rate;
+                    var speed = ((sourceOut - sourceIn) / sourceRate.Value) / (frames / rate.Value);
                     var freeze = Math.Abs(speed) < 1e-9;
                     // The shared builder's reverse contract expects the
                     // lower source boundary plus a negative rate, not the
@@ -352,7 +358,7 @@ internal static partial class TimelineInterchangeService
                         XmlText(child, "name") is { Length: > 0 } name
                             ? name : Path.GetFileName(path),
                         startFrame / rate.Value, frames / rate.Value,
-                        lowerSource / rate.Value, path, null, speed, freeze,
+                        lowerSource / sourceRate.Value, path, null, speed, freeze,
                         // xmeml <in>/<out> already count from the first
                         // frame of the file, never from its start timecode.
                         AvailableStart: 0, AvailableDuration: null));

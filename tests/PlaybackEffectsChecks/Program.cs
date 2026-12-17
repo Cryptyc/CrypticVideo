@@ -6377,6 +6377,69 @@ Check("FCPXML external connected clip coordinates and loss warnings", () =>
     Expect(plan.Warnings.Count > 0, "Unsupported transform not reported");
 });
 
+Check("FCPXML static adjustments, linear time map and silent video", () =>
+{
+    var xml = """
+        <fcpxml version="1.10"><resources>
+          <format id="f" frameDuration="1/25s"/>
+          <asset id="a" start="100s" duration="60s" hasVideo="1" hasAudio="1">
+            <media-rep kind="original-media" src="take.mov"/>
+          </asset>
+        </resources><event><project name="Test"><sequence format="f"><spine>
+          <asset-clip ref="a" start="104s" duration="4s" srcEnable="video">
+            <timeMap><timept time="104s" value="110s" interp="linear"/>
+            <timept time="108s" value="118s" interp="linear"/></timeMap>
+            <adjust-blend amount="0.5"/>
+          </asset-clip>
+        </spine></sequence></project></event></fcpxml>
+        """;
+    var plan = TimelineInterchangeService.ParseFcpxml(xml, Path.GetTempPath(), SequenceSettings.Default);
+    var item = plan.Root.Video.Single().Items.Single();
+    Expect(item.Speed == 2 && item.SourceStart == 110 && item.Opacity == .5,
+        "FCPXML adjustment or linear speed conversion");
+    Expect(item.SuppressEmbeddedAudio == true && plan.Root.Audio.Count == 0,
+        "Video-only FCPXML must not restore embedded audio");
+});
+
+Check("FCP7 mixed source and sequence frame rates", () =>
+{
+    var xml = """
+        <xmeml version="5"><sequence><rate><timebase>25</timebase><ntsc>FALSE</ntsc></rate>
+        <media><video><track><clipitem><name>50 fps source</name>
+        <start>25</start><end>75</end><in>100</in><out>200</out>
+        <rate><timebase>50</timebase><ntsc>FALSE</ntsc></rate>
+        <file><pathurl>camera.mov</pathurl></file>
+        </clipitem></track></video></media></sequence></xmeml>
+        """;
+    var plan = TimelineInterchangeService.ParseFcp7Xml(xml, Path.GetTempPath(), SequenceSettings.Default);
+    var item = plan.Root.Video.Single().Items.Single();
+    Expect(item.Start == 1 && item.Duration == 2 && item.SourceStart == 2 && item.Speed == 1,
+        "FCP7 mixed rate source range interpreted in record frames");
+});
+
+Check("Offline conform refuses ambiguous or insufficient media", () =>
+{
+    var root = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(root);
+    try
+    {
+        var path = Path.Combine(root, "cam.mov");
+        File.WriteAllText(path, "placeholder");
+        var asset = new MediaAsset { FilePath = path, HasVideo = true, HasAudio = true,
+            DurationSeconds = 30, SourceTimecode = "01:00:00:00" };
+        var need = new TimelineInterchangeService.MediaNeed("missing/cam.mov", true, true, 20, 3600);
+        var found = TimelineInterchangeService.FindConformCandidate(need, new[] { asset },
+            SequenceFrameRate.Fps25, out var ambiguous);
+        Expect(found == asset && !ambiguous, "Unique conform not found");
+        Expect(TimelineInterchangeService.FindConformCandidate(need, new[] { asset, asset },
+            SequenceFrameRate.Fps25, out ambiguous) is null && ambiguous, "Ambiguous conform accepted");
+        Expect(TimelineInterchangeService.FindConformCandidate(need with { RequiredSeconds = 40 },
+            new[] { asset }, SequenceFrameRate.Fps25, out _) is null, "Short media accepted");
+        Expect(!AafInterchangeBridge.IsAaf(path), "Text incorrectly recognized as binary AAF");
+    }
+    finally { Directory.Delete(root, recursive: true); }
+});
+
 Check("FCP7 XML round-trip retains rational fps, tracks and dissolves", () =>
 {
     var project = new EditorProject();

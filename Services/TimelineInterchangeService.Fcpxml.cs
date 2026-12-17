@@ -66,8 +66,7 @@ internal static partial class TimelineInterchangeService
                     }
                     var frames = placed.End - placed.Start;
                     var timing = ClipTiming(clip, frames, rate, warnings);
-                    if (timing.Freeze || Math.Abs(timing.Speed - 1) > 1e-6)
-                        warnings.Add("{0} retimed clip(s) exported as unretimed reference edits; reconform required.");
+
                     if (HasTransitionOrFade(clip))
                         warnings.Add("{0} clip(s) with fades or dissolves require manual transition recreation in FCPXML.");
                     // Absolute source time includes the asset's declared timecode.
@@ -80,6 +79,17 @@ internal static partial class TimelineInterchangeService
                         new XAttribute("start", Time(source)),
                         new XAttribute("duration", Time(frames)),
                         new XAttribute("srcEnable", audio ? "audio" : "video"));
+                    if (timing.Freeze || Math.Abs(timing.Speed - 1) > 1e-6)
+                    {
+                        // Map local output time to source time with exactly two
+                        // linear control points. Variable ramps were already
+                        // reported/averaged by ClipTiming.
+                        var first = timing.Speed < 0 ? source + timing.SourceFrames : source;
+                        var last = timing.Freeze ? first : timing.Speed < 0 ? source : source + timing.SourceFrames;
+                        outputClip.Add(new XElement("timeMap",
+                            new XElement("timept", new XAttribute("time", Time(source)), new XAttribute("value", Time(first)), new XAttribute("interp", "linear")),
+                            new XElement("timept", new XAttribute("time", Time(source + frames)), new XAttribute("value", Time(last)), new XAttribute("interp", "linear"))));
+                    }
                     if (!audio && clip.BlendMode == ClipBlendMode.Normal && Math.Abs(clip.Opacity - 1) > 1e-6)
                         outputClip.Add(new XElement("adjust-blend", new XAttribute("amount", Math.Clamp(clip.Opacity, 0, 1).ToString("R", CultureInfo.InvariantCulture))));
                     if (audio && Math.Abs(clip.VolumeDb) > 1e-6)
@@ -225,7 +235,7 @@ internal static partial class TimelineInterchangeService
                 }
                 if (kind is not ("asset-clip" or "gap"))
                 {
-                    if (kind is not ("note" or "metadata" or "adjust-blend" or "adjust-volume"))
+                    if (kind is not ("note" or "metadata" or "adjust-blend" or "adjust-volume" or "timeMap"))
                         warnings.Add("{0} unsupported FCPXML element(s), including transitions/effects or compound clips, require manual conform.");
                     continue;
                 }
@@ -246,7 +256,8 @@ internal static partial class TimelineInterchangeService
                     continue;
                 }
                 position = Math.Max(0, position);
-                cursor = Math.Max(cursor, offset + duration.Value);
+                if (node.Attribute("lane") is null || (string?)node.Attribute("lane") == "0")
+                    cursor = Math.Max(cursor, offset + duration.Value);
                 int.TryParse((string?)node.Attribute("lane"), NumberStyles.Integer,
                     CultureInfo.InvariantCulture, out var relativeLane);
                 if (relativeLane is < -1024 or > 1024)
@@ -267,13 +278,14 @@ internal static partial class TimelineInterchangeService
                         warnings.Add("{0} FCPXML clip(s) start before the available source range and were omitted.");
                     else
                     {
-                        if (node.Element("timeMap") is not null)
-                            warnings.Add("{0} FCPXML retime(s) imported as unretimed reference edits; reconform required.");
+                        var (mappedStart, speed, freeze) = ReadFcpTimeMap(node.Element("timeMap"), source,
+                            duration.Value, assetStart, warnings);
                         var item = new ItemPlan((string?)node.Attribute("name") ?? Path.GetFileName(path),
-                            position, duration.Value, source, path, null, 1, false,
+                            position, duration.Value, mappedStart, path, null, speed, freeze,
                             assetStart, FcpSeconds((string?)resource.Attribute("duration")),
                             Opacity: StaticAdjustment(node.Element("adjust-blend"), 1, 0, 1, warnings),
-                            VolumeDb: StaticAdjustment(node.Element("adjust-volume"), 0, -96, 24, warnings));
+                            VolumeDb: StaticAdjustment(node.Element("adjust-volume"), 0, -96, 24, warnings),
+                            SuppressEmbeddedAudio: true);
                         var enable = (string?)node.Attribute("srcEnable") ?? "all";
                         bool picture = enable != "audio" && (string?)resource.Attribute("hasVideo") != "0";
                         bool sound = enable != "video" && (string?)resource.Attribute("hasAudio") == "1";
@@ -300,6 +312,28 @@ internal static partial class TimelineInterchangeService
         };
         plan.Warnings.AddRange(warnings.ToList());
         return plan;
+    }
+
+    private static (double Start, double Speed, bool Freeze) ReadFcpTimeMap(
+        XElement? map, double start, double duration, double assetStart, Warnings warnings)
+    {
+        if (map is null) return (start, 1, false);
+        var points = map.Elements("timept").Take(3).ToArray();
+        if (points.Length == 2 && points.All(p => (string?)p.Attribute("interp") is null or "linear") &&
+            FcpSeconds((string?)points[0].Attribute("time")) is { } t0 &&
+            FcpSeconds((string?)points[1].Attribute("time")) is { } t1 &&
+            FcpSeconds((string?)points[0].Attribute("value")) is { } v0 &&
+            FcpSeconds((string?)points[1].Attribute("value")) is { } v1 &&
+            t1 > t0 && start >= t0 - 1e-6 && start + duration <= t1 + 1e-6)
+        {
+            var speed = (v1 - v0) / (t1 - t0);
+            var first = v0 + (start - t0) * speed;
+            var last = first + duration * speed;
+            if (Math.Abs(speed) <= 1000 && Math.Min(first, last) >= assetStart - 1e-6)
+                return (Math.Max(assetStart, Math.Min(first, last)), speed, Math.Abs(speed) < 1e-9);
+        }
+        warnings.Add("{0} nonlinear or invalid FCPXML retime(s) imported as unretimed reference edits.");
+        return (start, 1, false);
     }
 
     private static double StaticAdjustment(XElement? element, double fallback, double min,
