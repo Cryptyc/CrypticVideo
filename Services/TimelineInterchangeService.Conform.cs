@@ -9,10 +9,18 @@ internal static partial class TimelineInterchangeService
     /// project asset agrees on basename, timecode, streams and length.
     /// Never guess between multiple matching camera files.</summary>
     private static double ResolveSourceOffset(MediaAsset asset, SequenceFrameRate rate,
-        double sourceStart, double? availableStart)
+        double sourceStart, double? availableStart, bool unresolvedTimecode = false)
     {
-        var timecode = SourceTimecodeFrames(asset, SequenceSettings.Default with { FrameRate = rate }) / rate.Value;
-        return availableStart ?? (timecode > 0 && sourceStart >= timecode - .5 ? timecode : 0);
+        if (availableStart.HasValue) return availableStart.Value;
+        var nativeTimecode = SourceTimecodeSeconds(asset, rate);
+        if (unresolvedTimecode)
+        {
+            if (asset.InterchangeUnresolvedTimecode) return 0;
+            if (nativeTimecode is null && !string.IsNullOrWhiteSpace(asset.SourceTimecode)) return double.NaN;
+            return nativeTimecode ?? 0;
+        }
+        var timecode = nativeTimecode ?? 0;
+        return timecode > 0 && sourceStart >= timecode - .5 ? timecode : 0;
     }
 
     internal static MediaAsset? UniquePathMatch(IEnumerable<MediaAsset> candidates)
@@ -62,8 +70,7 @@ internal static partial class TimelineInterchangeService
         foreach (var item in need.Requirements)
         {
             var itemRate = item.FrameRate ?? rate;
-            var start = item.SourceStart - (item.UnresolvedTimecode && asset.InterchangeUnresolvedTimecode ? 0 :
-                ResolveSourceOffset(asset, itemRate, item.SourceStart, item.AvailableStart));
+            var start = item.SourceStart - ResolveSourceOffset(asset, itemRate, item.SourceStart, item.AvailableStart, item.UnresolvedTimecode);
             if (start < -.5 / itemRate.Value) return false;
             var span = item.Freeze ? 1 / itemRate.Value :
                 SequenceTimecode.SnapSeconds(item.Duration, itemRate) *

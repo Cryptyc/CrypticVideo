@@ -232,7 +232,10 @@ public partial class MainWindow
                     throw new InvalidDataException($"Existing media cannot cover the imported edits: {need.Path}. Relink or repair the source first.");
                 var oldOffline = existing;
                 if (oldOffline is { InterchangeOffline: true } &&
-                    oldOffline.InterchangeUnresolvedTimecode != unresolved)
+                    (oldOffline.InterchangeUnresolvedTimecode != unresolved ||
+                     (need.SourceTimecodeSeconds is > 0 &&
+                      (TimelineInterchangeService.SourceTimecodeSeconds(oldOffline, rate) is not { } previousOrigin ||
+                       Math.Abs(previousOrigin - need.SourceTimecodeSeconds.Value) > .5 / rate.Value))))
                     throw new InvalidDataException("The existing placeholder uses a different source time coordinate system; relink it first.");
                 if (oldOffline is not null && File.Exists(oldOffline.FilePath))
                     throw new InvalidDataException($"Source {oldOffline.Name} is available but its offline metadata is provisional. Use Media > Relink to verify it before importing.");
@@ -308,6 +311,11 @@ public partial class MainWindow
             // current. Build into an isolated project, never the live project.
             if (reused.Any(a => !project.Media.Any(m => ReferenceEquals(m, a))))
                 throw new InvalidOperationException("Media changed during import; retry against the current project.");
+            // Revalidate aliases after asynchronous probes; a newly imported
+            // duplicate must not make a formerly unique path ambiguous.
+            foreach (var need in needs)
+                TimelineInterchangeService.UniquePathMatch(project.Media.Where(a =>
+                    SameFile(a.FilePath, need.Path) || SameFile(a.OriginalFilePath, need.Path)));
             var staging = new EditorProject();
             var initial = staging.ActiveSequence;
             var roots = new List<EditorSequence>();

@@ -6513,6 +6513,62 @@ Check("AAF collections preserve every composition and distinct offline sources",
         "Legacy single-plan entry silently omitted compositions");
 });
 
+Check("Interchange placeholder persists after the source file reappears and resolves EDL origin on relink", () =>
+{
+    var directory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(directory);
+    try
+    {
+        var path = Path.Combine(directory, "camera.mov");
+        var projectPath = Path.Combine(directory, "project.cvproj");
+        var project = new EditorProject();
+        project.ActiveSequence.Settings = SequenceSettings.Default with { FrameRate = SequenceFrameRate.Fps25 };
+        var source = new MediaAsset
+        {
+            FilePath = path, HasVideo = true, DurationSeconds = 3603,
+            NominalFramesPerSecond = 25, InterchangeOffline = true,
+            InterchangeUnresolvedTimecode = true, InterchangeIdentity = "EDL camera"
+        };
+        project.Media.Add(source);
+        project.ActiveSequence.Clips.Add(new TimelineClip
+        {
+            Name = "Edit", MediaId = source.Id, TrackIndex = 2, Start = 4, Duration = 2,
+            SourceIn = 3601, SuppressEmbeddedAudio = true
+        });
+        File.WriteAllText(path, "source fixture");
+        Expect(source.IsMissing, "File existence promoted provisional metadata");
+        var reopened = ProjectFileService.ToModel(ProjectFileService.Capture(project, projectPath, false, 300, 300), projectPath);
+        var offline = reopened.Media.Single();
+        Expect(offline.IsMissing && offline.InterchangeUnresolvedTimecode &&
+            offline.InterchangeIdentity == "EDL camera", "Project round-trip lost placeholder state");
+        var probe = new MediaAsset
+        {
+            FilePath = path, HasVideo = true, HasAudio = true, DurationSeconds = 10,
+            NominalFramesPerSecond = 50, SourceTimecode = "01:00:00:00"
+        };
+        var target = MediaLibraryService.WithRelinkedFile(offline, probe);
+        Expect(!target.IsMissing && !target.InterchangeUnresolvedTimecode &&
+            target.Id == offline.Id && target.InterchangeIdentity == offline.InterchangeIdentity,
+            "Verified relink did not clear provisional state or preserve identity");
+        Expect(MediaLibraryService.IsSuitableReplacement(offline, probe, 3603, strictDuration: true) &&
+            TimelineInterchangeService.TryRelinkOrigin(offline, target, out var offset) && offset == 3600 &&
+            MediaSourceTransaction.Problem(reopened, offline, target) is null,
+            "Deferred source timecode rejected a valid short recording");
+        var clip = reopened.ActiveSequence.Clips.Single();
+        clip.SourceIn = 3599;
+        Expect(MediaSourceTransaction.Problem(reopened, offline, target) is not null,
+            "Relink accepted a source range before the actual timecode origin");
+        clip.SourceIn = 3601;
+        Expect(TimelineInterchangeService.UniquePathMatch(new[] { source }) == source,
+            "Unique direct path match rejected");
+        bool ambiguous = false;
+        try { TimelineInterchangeService.UniquePathMatch(new[] { source, target }); }
+        catch (InvalidDataException) { ambiguous = true; }
+        Expect(ambiguous, "Direct path ambiguity was silently resolved");
+    }
+    finally { Directory.Delete(directory, recursive: true); }
+});
+
 Check("Native source timecode and expanded offline media preserve identity", () =>
 {
     var media = new MediaAsset

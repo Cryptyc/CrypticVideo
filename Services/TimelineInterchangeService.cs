@@ -1336,8 +1336,9 @@ internal static partial class TimelineInterchangeService
             double sourceIn = 0;
             if (!asset.IsStillImage)
             {
-                var offset = item.UnresolvedTimecode && asset.InterchangeUnresolvedTimecode ? 0 :
-                    ResolveSourceOffset(asset, Rate, item.SourceStart, item.AvailableStart);
+                var offset = ResolveSourceOffset(asset, Rate, item.SourceStart, item.AvailableStart, item.UnresolvedTimecode);
+                if (!double.IsFinite(offset))
+                    throw new InvalidDataException("Could not resolve source timecode for " + item.Name);
                 var first = Math.Max(0, item.SourceStart - offset);
                 var speed = Math.Abs(item.Speed);
                 if (item.Freeze)
