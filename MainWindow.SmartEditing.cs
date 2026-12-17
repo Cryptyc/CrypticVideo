@@ -130,20 +130,26 @@ public partial class MainWindow
         root.Children.Add(status);
         var busy=new ProgressBar{IsIndeterminate=true,Height=7,IsVisible=false};
         root.Children.Add(busy);
-        var search=new TextBox{Watermark="Transcript / visual query (also filters displayed ranges)"};
+        var search=new TextBox{Watermark="Transcript / visual analysis query"};
         root.Children.Add(search);
+        var resultFilter=new TextBox{Watermark="Filter reviewed results (does not change analysis query)"};
+        root.Children.Add(resultFilter);
         var list=new StackPanel{Spacing=4};
         var scroller=new ScrollViewer{Content=list,Height=340};
         root.Children.Add(scroller);
         var selectionRow=new StackPanel{Orientation=Orientation.Horizontal,Spacing=8};
-        var all=new Button{Content="Select all"};
+        var all=new Button{Content="Select all visible"};
         var none=new Button{Content="Select none"};
-        var matches=new Button{Content="Keep transcript matches"};
+        var matches=new Button{Content="Keep visible only"};
         var create=new Button{Content="Create rough-cut sequence from selected ranges",IsEnabled=false};
         var abort=new Button{Content="Cancel analysis",IsEnabled=false};
         selectionRow.Children.Add(all);selectionRow.Children.Add(none);
         selectionRow.Children.Add(matches);selectionRow.Children.Add(abort);
         root.Children.Add(selectionRow);
+        var selectionSummary=new TextBlock{Text="0 visible selected • 0 hidden selected",TextWrapping=TextWrapping.Wrap};
+        var acknowledgeHidden=new CheckBox{Content="Include the hidden selected ranges in this rough cut",IsVisible=false};
+        root.Children.Add(selectionSummary);
+        root.Children.Add(acknowledgeHidden);
         root.Children.Add(create);
         var note=new TextBlock
         {
@@ -157,6 +163,8 @@ public partial class MainWindow
         var current=new List<(SmartEditRange Range,CheckBox Choice)>();
         var busyFlag=false;
         var picking=false;
+        var resultsWithinLimit=false;
+        var updatingSelection=false;
         bool Stale() => closed || _closing || _loadingProject || !sourceGuard.Current(_project) || !ReferenceEquals(originProject,_project) ||
             _project.FrameRate!=originalFps || !ReferenceEquals(media.SourceSettings,originalSettings) ||
             !originalStamp.Value.Matches(media.FilePath) ||
@@ -176,49 +184,74 @@ public partial class MainWindow
                 throw new ArgumentException(label+" must be "+min+"–"+max+".");
             return v;
         }
+        (SmartEditRange Range, bool Selected, bool Visible)[] Choices() =>
+            current.Select(x => (x.Range, x.Choice.IsChecked==true, x.Choice.IsVisible)).ToArray();
+        void RefreshSelection(bool resetAcknowledgement)
+        {
+            if(updatingSelection)return;
+            var counts=AssistedEditPlanning.SelectionCounts(Choices());
+            updatingSelection=true;
+            try
+            {
+                if(resetAcknowledgement || counts.Hidden==0)acknowledgeHidden.IsChecked=false;
+                acknowledgeHidden.IsVisible=counts.Hidden>0;
+                selectionSummary.Text=$"{counts.Visible} visible selected • {counts.Hidden} hidden selected";
+                create.IsEnabled=!busyFlag && !picking && resultsWithinLimit &&
+                    counts.Visible+counts.Hidden>0 &&
+                    (counts.Hidden==0 || acknowledgeHidden.IsChecked==true);
+            }
+            finally { updatingSelection=false; }
+        }
         void Show(IReadOnlyList<SmartEditRange> ranges)
         {
-            current.Clear();
-            list.Children.Clear();
-            create.IsEnabled=ranges.Count is >0 and <=500;
-            foreach(var range in ranges.Take(500))
+            updatingSelection=true;
+            try
             {
-                var choice=new CheckBox
+                current.Clear();
+                list.Children.Clear();
+                resultsWithinLimit=ranges.Count is >0 and <=500;
+                resultFilter.Text="";
+                foreach(var range in ranges.Take(500))
                 {
-                    IsChecked=true,
-                    Content=$"{range.Start:0.000}–{range.End:0.000}  " +
-                        (range.Label.Length>120 ? range.Label[..120]+"…" : range.Label),
-                    Foreground=Brush.Parse("#DBE9F9")
-                };
-                current.Add((range,choice));
-                list.Children.Add(choice);
+                    var choice=new CheckBox
+                    {
+                        IsChecked=true,
+                        Content=$"{range.Start:0.000}–{range.End:0.000}  " +
+                            (range.Label.Length>120 ? range.Label[..120]+"…" : range.Label),
+                        Foreground=Brush.Parse("#DBE9F9")
+                    };
+                    choice.IsCheckedChanged+=(_,_)=>RefreshSelection(true);
+                    current.Add((range,choice));
+                    list.Children.Add(choice);
+                }
+                status.Text=$"{current.Count} ranges detected. Review and uncheck unwanted sections; then create your rough cut.";
+                if(ranges.Count>500)
+                    status.Text+=" Display limited to 500; creation blocked. Narrow the source clip or query.";
             }
-            status.Text=$"{current.Count} ranges detected. Review and uncheck unwanted " +
-                "sections; then create your rough cut.";
-            if(ranges.Count>500)
-                status.Text+=" Display limited to 500; creation blocked. Narrow the source clip or query.";
+            finally { updatingSelection=false; }
+            RefreshSelection(true);
         }
         void Filter()
         {
-            var query=search.Text?.Trim()??"";
+            if(updatingSelection)return;
+            var query=resultFilter.Text?.Trim()??"";
             foreach(var (range,check) in current)
                 check.IsVisible=query.Length==0 ||
                     range.Label.Contains(query,StringComparison.OrdinalIgnoreCase);
+            RefreshSelection(true);
         }
-        search.TextChanged+=(_,_)=>Filter();
-        all.Click+=(_,_)=> { foreach(var item in current)item.Choice.IsChecked=true; };
-        none.Click+=(_,_)=> { foreach(var item in current)item.Choice.IsChecked=false; };
-        matches.Click+=(_,_)=>
+        void SetSelection(Func<CheckBox,bool> select)
         {
-            if(string.IsNullOrWhiteSpace(search.Text))
-            {
-                status.Text="Type a transcript keyword first.";return;
-            }
-            foreach(var item in current)
-                item.Choice.IsChecked=item.Range.Label.Contains(
-                    search.Text.Trim(),StringComparison.OrdinalIgnoreCase);
-            status.Text="Selected matching ranges. Clear the filter to review all.";
-        };
+            updatingSelection=true;
+            try { foreach(var item in current)item.Choice.IsChecked=select(item.Choice); }
+            finally { updatingSelection=false; }
+            RefreshSelection(true);
+        }
+        resultFilter.TextChanged+=(_,_)=>Filter();
+        acknowledgeHidden.IsCheckedChanged+=(_,_)=>RefreshSelection(false);
+        all.Click+=(_,_)=>SetSelection(c=>c.IsVisible || c.IsChecked==true);
+        none.Click+=(_,_)=>SetSelection(_=>false);
+        matches.Click+=(_,_)=>SetSelection(c=>c.IsVisible);
 
         async Task<bool> AnalyzeAsync(Func<CancellationToken,Task<IReadOnlyList<SmartEditRange>>> job)
         {
@@ -228,7 +261,8 @@ public partial class MainWindow
             scenes.IsEnabled=false;silence.IsEnabled=false;
             autoCut.IsEnabled=false;
             useTranscript.IsEnabled=speech.IsEnabled=footage.IsEnabled=reframe.IsEnabled=autoReframe.IsEnabled=create.IsEnabled=false;
-            current.Clear(); list.Children.Clear();
+            current.Clear(); list.Children.Clear(); resultsWithinLimit=false;
+            RefreshSelection(true);
             abort.IsEnabled=true;busy.IsVisible=true;
             using var cancel=new CancellationTokenSource();
             _smartEditCancellation=cancel;
@@ -261,6 +295,7 @@ public partial class MainWindow
                 autoCut.IsEnabled=true;
                 useTranscript.IsEnabled=speech.IsEnabled=footage.IsEnabled=reframe.IsEnabled=autoReframe.IsEnabled=true;
                 abort.IsEnabled=false;busy.IsVisible=false;
+                RefreshSelection(false);
             }
         }
 
@@ -345,6 +380,7 @@ public partial class MainWindow
         {
             if(busyFlag || picking || Stale())return;
             picking=true;
+            RefreshSelection(true);
             try
             {
                 var files=await StorageProvider.OpenFilePickerAsync(
@@ -374,7 +410,7 @@ public partial class MainWindow
                 DiagnosticsLog.Write("Transcript import failed",ex);
                 status.Text="Transcript import failed: "+ex.Message;
             }
-            finally { picking=false; }
+            finally { picking=false; RefreshSelection(false); }
         };
         transcribe.Click+=async(_,_)=>
         {
@@ -384,6 +420,7 @@ public partial class MainWindow
                 status.Text="The source has no audio track.";return;
             }
             picking=true;
+            RefreshSelection(true);
             try
             {
             var exe=await StorageProvider.OpenFilePickerAsync(
@@ -421,18 +458,17 @@ public partial class MainWindow
             });
             }
             catch(Exception ex) { status.Text="Transcription setup failed: "+ex.Message; }
-            finally { picking=false; }
+            finally { picking=false; RefreshSelection(false); }
         };
-        void CreateRoughCut(bool allRanges)
+        void CreateRoughCut()
         {
             try
             {
                 if(busyFlag || picking || !create.IsEnabled || Stale())
                     throw new InvalidOperationException(
                         "Analysis is running or source sequence changed.");
-                var selectedRanges=current.Where(x=>allRanges ||
-                        x.Choice.IsChecked==true)
-                    .Select(x=>x.Range).ToArray();
+                var selectedRanges=AssistedEditPlanning.ReviewedSelection(Choices(),
+                    acknowledgeHidden.IsChecked==true);
                 if(selectedRanges.Length==0)
                     throw new InvalidOperationException("Select at least one range.");
                 // Silence detection already pads voiced windows; avoid
@@ -461,7 +497,7 @@ public partial class MainWindow
                 status.Text="Cannot build rough cut: "+ex.Message;
             }
         }
-        create.Click+=(_,_)=>CreateRoughCut(false);
+        create.Click+=(_,_)=>CreateRoughCut();
         autoCut.Click+=async(_,_)=>
         {
             if(!media.HasAudio)
